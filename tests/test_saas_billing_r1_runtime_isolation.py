@@ -1,14 +1,16 @@
 """tests/test_saas_billing_r1_runtime_isolation.py
 Integration test suite for CCC R1 Runtime Tenant Isolation Hardening (R1 – R5).
 
-Executed strictly against local disposable PostgreSQL 18 (127.0.0.1:5433).
-Validates all 6 mandatory CCC scenarios:
-  1) Positive Access
+Executed strictly against local disposable PostgreSQL 18 (127.0.0.1:5433, DB: test_boontrack).
+Validates all mandatory CCC scenarios:
+  1A) Authenticated HTTP Quotes and Anti-Spoofing
+  1B) Verified Tenant Repository PostgreSQL Isolation
   2) Cross-Tenant Read Denial
   3) Cross-Tenant Mutation / Idempotency Denial
   4) Header/Payload Spoofing Denial
   5) Missing / Invalid Tenant Context Fail-Closed
-  6) Connection Pool Reuse Isolation
+  6) Sequential Connection Reuse Isolation
+  7) Connection Cleanup Failure Closes Connection
 """
 
 from __future__ import annotations
@@ -16,16 +18,34 @@ from __future__ import annotations
 import json
 import os
 from pathlib import Path
+import sys
+import time
+from typing import Any, Optional
 import unittest
+from unittest.mock import patch
 from uuid import uuid4
 import psycopg2
+
+_REPO_ROOT = Path(__file__).resolve().parent.parent
+if str(_REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(_REPO_ROOT))
 
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
-from app.core.database import get_db_connection, tenant_transaction
+from app.core.database import (
+    get_db_connection,
+    tenant_transaction,
+    worker_elevated_transaction,
+)
+from app.core.security.payment_auth_guard import compute_internal_payment_hmac_signature
 from app.routes.saas_billing_routes import saas_billing_router
-from app.schemas.saas_billing import SaaSProduct, SaaSQuoteLineRequest
+from app.schemas.saas_billing import (
+    SaaSProduct,
+    SaaSQuoteLineRequest,
+    SaaSQuoteRequest,
+)
+from app.services.saas_billing_auth import verify_internal_saas_billing_request
 from app.services.saas_billing_catalog import (
     CATALOG_VERSION,
     TaxPolicy,
@@ -37,26 +57,106 @@ from app.services.saas_billing_repository import (
     SaaSBillingIdempotencyConflict,
 )
 
-_REPO_ROOT = Path(__file__).resolve().parent.parent
-LOCAL_DISPOSABLE_DSN = "postgresql://postgres@127.0.0.1:5433/postgres"
+LOCAL_DISPOSABLE_DSN = "postgresql://postgres@127.0.0.1:5433/test_boontrack"
+
+# Enforce strict disposable target environment variables for this test suite
+os.environ["DATABASE_URL"] = LOCAL_DISPOSABLE_DSN
+os.environ["POSTGRES_HOST"] = "127.0.0.1"
+os.environ["POSTGRES_PORT"] = "5433"
+os.environ["POSTGRES_DB"] = "test_boontrack"
+os.environ["POSTGRES_USER"] = "postgres"
+os.environ["EXPECTED_DISPOSABLE_PG_PORT"] = "5433"
+
+
+def _assert_disposable_post_connect(conn: Any) -> None:
+    """Fail-closed assertion verifying loopback host 127.0.0.1, port 5433, and DB test_boontrack."""
+    with conn.cursor() as cur:
+        cur.execute("SELECT inet_server_addr()::text, inet_server_port(), current_database();")
+        row = cur.fetchone()
+        if not row:
+            raise RuntimeError("[DISPOSABLE_POST_CONNECT_FAIL] No database identity returned")
+        server_addr = str(row[0] or "").split("/")[0].strip()
+        server_port = int(row[1]) if row[1] is not None else 0
+        db_name = str(row[2] or "").strip()
+        if server_addr != "127.0.0.1":
+            raise RuntimeError(f"[DISPOSABLE_POST_CONNECT_FAIL] Host '{server_addr}' is not 127.0.0.1")
+        if server_port != 5433:
+            raise RuntimeError(f"[DISPOSABLE_POST_CONNECT_FAIL] Port {server_port} is not 5433")
+        if db_name != "test_boontrack":
+            raise RuntimeError(f"[DISPOSABLE_POST_CONNECT_FAIL] Database '{db_name}' is not 'test_boontrack'")
 
 
 def _is_pg_available() -> bool:
-    raw_env_dsn = os.getenv("STAGE1_TEST_DISPOSABLE_PG_DSN", "")
-    dsn = LOCAL_DISPOSABLE_DSN if not raw_env_dsn or "test-postgres" in raw_env_dsn else raw_env_dsn
     try:
-        from scripts.rehearse_migration_038_disposable import ensure_disposable_postgres
-        return ensure_disposable_postgres(dsn)
+        conn = psycopg2.connect(LOCAL_DISPOSABLE_DSN, connect_timeout=2)
+        _assert_disposable_post_connect(conn)
+        conn.close()
+        return True
     except Exception:
         try:
-            conn = psycopg2.connect(dsn, connect_timeout=1)
-            conn.close()
+            admin_conn = psycopg2.connect(
+                "postgresql://postgres@127.0.0.1:5433/postgres",
+                connect_timeout=2,
+            )
+            admin_conn.autocommit = True
+            with admin_conn.cursor() as cur:
+                cur.execute("SELECT 1 FROM pg_database WHERE datname = 'test_boontrack';")
+                if not cur.fetchone():
+                    cur.execute("CREATE DATABASE test_boontrack;")
+            admin_conn.close()
+            test_conn = psycopg2.connect(LOCAL_DISPOSABLE_DSN, connect_timeout=2)
+            _assert_disposable_post_connect(test_conn)
+            test_conn.close()
             return True
         except Exception:
             return False
 
 
-@unittest.skipUnless(_is_pg_available(), "Local disposable PostgreSQL (127.0.0.1:5433) is required")
+class _FailingCleanupCursor:
+    def __init__(self, real_cur: Any) -> None:
+        self._real_cur = real_cur
+
+    def __enter__(self) -> Any:
+        return self
+
+    def __exit__(self, exc_type: Any, exc_val: Any, exc_tb: Any) -> Any:
+        return self._real_cur.__exit__(exc_type, exc_val, exc_tb)
+
+    def execute(self, query: Any, *args: Any, **kwargs: Any) -> Any:
+        if "RESET ROLE; RESET ALL;" in str(query):
+            raise psycopg2.DatabaseError("Simulated RESET ALL cleanup failure")
+        return self._real_cur.execute(query, *args, **kwargs)
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._real_cur, name)
+
+
+class _FailingCleanupConnection:
+    def __init__(self, real_conn: Any) -> None:
+        self._real_conn = real_conn
+
+    @property
+    def closed(self) -> Any:
+        return self._real_conn.closed
+
+    def close(self) -> Any:
+        return self._real_conn.close()
+
+    def commit(self) -> Any:
+        return self._real_conn.commit()
+
+    def rollback(self) -> Any:
+        return self._real_conn.rollback()
+
+    def cursor(self, *args: Any, **kwargs: Any) -> Any:
+        real_cur = self._real_conn.cursor(*args, **kwargs)
+        return _FailingCleanupCursor(real_cur)
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._real_conn, name)
+
+
+@unittest.skipUnless(_is_pg_available(), "Local disposable PostgreSQL (127.0.0.1:5433, DB test_boontrack) is required")
 class TestSaaSBillingR1RuntimeIsolation(unittest.TestCase):
     TENANT_A_ID = "00000000-0000-0000-0000-00000000000a"
     TENANT_B_ID = "00000000-0000-0000-0000-00000000000b"
@@ -65,12 +165,68 @@ class TestSaaSBillingR1RuntimeIsolation(unittest.TestCase):
     PROFILE_ID = "ci-xendit-saas-sandbox"
     TAX_POLICY_ID = "CI-APPROVED-TAX-POLICY"
 
+    HMAC_KEY_ID = "key-studio-r1-auth"
+    HMAC_SECRET = "s2_internal_hmac_secret_key_for_perimeter_lockdown_2026"
+    ACTOR_PRINCIPAL = "studio-service"
+
     @classmethod
     def setUpClass(cls):
+        # Configure and lock disposable PostgreSQL target
+        os.environ["DATABASE_URL"] = LOCAL_DISPOSABLE_DSN
+        os.environ["POSTGRES_HOST"] = "127.0.0.1"
+        os.environ["POSTGRES_PORT"] = "5433"
+        os.environ["POSTGRES_DB"] = "test_boontrack"
+        os.environ["POSTGRES_USER"] = "postgres"
+        os.environ["EXPECTED_DISPOSABLE_PG_PORT"] = "5433"
+
+        # Ensure database test_boontrack exists
+        try:
+            admin_conn = psycopg2.connect("postgresql://postgres@127.0.0.1:5433/postgres", connect_timeout=2)
+            admin_conn.autocommit = True
+            with admin_conn.cursor() as cur:
+                cur.execute("SELECT 1 FROM pg_database WHERE datname = 'test_boontrack';")
+                if not cur.fetchone():
+                    cur.execute("CREATE DATABASE test_boontrack;")
+            admin_conn.close()
+        except Exception:
+            pass
+
         conn = get_db_connection()
         try:
+            _assert_disposable_post_connect(conn)
             with conn.cursor() as cur:
-                # Ensure tenants exist
+                # Ensure runtime roles exist
+                cur.execute(
+                    """
+                    DO $$
+                    BEGIN
+                        IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'authenticated') THEN
+                            CREATE ROLE authenticated NOLOGIN;
+                        END IF;
+                        IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'service_role') THEN
+                            CREATE ROLE service_role NOLOGIN;
+                        END IF;
+                        IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'anon') THEN
+                            CREATE ROLE anon NOLOGIN;
+                        END IF;
+                    END;
+                    $$;
+                    """
+                )
+                cur.execute('CREATE EXTENSION IF NOT EXISTS "pgcrypto";')
+
+                # Ensure tenants table and test tenants exist
+                cur.execute(
+                    """
+                    CREATE TABLE IF NOT EXISTS public.tenants (
+                        id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+                        slug VARCHAR(100) NOT NULL UNIQUE,
+                        name VARCHAR(255) NOT NULL,
+                        is_active BOOLEAN NOT NULL DEFAULT true,
+                        created_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP
+                    );
+                    """
+                )
                 cur.execute(
                     """
                     INSERT INTO public.tenants (id, slug, name)
@@ -81,7 +237,29 @@ class TestSaaSBillingR1RuntimeIsolation(unittest.TestCase):
                     """,
                     (cls.TENANT_A_ID, cls.TENANT_A_SLUG, cls.TENANT_B_ID, cls.TENANT_B_SLUG),
                 )
-                # Ensure shop_subscriptions table exists for entitlement mapping tests
+
+                # Ensure anti-replay table exists
+                cur.execute(
+                    """
+                    CREATE TABLE IF NOT EXISTS public.payment_hmac_replay_nonces (
+                        id BIGSERIAL PRIMARY KEY,
+                        key_id VARCHAR(128) NOT NULL,
+                        nonce VARCHAR(128) NOT NULL,
+                        actor_principal VARCHAR(255) NOT NULL,
+                        canonical_tenant_id VARCHAR(64) NOT NULL,
+                        order_id VARCHAR(128) NOT NULL,
+                        http_method VARCHAR(16) NOT NULL,
+                        canonical_path TEXT NOT NULL,
+                        request_timestamp BIGINT NOT NULL,
+                        body_sha256 CHAR(64) NOT NULL,
+                        consumed_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+                        expires_at TIMESTAMPTZ NOT NULL,
+                        CONSTRAINT uq_payment_hmac_replay_key_nonce UNIQUE (key_id, nonce)
+                    );
+                    """
+                )
+
+                # Ensure shop_subscriptions table exists
                 cur.execute(
                     """
                     CREATE TABLE IF NOT EXISTS public.shop_subscriptions (
@@ -94,9 +272,34 @@ class TestSaaSBillingR1RuntimeIsolation(unittest.TestCase):
                     );
                     """
                 )
+
+                # Ensure Migration 038 tables exist
+                cur.execute(
+                    "SELECT 1 FROM information_schema.tables WHERE table_schema = 'public' AND table_name = 'saas_billing_purchases';"
+                )
+                if not cur.fetchone():
+                    migration_file = _REPO_ROOT / "migrations" / "038_core_saas_billing_contract_v1.sql"
+                    if migration_file.exists():
+                        cur.execute(migration_file.read_text(encoding="utf-8"))
             conn.commit()
         finally:
             conn.close()
+
+        # Configure HMAC Keyring and trusted principals
+        cls.KEYRING_JSON = json.dumps({
+            cls.HMAC_KEY_ID: {
+                "secret": cls.HMAC_SECRET,
+                "status": "ACTIVE",
+                "bound_principal": cls.ACTOR_PRINCIPAL,
+                "bound_tenant_id": cls.TENANT_A_ID,
+            }
+        })
+        cls.TRUSTED_PRINCIPALS_JSON = json.dumps({
+            "STUDIO": [cls.ACTOR_PRINCIPAL],
+            "SHOP": ["shop-service"],
+        })
+        os.environ["PAYMENT_INTERNAL_HMAC_KEYRING_JSON"] = cls.KEYRING_JSON
+        os.environ["SAAS_BILLING_TRUSTED_PRINCIPALS_JSON"] = cls.TRUSTED_PRINCIPALS_JSON
 
         cls.app = FastAPI()
         cls.app.include_router(saas_billing_router)
@@ -122,9 +325,52 @@ class TestSaaSBillingR1RuntimeIsolation(unittest.TestCase):
             ),
         )
 
+    def _make_signed_quote_request(
+        self,
+        *,
+        payload: dict[str, Any],
+        tenant_id_or_slug: str,
+        key_id: Optional[str] = None,
+        secret: Optional[str] = None,
+        actor: Optional[str] = None,
+        signing_tenant_id: Optional[str] = None,
+        canonical_path: str = "/api/v1/saas-billing/quotes",
+        http_method: str = "POST",
+    ) -> tuple[dict[str, str], bytes]:
+        raw_body = json.dumps(payload).encode("utf-8")
+        kid = key_id or self.HMAC_KEY_ID
+        sec = secret or self.HMAC_SECRET
+        act = actor or self.ACTOR_PRINCIPAL
+        order_id = str(payload.get("request_reference") or "")
+        bound_tid = signing_tenant_id or self.TENANT_A_ID
+        ts = str(int(time.time()))
+        nonce = f"nonce-{uuid4().hex}"
+        sig = compute_internal_payment_hmac_signature(
+            secret=sec,
+            key_id=kid,
+            timestamp=int(ts),
+            nonce=nonce,
+            http_method=http_method,
+            canonical_path=canonical_path,
+            order_id=order_id,
+            canonical_tenant_id=bound_tid,
+            raw_body=raw_body,
+        )
+        headers = {
+            "x-tenant-id": tenant_id_or_slug,
+            "x-payment-internal-key-id": kid,
+            "x-payment-internal-timestamp": ts,
+            "x-payment-internal-nonce": nonce,
+            "x-payment-internal-signature": sig,
+            "x-payment-internal-actor": act,
+            "content-type": "application/json",
+        }
+        return headers, raw_body
+
     def tearDown(self):
         conn = get_db_connection()
         try:
+            _assert_disposable_post_connect(conn)
             with conn.cursor() as cur:
                 cur.execute(
                     """
@@ -157,14 +403,124 @@ class TestSaaSBillingR1RuntimeIsolation(unittest.TestCase):
             conn.close()
 
     # =========================================================================
-    # SCENARIO 1: Positive Access
+    # SCENARIO 1A: Authenticated HTTP Quotes and Anti-Spoofing
     # =========================================================================
-    def test_scenario_1_positive_access(self):
-        """Tenant A can create and read its own data via actual repository and request path."""
-        # 1. Tenant A creates purchase via repository
+    def test_scenario_1a_authenticated_http_quotes_and_anti_spoofing(self):
+        """Authenticated HTTP /quotes verifies HMAC, binds canonical_tenant_id, and rejects spoofing."""
+        quote_payload = {
+            "product": "STUDIO",
+            "catalog_version": CATALOG_VERSION,
+            "request_reference": self.ref_a,
+            "idempotency_key": self.idem_a,
+            "items": [{"sku": "STUDIO-ANNUAL-99K"}],
+        }
+
+        # 1. Positive Path: Valid signed request for Tenant A
+        headers_a, raw_body_a = self._make_signed_quote_request(
+            payload=quote_payload,
+            tenant_id_or_slug=self.TENANT_A_ID,
+        )
+        response_a = self.client.post(
+            "/api/v1/saas-billing/quotes",
+            headers=headers_a,
+            content=raw_body_a,
+        )
+        self.assertEqual(response_a.status_code, 200, f"Expected 200, got: {response_a.text}")
+        data_a = response_a.json()
+        self.assertEqual(data_a["canonical_tenant_id"], self.TENANT_A_ID)
+        self.assertEqual(data_a["product"], "STUDIO")
+        self.assertEqual(data_a["subtotal_idr"], 99000)
+        self.assertEqual(data_a["tax_status"], "TAX_POLICY_PENDING")
+        self.assertIsNone(data_a["total_idr"])
+
+        # 2. Anti-Spoofing: valid HMAC for Tenant A, but header x-tenant-id claims Tenant B UUID
+        headers_spoof_id, raw_body_id = self._make_signed_quote_request(
+            payload=quote_payload,
+            tenant_id_or_slug=self.TENANT_B_ID,
+            signing_tenant_id=self.TENANT_A_ID,
+        )
+        resp_spoof_id = self.client.post(
+            "/api/v1/saas-billing/quotes",
+            headers=headers_spoof_id,
+            content=raw_body_id,
+        )
+        self.assertIn(
+            resp_spoof_id.status_code, (401, 403),
+            f"Spoofed tenant UUID header must return 401 or 403, got {resp_spoof_id.status_code}",
+        )
+        self.assertNotEqual(resp_spoof_id.status_code, 503)
+
+        # 3. Anti-Spoofing: valid HMAC for Tenant A, but header x-tenant-id claims Tenant B slug
+        headers_spoof_slug, raw_body_slug = self._make_signed_quote_request(
+            payload=quote_payload,
+            tenant_id_or_slug=self.TENANT_B_SLUG,
+            signing_tenant_id=self.TENANT_A_ID,
+        )
+        resp_spoof_slug = self.client.post(
+            "/api/v1/saas-billing/quotes",
+            headers=headers_spoof_slug,
+            content=raw_body_slug,
+        )
+        self.assertIn(
+            resp_spoof_slug.status_code, (401, 403),
+            f"Spoofed tenant slug header must return 401 or 403, got {resp_spoof_slug.status_code}",
+        )
+        self.assertNotEqual(resp_spoof_slug.status_code, 503)
+
+        # 4. Authority field payload insertion is rejected with 422 BILLING_CLIENT_AUTHORITY_FIELD_PROHIBITED
+        for forbidden_field in ("tenant_id", "tenant_slug", "amount", "total", "subtotal", "currency"):
+            spoofed_payload = dict(quote_payload)
+            spoofed_payload[forbidden_field] = self.TENANT_B_ID
+            raw_spoofed_body = json.dumps(spoofed_payload).encode("utf-8")
+            headers_auth, _ = self._make_signed_quote_request(
+                payload=quote_payload,
+                tenant_id_or_slug=self.TENANT_A_ID,
+            )
+            resp_field = self.client.post(
+                "/api/v1/saas-billing/quotes",
+                headers=headers_auth,
+                content=raw_spoofed_body,
+            )
+            self.assertEqual(
+                resp_field.status_code, 422,
+                f"Authority field '{forbidden_field}' must be rejected with 422, got {resp_field.status_code}",
+            )
+            data_err = resp_field.json()
+            self.assertEqual(data_err["error"]["code"], "BILLING_CLIENT_AUTHORITY_FIELD_PROHIBITED")
+
+    # =========================================================================
+    # SCENARIO 1B: Verified Tenant Repository PostgreSQL Isolation
+    # =========================================================================
+    def test_scenario_1b_verified_tenant_repository_postgres_isolation(self):
+        """Verified canonical_tenant_id from auth is passed to repository and enforces PostgreSQL RLS isolation."""
         quote_a = self._quote()
+        req_mapping = {
+            "product": "STUDIO",
+            "catalog_version": CATALOG_VERSION,
+            "request_reference": self.ref_a,
+            "idempotency_key": self.idem_a,
+            "items": [{"sku": "STUDIO-ANNUAL-99K"}],
+        }
+        quote_req = SaaSQuoteRequest.from_mapping(req_mapping)
+        headers_a, raw_body_a = self._make_signed_quote_request(
+            payload=req_mapping,
+            tenant_id_or_slug=self.TENANT_A_ID,
+        )
+        auth_context = verify_internal_saas_billing_request(
+            headers=headers_a,
+            http_method="POST",
+            canonical_path="/api/v1/saas-billing/quotes",
+            raw_body=raw_body_a,
+            quote_request=quote_req,
+            quote=quote_a,
+            db_connection_factory=get_db_connection,
+        )
+        verified_tenant_id = str(auth_context.canonical_tenant_id)
+        self.assertEqual(verified_tenant_id, self.TENANT_A_ID)
+
+        # 1. Tenant A creates purchase via repository using verified canonical_tenant_id
         purchase_a = self.repository.create_purchase(
-            canonical_tenant_id=self.TENANT_A_ID,
+            canonical_tenant_id=verified_tenant_id,
             product=SaaSProduct.STUDIO,
             request_reference=self.ref_a,
             idempotency_key=self.idem_a,
@@ -177,9 +533,9 @@ class TestSaaSBillingR1RuntimeIsolation(unittest.TestCase):
         self.assertEqual(purchase_a["request_reference"], self.ref_a)
         purchase_id_a = purchase_a["id"]
 
-        # 2. Tenant A reads back its effective entitlements
+        # 2. Tenant A reads back its effective entitlements using verified canonical_tenant_id
         entitlements_a = self.repository.get_effective_tenant_entitlements(
-            canonical_tenant_id=self.TENANT_A_ID,
+            canonical_tenant_id=verified_tenant_id,
             product=SaaSProduct.STUDIO,
         )
         self.assertEqual(entitlements_a["canonical_tenant_id"], self.TENANT_A_ID)
@@ -188,7 +544,8 @@ class TestSaaSBillingR1RuntimeIsolation(unittest.TestCase):
         # 3. Verify under Tenant A's tenant_transaction context that its row is readable
         conn = get_db_connection()
         try:
-            with tenant_transaction(self.TENANT_A_ID, conn):
+            _assert_disposable_post_connect(conn)
+            with tenant_transaction(verified_tenant_id, conn):
                 with conn.cursor() as cur:
                     cur.execute(
                         "SELECT current_user, current_setting('app.current_tenant_id', true);"
@@ -229,6 +586,7 @@ class TestSaaSBillingR1RuntimeIsolation(unittest.TestCase):
         # 2. Execute read queries under Tenant A's tenant_transaction context
         conn = get_db_connection()
         try:
+            _assert_disposable_post_connect(conn)
             with tenant_transaction(self.TENANT_A_ID, conn):
                 with conn.cursor() as cur:
                     # Attempt 1: Direct query by Tenant B's purchase_id
@@ -280,15 +638,13 @@ class TestSaaSBillingR1RuntimeIsolation(unittest.TestCase):
         purchase_id_b = purchase_b["id"]
 
         # 2. Tenant A attempts to hijack Tenant B's idempotency_key
-        # RLS hides Tenant B's row from Tenant A's tenant_transaction.
-        # Tenant A's INSERT triggers unique constraint violation on idempotency_key and fails closed.
         quote_a = self._quote()
         with self.assertRaises(SaaSBillingRepositoryError):
             self.repository.create_purchase(
                 canonical_tenant_id=self.TENANT_A_ID,
                 product=SaaSProduct.STUDIO,
                 request_reference=self.ref_a,
-                idempotency_key=self.idem_b,  # Maliciously reusing Tenant B's key
+                idempotency_key=self.idem_b,
                 quote=quote_a,
                 tax_policy_id=self.TAX_POLICY_ID,
                 credential_profile_id=self.PROFILE_ID,
@@ -297,6 +653,7 @@ class TestSaaSBillingR1RuntimeIsolation(unittest.TestCase):
         # 3. Tenant A attempts to mutate Tenant B's purchase directly under Tenant A transaction
         conn = get_db_connection()
         try:
+            _assert_disposable_post_connect(conn)
             with tenant_transaction(self.TENANT_A_ID, conn):
                 with conn.cursor() as cur:
                     cur.execute(
@@ -323,6 +680,7 @@ class TestSaaSBillingR1RuntimeIsolation(unittest.TestCase):
         # 4. Verify Tenant B's record is completely unmodified
         conn = get_db_connection()
         try:
+            _assert_disposable_post_connect(conn)
             with tenant_transaction(self.TENANT_B_ID, conn):
                 with conn.cursor() as cur:
                     cur.execute(
@@ -369,8 +727,14 @@ class TestSaaSBillingR1RuntimeIsolation(unittest.TestCase):
             },
         )
         self.assertIn(
-            spoofed_response.status_code, (401, 403, 503),
-            "Unverified spoofed tenant header must fail cryptographic verification",
+            spoofed_response.status_code, (401, 403),
+            "Unverified spoofed tenant header must fail cryptographic verification with 401 or 403",
+        )
+        self.assertNotEqual(spoofed_response.status_code, 503)
+        error_code = spoofed_response.json().get("error", {}).get("code")
+        self.assertIn(
+            error_code,
+            ("MISSING_HMAC_HEADERS", "TENANT_SPOOFING_DETECTED", "ORDER_TENANT_MISMATCH", "BILLING_AUTH_REQUIRED"),
         )
 
     # =========================================================================
@@ -444,6 +808,7 @@ class TestSaaSBillingR1RuntimeIsolation(unittest.TestCase):
         # 5. Database direct: under authenticated role with NO tenant set, RLS yields 0 rows
         conn = get_db_connection()
         try:
+            _assert_disposable_post_connect(conn)
             with conn.cursor() as cur:
                 cur.execute("SET LOCAL ROLE authenticated;")
                 cur.execute("RESET app.current_tenant_id;")
@@ -453,13 +818,14 @@ class TestSaaSBillingR1RuntimeIsolation(unittest.TestCase):
             conn.close()
 
     # =========================================================================
-    # SCENARIO 6: Connection Pool Reuse Isolation
+    # SCENARIO 6: Sequential Connection Reuse Isolation
     # =========================================================================
-    def test_scenario_6_connection_pool_reuse_isolation(self):
-        """Sequential reuse of the same pooled connection does not leak app.current_tenant_id or ROLE."""
+    def test_scenario_6_sequential_connection_reuse_isolation(self):
+        """Sequential connection reuse on a direct get_db_connection() does not leak app.current_tenant_id or ROLE."""
         conn = get_db_connection()
         try:
-            # 1. Request Tenant A runs on pooled connection
+            _assert_disposable_post_connect(conn)
+            # 1. Request Tenant A runs on direct connection
             with tenant_transaction(self.TENANT_A_ID, conn):
                 with conn.cursor() as cur:
                     cur.execute(
@@ -506,7 +872,113 @@ class TestSaaSBillingR1RuntimeIsolation(unittest.TestCase):
         finally:
             conn.close()
 
+    # =========================================================================
+    # SCENARIO 7: Connection Cleanup Failure Closes Connection
+    # =========================================================================
+    def test_scenario_7_connection_cleanup_failure_closes_connection(self):
+        """Simulation of connection cleanup (RESET ROLE; RESET ALL;) failure closes the connection fail-closed.
+
+        Validates both tenant_transaction() and worker_elevated_transaction() with owns_connection=False
+        and owns_connection=True:
+        1) Without primary exception: cleanup error is raised AND connection is closed AND next cursor() fails.
+        2) With primary exception: primary exception is preserved (NOT overwritten) AND connection is closed AND next cursor() fails.
+        """
+        # 1. tenant_transaction with owns_connection=False, clean block
+        real_conn = get_db_connection()
+        proxy = _FailingCleanupConnection(real_conn)
+        with self.assertRaises(RuntimeError) as ctx_tt_clean:
+            with tenant_transaction(self.TENANT_A_ID, proxy):
+                with proxy.cursor() as cur:
+                    cur.execute("SELECT 1;")
+        self.assertIn("[DB_CLEANUP_FAIL_CLOSED]", str(ctx_tt_clean.exception))
+        self.assertTrue(real_conn.closed)
+        with self.assertRaises(psycopg2.InterfaceError):
+            real_conn.cursor()
+
+        # 2. tenant_transaction with owns_connection=False, primary exception
+        real_conn = get_db_connection()
+        proxy = _FailingCleanupConnection(real_conn)
+        with self.assertRaises(ZeroDivisionError) as ctx_tt_prim:
+            with tenant_transaction(self.TENANT_A_ID, proxy):
+                with proxy.cursor() as cur:
+                    cur.execute("SELECT 1;")
+                _ = 1 / 0
+        self.assertEqual(str(ctx_tt_prim.exception), "division by zero")
+        self.assertTrue(real_conn.closed)
+        with self.assertRaises(psycopg2.InterfaceError):
+            real_conn.cursor()
+
+        # 3. tenant_transaction with owns_connection=True, clean block
+        real_conn = get_db_connection()
+        proxy = _FailingCleanupConnection(real_conn)
+        with patch("app.core.database.get_db_connection", return_value=proxy):
+            with self.assertRaises(RuntimeError) as ctx_tt_own_clean:
+                with tenant_transaction(self.TENANT_A_ID):
+                    pass
+        self.assertIn("[DB_CLEANUP_FAIL_CLOSED]", str(ctx_tt_own_clean.exception))
+        self.assertTrue(real_conn.closed)
+        with self.assertRaises(psycopg2.InterfaceError):
+            real_conn.cursor()
+
+        # 4. tenant_transaction with owns_connection=True, primary exception
+        real_conn = get_db_connection()
+        proxy = _FailingCleanupConnection(real_conn)
+        with patch("app.core.database.get_db_connection", return_value=proxy):
+            with self.assertRaises(KeyError) as ctx_tt_own_prim:
+                with tenant_transaction(self.TENANT_A_ID):
+                    raise KeyError("primary_tenant_tx_error")
+        self.assertEqual(str(ctx_tt_own_prim.exception), "'primary_tenant_tx_error'")
+        self.assertTrue(real_conn.closed)
+        with self.assertRaises(psycopg2.InterfaceError):
+            real_conn.cursor()
+
+        # 5. worker_elevated_transaction with owns_connection=False, clean block
+        real_conn = get_db_connection()
+        proxy = _FailingCleanupConnection(real_conn)
+        with self.assertRaises(RuntimeError) as ctx_wt_clean:
+            with worker_elevated_transaction("worker-test", proxy):
+                with proxy.cursor() as cur:
+                    cur.execute("SELECT 1;")
+        self.assertIn("[DB_CLEANUP_FAIL_CLOSED]", str(ctx_wt_clean.exception))
+        self.assertTrue(real_conn.closed)
+        with self.assertRaises(psycopg2.InterfaceError):
+            real_conn.cursor()
+
+        # 6. worker_elevated_transaction with owns_connection=False, primary exception
+        real_conn = get_db_connection()
+        proxy = _FailingCleanupConnection(real_conn)
+        with self.assertRaises(ZeroDivisionError) as ctx_wt_prim:
+            with worker_elevated_transaction("worker-test", proxy):
+                _ = 1 / 0
+        self.assertEqual(str(ctx_wt_prim.exception), "division by zero")
+        self.assertTrue(real_conn.closed)
+        with self.assertRaises(psycopg2.InterfaceError):
+            real_conn.cursor()
+
+        # 7. worker_elevated_transaction with owns_connection=True, clean block
+        real_conn = get_db_connection()
+        proxy = _FailingCleanupConnection(real_conn)
+        with patch("app.core.database.get_db_connection", return_value=proxy):
+            with self.assertRaises(RuntimeError) as ctx_wt_own_clean:
+                with worker_elevated_transaction("worker-test"):
+                    pass
+        self.assertIn("[DB_CLEANUP_FAIL_CLOSED]", str(ctx_wt_own_clean.exception))
+        self.assertTrue(real_conn.closed)
+        with self.assertRaises(psycopg2.InterfaceError):
+            real_conn.cursor()
+
+        # 8. worker_elevated_transaction with owns_connection=True, primary exception
+        real_conn = get_db_connection()
+        proxy = _FailingCleanupConnection(real_conn)
+        with patch("app.core.database.get_db_connection", return_value=proxy):
+            with self.assertRaises(ValueError) as ctx_wt_own_prim:
+                with worker_elevated_transaction("worker-test"):
+                    raise ValueError("primary_worker_val_err")
+        self.assertEqual(str(ctx_wt_own_prim.exception), "primary_worker_val_err")
+        self.assertTrue(real_conn.closed)
+        with self.assertRaises(psycopg2.InterfaceError):
+            real_conn.cursor()
+
 
 if __name__ == "__main__":
     unittest.main()
-

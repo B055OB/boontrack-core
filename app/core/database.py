@@ -5,6 +5,7 @@ from datetime import datetime, timedelta
 import logging
 from collections.abc import Mapping, Sequence
 from typing import Optional, Dict, Any, List, Tuple, Union
+from urllib.parse import urlparse
 from contextlib import contextmanager
 import psycopg2
 from psycopg2.extras import RealDictCursor, RealDictRow
@@ -89,6 +90,68 @@ def normalize_db_row(
 
 
 
+def _validate_disposable_target_port(dsn: Optional[str] = None, port: Optional[Any] = None) -> int:
+    """Validates that the target PostgreSQL port is an integer in 1..65535 and strictly
+    matches the expected disposable test port (EXPECTED_DISPOSABLE_PG_PORT / POSTGRES_PORT, default 5433).
+    Fails closed (raises RuntimeError) if port is missing, invalid, or mismatched.
+    """
+    target_port_raw: Any = None
+    if dsn and str(dsn).strip():
+        raw_dsn = str(dsn).strip()
+        if "://" in raw_dsn:
+            try:
+                parsed = urlparse(raw_dsn)
+                target_port_raw = parsed.port
+            except Exception:
+                target_port_raw = None
+        if target_port_raw is None:
+            try:
+                dsn_dict = psycopg2.extensions.parse_dsn(raw_dsn)
+                target_port_raw = dsn_dict.get("port")
+            except Exception:
+                target_port_raw = None
+
+    if target_port_raw is None and port is not None:
+        target_port_raw = port
+
+    if target_port_raw is None:
+        raise RuntimeError(
+            "[SECURITY FAIL-CLOSED] Target PostgreSQL port is missing. "
+            "A valid disposable port is strictly required."
+        )
+
+    try:
+        parsed_target_port = int(str(target_port_raw).strip())
+    except (ValueError, TypeError) as exc:
+        raise RuntimeError(
+            f"[SECURITY FAIL-CLOSED] Target PostgreSQL port '{target_port_raw}' is not a valid integer: {exc}"
+        ) from exc
+
+    if not (1 <= parsed_target_port <= 65535):
+        raise RuntimeError(
+            f"[SECURITY FAIL-CLOSED] Target PostgreSQL port {parsed_target_port} is out of valid range (1..65535)."
+        )
+
+    expected_port_raw = (
+        os.getenv("EXPECTED_DISPOSABLE_PG_PORT")
+        or os.getenv("POSTGRES_PORT")
+        or (getattr(settings, "POSTGRES_PORT", None) if "settings" in globals() else None)
+        or "5433"
+    )
+    try:
+        expected_port = int(str(expected_port_raw).strip())
+    except (ValueError, TypeError):
+        expected_port = 5433
+
+    if parsed_target_port != expected_port:
+        raise RuntimeError(
+            f"[SECURITY FAIL-CLOSED] Target PostgreSQL port {parsed_target_port} does not match "
+            f"expected disposable port {expected_port} (configured via EXPECTED_DISPOSABLE_PG_PORT / POSTGRES_PORT)."
+        )
+
+    return parsed_target_port
+
+
 def get_db_connection():
     """Returns a raw PostgreSQL database connection.
     Fails closed (raises RuntimeError) if required connection parameters are not configured.
@@ -96,6 +159,7 @@ def get_db_connection():
     database_url = os.getenv("DATABASE_URL", "").strip()
     if database_url:
         assert_disposable_postgres_target(dsn=database_url, allow_if_unconfigured=False)
+        _validate_disposable_target_port(dsn=database_url)
         return psycopg2.connect(database_url)
 
     host = settings.POSTGRES_HOST or os.getenv("POSTGRES_HOST")
@@ -127,10 +191,11 @@ def get_db_connection():
         user=user,
         allow_if_unconfigured=False,
     )
+    validated_port = _validate_disposable_target_port(port=port)
 
     return psycopg2.connect(
         host=host,
-        port=port,
+        port=validated_port,
         dbname=dbname,
         user=user,
         password=password
@@ -170,7 +235,7 @@ def get_tenant_db_connection(tenant_id: str):
 
 
 @contextmanager
-def tenant_transaction(arg1, arg2: Optional[str] = None):
+def tenant_transaction(arg1: Any, arg2: Optional[Any] = None):
     """Executes a database transaction strictly under transaction-local 'authenticated' role
     (NOBYPASSRLS, NOSUPERUSER) and tenant-isolated 'app.current_tenant_id'
     using transaction-local scoping (SET LOCAL).
@@ -185,6 +250,8 @@ def tenant_transaction(arg1, arg2: Optional[str] = None):
     2. Zero Pool Contamination: In the `finally` block, if connection is still active, executes
        rollback and `RESET ROLE; RESET ALL;` so the connection returns to the pool clean.
     """
+    conn: Any
+    tenant_id: Any
     if isinstance(arg1, str):
         tenant_id = arg1
         conn = arg2
@@ -201,28 +268,39 @@ def tenant_transaction(arg1, arg2: Optional[str] = None):
         conn = get_db_connection()
         owns_connection = True
 
+    primary_exc: Optional[BaseException] = None
     try:
         with conn.cursor() as cur:
             cur.execute("SET LOCAL ROLE authenticated;")
             cur.execute("SELECT set_config('app.current_tenant_id', %s, true);", (clean_tenant,))
         yield conn
         conn.commit()
-    except Exception:
-        if not conn.closed:
+    except BaseException as exc:
+        primary_exc = exc
+        if conn is not None and not conn.closed:
             conn.rollback()
         raise
     finally:
-        try:
-            if not conn.closed:
+        cleanup_exc: Optional[Exception] = None
+        if conn is not None and not conn.closed:
+            try:
                 conn.rollback()
                 with conn.cursor() as cur:
                     cur.execute("RESET ROLE; RESET ALL;")
                 conn.commit()
-        except Exception as e:
-            logger.warning(f"[DB_CLEANUP] Connection reset warning: {e}")
-        finally:
-            if owns_connection and not conn.closed:
-                conn.close()
+            except Exception as exc:
+                cleanup_exc = exc
+                logger.warning(f"[DB_CLEANUP] Connection reset warning: {exc}")
+                if not conn.closed:
+                    conn.close()
+
+        if owns_connection and conn is not None and not conn.closed:
+            conn.close()
+
+        if cleanup_exc is not None and primary_exc is None:
+            raise RuntimeError(
+                f"[DB_CLEANUP_FAIL_CLOSED] Session reset failed; connection closed: {cleanup_exc}"
+            ) from cleanup_exc
 
 
 def get_worker_db_connection(worker_name: str, elevated: bool = False):
@@ -269,27 +347,38 @@ def worker_elevated_transaction(worker_name: str, conn: Optional[Any] = None):
         conn = get_db_connection()
         owns_connection = True
 
+    primary_exc: Optional[BaseException] = None
     try:
         with conn.cursor() as cur:
             cur.execute("SET LOCAL ROLE service_role;")
         yield conn
         conn.commit()
-    except Exception:
-        if not conn.closed:
+    except BaseException as exc:
+        primary_exc = exc
+        if conn is not None and not conn.closed:
             conn.rollback()
         raise
     finally:
-        try:
-            if not conn.closed:
+        cleanup_exc: Optional[Exception] = None
+        if conn is not None and not conn.closed:
+            try:
                 conn.rollback()
                 with conn.cursor() as cur:
                     cur.execute("RESET ROLE; RESET ALL;")
                 conn.commit()
-        except Exception as e:
-            logger.warning(f"[WORKER_CLEANUP] Worker '{worker_name}' connection reset warning: {e}")
-        finally:
-            if owns_connection and not conn.closed:
-                conn.close()
+            except Exception as exc:
+                cleanup_exc = exc
+                logger.warning(f"[WORKER_CLEANUP] Worker '{worker_name}' connection reset warning: {exc}")
+                if not conn.closed:
+                    conn.close()
+
+        if owns_connection and conn is not None and not conn.closed:
+            conn.close()
+
+        if cleanup_exc is not None and primary_exc is None:
+            raise RuntimeError(
+                f"[DB_CLEANUP_FAIL_CLOSED] Session reset failed; connection closed: {cleanup_exc}"
+            ) from cleanup_exc
 
 def _init_db_sync():
     conn = get_db_connection()
