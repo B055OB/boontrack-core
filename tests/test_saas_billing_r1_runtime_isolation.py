@@ -11,6 +11,8 @@ Validates all mandatory CCC scenarios:
   5) Missing / Invalid Tenant Context Fail-Closed
   6) Sequential Connection Reuse Isolation
   7) Connection Cleanup Failure Closes Connection
+  8) Rollback Failure Preserves Primary Exception and Closes Connection
+  9) Disposable Port Locked to 5433 Against Env Override
 """
 
 from __future__ import annotations
@@ -151,6 +153,30 @@ class _FailingCleanupConnection:
     def cursor(self, *args: Any, **kwargs: Any) -> Any:
         real_cur = self._real_conn.cursor(*args, **kwargs)
         return _FailingCleanupCursor(real_cur)
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._real_conn, name)
+
+
+class _FailingRollbackConnection:
+    def __init__(self, real_conn: Any) -> None:
+        self._real_conn = real_conn
+
+    @property
+    def closed(self) -> Any:
+        return self._real_conn.closed
+
+    def close(self) -> Any:
+        return self._real_conn.close()
+
+    def commit(self) -> Any:
+        return self._real_conn.commit()
+
+    def rollback(self) -> Any:
+        raise psycopg2.OperationalError("Simulated rollback failure")
+
+    def cursor(self, *args: Any, **kwargs: Any) -> Any:
+        return self._real_conn.cursor(*args, **kwargs)
 
     def __getattr__(self, name: str) -> Any:
         return getattr(self._real_conn, name)
@@ -978,6 +1004,116 @@ class TestSaaSBillingR1RuntimeIsolation(unittest.TestCase):
         self.assertTrue(real_conn.closed)
         with self.assertRaises(psycopg2.InterfaceError):
             real_conn.cursor()
+
+    # =========================================================================
+    # SCENARIO 8: Rollback Failure Preserves Primary Exception and Closes Connection
+    # =========================================================================
+    def test_scenario_8_rollback_failure_preserves_primary_exception_and_closes_connection(self):
+        """Simulation of rollback failure during primary exception preserves primary exception and closes connection.
+
+        Validates all 4 combinations across tenant_transaction and worker_elevated_transaction:
+        1) tenant_transaction with owns_connection=False + ZeroDivisionError -> ZeroDivisionError preserved, real_conn.closed is True, cursor() raises InterfaceError
+        2) tenant_transaction with owns_connection=True + KeyError -> KeyError preserved, real_conn.closed is True, cursor() raises InterfaceError
+        3) worker_elevated_transaction with owns_connection=False + ZeroDivisionError -> ZeroDivisionError preserved, real_conn.closed is True, cursor() raises InterfaceError
+        4) worker_elevated_transaction with owns_connection=True + ValueError -> ValueError preserved, real_conn.closed is True, cursor() raises InterfaceError
+        """
+        # 1. tenant_transaction with owns_connection=False, primary exception (ZeroDivisionError)
+        real_conn = get_db_connection()
+        proxy = _FailingRollbackConnection(real_conn)
+        with self.assertRaises(ZeroDivisionError) as ctx_tt_unowned:
+            with tenant_transaction(self.TENANT_A_ID, proxy):
+                with proxy.cursor() as cur:
+                    cur.execute("SELECT 1;")
+                _ = 1 / 0
+        self.assertEqual(str(ctx_tt_unowned.exception), "division by zero")
+        self.assertTrue(real_conn.closed)
+        with self.assertRaises(psycopg2.InterfaceError):
+            real_conn.cursor()
+
+        # 2. tenant_transaction with owns_connection=True, primary exception (KeyError)
+        real_conn = get_db_connection()
+        proxy = _FailingRollbackConnection(real_conn)
+        with patch("app.core.database.get_db_connection", return_value=proxy):
+            with self.assertRaises(KeyError) as ctx_tt_owned:
+                with tenant_transaction(self.TENANT_A_ID):
+                    raise KeyError("primary_tenant_tx_error")
+        self.assertEqual(str(ctx_tt_owned.exception), "'primary_tenant_tx_error'")
+        self.assertTrue(real_conn.closed)
+        with self.assertRaises(psycopg2.InterfaceError):
+            real_conn.cursor()
+
+        # 3. worker_elevated_transaction with owns_connection=False, primary exception (ZeroDivisionError)
+        real_conn = get_db_connection()
+        proxy = _FailingRollbackConnection(real_conn)
+        with self.assertRaises(ZeroDivisionError) as ctx_wt_unowned:
+            with worker_elevated_transaction("worker-test", proxy):
+                with proxy.cursor() as cur:
+                    cur.execute("SELECT 1;")
+                _ = 1 / 0
+        self.assertEqual(str(ctx_wt_unowned.exception), "division by zero")
+        self.assertTrue(real_conn.closed)
+        with self.assertRaises(psycopg2.InterfaceError):
+            real_conn.cursor()
+
+        # 4. worker_elevated_transaction with owns_connection=True, primary exception (ValueError)
+        real_conn = get_db_connection()
+        proxy = _FailingRollbackConnection(real_conn)
+        with patch("app.core.database.get_db_connection", return_value=proxy):
+            with self.assertRaises(ValueError) as ctx_wt_owned:
+                with worker_elevated_transaction("worker-test"):
+                    raise ValueError("primary_worker_val_err")
+        self.assertEqual(str(ctx_wt_owned.exception), "primary_worker_val_err")
+        self.assertTrue(real_conn.closed)
+        with self.assertRaises(psycopg2.InterfaceError):
+            real_conn.cursor()
+
+    # =========================================================================
+    # SCENARIO 9: Disposable Port Locked to 5433 Against Env Override
+    # =========================================================================
+    def test_scenario_9_disposable_port_locked_to_5433_against_env_override(self):
+        """Hard-lock port 5433 against environment variable overrides.
+
+        Validates both DATABASE_URL path and discrete credentials path:
+        1) DATABASE_URL path: Override DATABASE_URL, POSTGRES_PORT, and EXPECTED_DISPOSABLE_PG_PORT to 5432
+           -> get_db_connection() raises RuntimeError fail-closed and psycopg2.connect is never called.
+        2) Discrete parameters path: Empty DATABASE_URL with POSTGRES_HOST=127.0.0.1, POSTGRES_PORT=5432,
+           POSTGRES_DB=test_boontrack, POSTGRES_USER=postgres, POSTGRES_PASSWORD=postgres,
+           and EXPECTED_DISPOSABLE_PG_PORT=5432 -> get_db_connection() raises RuntimeError fail-closed
+           and psycopg2.connect is never called.
+        """
+        # 1. DATABASE_URL path
+        env_override_url = {
+            "DATABASE_URL": "postgresql://postgres@127.0.0.1:5432/test_boontrack",
+            "POSTGRES_PORT": "5432",
+            "EXPECTED_DISPOSABLE_PG_PORT": "5432",
+        }
+        with patch.dict(os.environ, env_override_url):
+            with patch("app.core.database.psycopg2.connect") as mock_connect:
+                with self.assertRaises(RuntimeError) as ctx_url:
+                    get_db_connection()
+                self.assertIn("[SECURITY FAIL-CLOSED]", str(ctx_url.exception))
+                self.assertIn("5432", str(ctx_url.exception))
+                self.assertIn("5433", str(ctx_url.exception))
+                mock_connect.assert_not_called()
+
+        # 2. Discrete parameters path
+        env_override_discrete = {
+            "DATABASE_URL": "",
+            "POSTGRES_HOST": "127.0.0.1",
+            "POSTGRES_PORT": "5432",
+            "POSTGRES_DB": "test_boontrack",
+            "POSTGRES_USER": "postgres",
+            "POSTGRES_PASSWORD": "postgres",
+            "EXPECTED_DISPOSABLE_PG_PORT": "5432",
+        }
+        with patch.dict(os.environ, env_override_discrete):
+            with patch("app.core.database.psycopg2.connect") as mock_connect:
+                with self.assertRaises(RuntimeError) as ctx_discrete:
+                    get_db_connection()
+                self.assertIn("[SECURITY FAIL-CLOSED]", str(ctx_discrete.exception))
+                self.assertIn("5432", str(ctx_discrete.exception))
+                self.assertIn("5433", str(ctx_discrete.exception))
+                mock_connect.assert_not_called()
 
 
 if __name__ == "__main__":

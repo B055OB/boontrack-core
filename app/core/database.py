@@ -90,9 +90,12 @@ def normalize_db_row(
 
 
 
+DISPOSABLE_TARGET_PORT = 5433
+
+
 def _validate_disposable_target_port(dsn: Optional[str] = None, port: Optional[Any] = None) -> int:
     """Validates that the target PostgreSQL port is an integer in 1..65535 and strictly
-    matches the expected disposable test port (EXPECTED_DISPOSABLE_PG_PORT / POSTGRES_PORT, default 5433).
+    matches the expected disposable test port (DISPOSABLE_TARGET_PORT = 5433).
     Fails closed (raises RuntimeError) if port is missing, invalid, or mismatched.
     """
     target_port_raw: Any = None
@@ -132,21 +135,10 @@ def _validate_disposable_target_port(dsn: Optional[str] = None, port: Optional[A
             f"[SECURITY FAIL-CLOSED] Target PostgreSQL port {parsed_target_port} is out of valid range (1..65535)."
         )
 
-    expected_port_raw = (
-        os.getenv("EXPECTED_DISPOSABLE_PG_PORT")
-        or os.getenv("POSTGRES_PORT")
-        or (getattr(settings, "POSTGRES_PORT", None) if "settings" in globals() else None)
-        or "5433"
-    )
-    try:
-        expected_port = int(str(expected_port_raw).strip())
-    except (ValueError, TypeError):
-        expected_port = 5433
-
-    if parsed_target_port != expected_port:
+    if parsed_target_port != DISPOSABLE_TARGET_PORT:
         raise RuntimeError(
             f"[SECURITY FAIL-CLOSED] Target PostgreSQL port {parsed_target_port} does not match "
-            f"expected disposable port {expected_port} (configured via EXPECTED_DISPOSABLE_PG_PORT / POSTGRES_PORT)."
+            f"expected disposable port {DISPOSABLE_TARGET_PORT}."
         )
 
     return parsed_target_port
@@ -162,11 +154,11 @@ def get_db_connection():
         _validate_disposable_target_port(dsn=database_url)
         return psycopg2.connect(database_url)
 
-    host = settings.POSTGRES_HOST or os.getenv("POSTGRES_HOST")
-    port = settings.POSTGRES_PORT or os.getenv("POSTGRES_PORT", "5432")
-    dbname = settings.POSTGRES_DB or os.getenv("POSTGRES_DB")
-    user = settings.POSTGRES_USER or os.getenv("POSTGRES_USER")
-    password = settings.POSTGRES_PASSWORD or os.getenv("POSTGRES_PASSWORD")
+    host = os.getenv("POSTGRES_HOST") or settings.POSTGRES_HOST
+    port = os.getenv("POSTGRES_PORT") or settings.POSTGRES_PORT or "5432"
+    dbname = os.getenv("POSTGRES_DB") or settings.POSTGRES_DB
+    user = os.getenv("POSTGRES_USER") or settings.POSTGRES_USER
+    password = os.getenv("POSTGRES_PASSWORD") or settings.POSTGRES_PASSWORD
 
     missing = []
     if not host:
@@ -278,7 +270,12 @@ def tenant_transaction(arg1: Any, arg2: Optional[Any] = None):
     except BaseException as exc:
         primary_exc = exc
         if conn is not None and not conn.closed:
-            conn.rollback()
+            try:
+                conn.rollback()
+            except Exception as rb_exc:
+                logger.warning(f"[DB_CLEANUP] Rollback failed during primary exception: {rb_exc}")
+                if not conn.closed:
+                    conn.close()
         raise
     finally:
         cleanup_exc: Optional[Exception] = None
@@ -356,7 +353,12 @@ def worker_elevated_transaction(worker_name: str, conn: Optional[Any] = None):
     except BaseException as exc:
         primary_exc = exc
         if conn is not None and not conn.closed:
-            conn.rollback()
+            try:
+                conn.rollback()
+            except Exception as rb_exc:
+                logger.warning(f"[DB_CLEANUP] Rollback failed during primary exception: {rb_exc}")
+                if not conn.closed:
+                    conn.close()
         raise
     finally:
         cleanup_exc: Optional[Exception] = None
