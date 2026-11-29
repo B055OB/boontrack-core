@@ -19,6 +19,21 @@ class TestSaaSBillingP0PostgresE2E(unittest.IsolatedAsyncioTestCase):
     BUSINESS_ID = "ci-saas-xendit-business"
 
     def setUp(self):
+        from app.core.database import get_db_connection
+        conn = get_db_connection()
+        try:
+            with conn.cursor() as cur:
+                cur.execute(
+                    """
+                    DELETE FROM public.payment_outbox_events
+                    WHERE delivery_status = 'PENDING'
+                      AND event_type LIKE 'SAAS%';
+                    """
+                )
+            conn.commit()
+        finally:
+            conn.close()
+
         self.suffix = uuid4().hex
         self.reference = "saas-e2e-" + self.suffix
         self.idempotency_key = "saas-e2e-idem-" + self.suffix
@@ -36,6 +51,22 @@ class TestSaaSBillingP0PostgresE2E(unittest.IsolatedAsyncioTestCase):
                 policy_id="CI-APPROVED-TAX-POLICY",
             ),
         )
+
+    def tearDown(self):
+        from app.core.database import get_db_connection
+        conn = get_db_connection()
+        try:
+            with conn.cursor() as cur:
+                cur.execute(
+                    """
+                    DELETE FROM public.payment_outbox_events
+                    WHERE order_id = %s OR idempotency_key = %s;
+                    """,
+                    (self.reference, "saas-intent:" + self.idempotency_key),
+                )
+            conn.commit()
+        finally:
+            conn.close()
 
     def _create_purchase(self):
         purchase = self.repository.create_purchase(

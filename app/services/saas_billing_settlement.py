@@ -3,10 +3,11 @@ from __future__ import annotations
 
 import hashlib
 import json
+import uuid
 from collections.abc import Mapping
 from typing import Any, Callable
 
-from app.core.database import get_db_connection
+from app.core.database import get_db_connection, tenant_transaction, worker_elevated_transaction
 
 
 class SaaSSettlementError(RuntimeError):
@@ -14,6 +15,20 @@ class SaaSSettlementError(RuntimeError):
         self.code = code
         self.status_code = status_code
         super().__init__(code)
+
+
+def _validate_canonical_tenant_id(tenant_id: Any) -> str:
+    """Validate canonical_tenant_id is a non-empty, valid UUID before executing tenant mutations."""
+    if tenant_id is None:
+        raise SaaSSettlementError("BILLING_CANONICAL_TENANT_REQUIRED", 422)
+    raw = str(tenant_id).strip()
+    if not raw:
+        raise SaaSSettlementError("BILLING_CANONICAL_TENANT_REQUIRED", 422)
+    try:
+        parsed = uuid.UUID(raw)
+        return str(parsed)
+    except (ValueError, AttributeError, TypeError):
+        raise SaaSSettlementError("BILLING_CANONICAL_TENANT_INVALID", 422)
 
 
 def _payload_data(payload: Mapping[str, Any]) -> Mapping[str, Any]:
@@ -127,6 +142,87 @@ class SaaSBillingSettlementRepository:
             conn = self._connection_factory()
             if conn is None or getattr(conn, "closed", False):
                 raise SaaSSettlementError("BILLING_DATABASE_UNAVAILABLE", 503)
+
+            # Phase 1: Privileged cross-tenant lookup
+            purchase = self.resolve_privileged_purchase_record(conn, purchase_ref)
+            tenant_id = _validate_canonical_tenant_id(purchase["canonical_tenant_id"])
+
+            if str(purchase["environment"]) != "sandbox":
+                raise SaaSSettlementError("BILLING_PRODUCTION_SETTLEMENT_FORBIDDEN", 403)
+            if str(purchase["stored_profile_id"]) != callback_profile_id:
+                raise SaaSSettlementError("BILLING_CREDENTIAL_PROFILE_MISMATCH", 403)
+            if str(purchase["stored_invoice_id"] or "") != invoice_id:
+                raise SaaSSettlementError("BILLING_PROVIDER_INVOICE_MISMATCH")
+            if str(purchase["purchase_currency"]).upper() != currency or int(purchase["total"]) != amount:
+                raise SaaSSettlementError("BILLING_PROVIDER_AMOUNT_MISMATCH")
+
+            line_items = _json_value(purchase["line_items_raw"])
+            if not isinstance(line_items, list) or not line_items:
+                raise SaaSSettlementError("BILLING_PURCHASE_LINE_ITEMS_INVALID")
+            normalized_lines: list[dict[str, Any]] = []
+            line_sum = 0
+            for line in line_items:
+                if not isinstance(line, Mapping):
+                    raise SaaSSettlementError("BILLING_PURCHASE_LINE_ITEMS_INVALID")
+                sku = _required_text(line.get("sku"), "BILLING_PURCHASE_SKU_INVALID")
+                line_amount = _strict_positive_int(line.get("line_amount_idr"), "BILLING_PURCHASE_LINE_AMOUNT_INVALID")
+                quantity = _strict_positive_int(line.get("quantity"), "BILLING_PURCHASE_QUANTITY_INVALID")
+                entitlement_key = _required_text(line.get("entitlement_key"), "BILLING_ENTITLEMENT_KEY_INVALID")
+                credit_units = line.get("credit_units") or 0
+                if isinstance(credit_units, bool) or not isinstance(credit_units, int) or credit_units < 0:
+                    raise SaaSSettlementError("BILLING_CREDIT_UNITS_INVALID")
+                validity_days = line.get("entitlement_validity_days")
+                if validity_days is not None and (
+                    isinstance(validity_days, bool) or not isinstance(validity_days, int) or validity_days < 1
+                ):
+                    raise SaaSSettlementError("BILLING_ENTITLEMENT_VALIDITY_INVALID")
+                normalized_lines.append({
+                    "sku": sku, "line_amount_idr": line_amount, "quantity": quantity,
+                    "entitlement_key": entitlement_key, "credit_units": credit_units,
+                    "validity_days": validity_days,
+                })
+                line_sum += line_amount
+            subtotal = int(purchase["subtotal"])
+            tax_amount = int(purchase["tax_amount"])
+            total = int(purchase["total"])
+            if line_sum != subtotal or total not in {subtotal, subtotal + tax_amount}:
+                raise SaaSSettlementError("BILLING_PURCHASE_SNAPSHOT_TOTAL_MISMATCH")
+
+            # Phase 2: Isolated tenant-scoped mutation
+            return self.apply_tenant_settlement_mutation(
+                conn,
+                canonical_tenant_id=tenant_id,
+                purchase=purchase,
+                provider_event_id=provider_event_id,
+                payload_hash=payload_hash,
+                normalized_lines=normalized_lines,
+                subtotal=subtotal,
+                tax_amount=tax_amount,
+                total=total,
+            )
+        except SaaSSettlementError:
+            if conn is not None and not getattr(conn, "closed", True):
+                conn.rollback()
+            raise
+        except Exception as exc:
+            if conn is not None and not getattr(conn, "closed", True):
+                conn.rollback()
+            raise SaaSSettlementError("BILLING_SETTLEMENT_TRANSACTION_FAILED", 503) from exc
+        finally:
+            if conn is not None and not getattr(conn, "closed", True):
+                conn.close()
+
+    def resolve_privileged_purchase_record(
+        self,
+        conn: Any,
+        purchase_ref: str,
+    ) -> dict[str, Any]:
+        """Privileged cross-tenant lookup to resolve canonical purchase and tenant identity.
+
+        Executed under service_role because incoming webhook callbacks carry no client tenant context.
+        Guarantees strict connection hygiene and resets role immediately.
+        """
+        with worker_elevated_transaction("saas_settlement_lookup", conn):
             with conn.cursor() as cur:
                 cur.execute(
                     """
@@ -144,20 +240,68 @@ class SaaSBillingSettlementRepository:
                 row = cur.fetchone()
                 if not row:
                     raise SaaSSettlementError("BILLING_PURCHASE_NOT_FOUND", 404)
-                (
-                    purchase_id, tenant_id, product, request_reference, catalog_version,
-                    line_items_raw, subtotal, tax_policy_id, tax_amount, total, purchase_currency,
-                    payment_status, payment_intent_id, environment, stored_profile_id, stored_invoice_id,
-                ) = row
-                if str(environment) != "sandbox":
-                    raise SaaSSettlementError("BILLING_PRODUCTION_SETTLEMENT_FORBIDDEN", 403)
-                if str(stored_profile_id) != callback_profile_id:
-                    raise SaaSSettlementError("BILLING_CREDENTIAL_PROFILE_MISMATCH", 403)
-                if str(stored_invoice_id or "") != invoice_id:
-                    raise SaaSSettlementError("BILLING_PROVIDER_INVOICE_MISMATCH")
-                if str(purchase_currency).upper() != currency or int(total) != amount:
-                    raise SaaSSettlementError("BILLING_PROVIDER_AMOUNT_MISMATCH")
-                if str(payment_status) == "PAID":
+                return {
+                    "id": str(row[0]),
+                    "canonical_tenant_id": str(row[1]),
+                    "product": str(row[2]),
+                    "request_reference": str(row[3]),
+                    "catalog_version": str(row[4]),
+                    "line_items_raw": row[5],
+                    "subtotal": row[6],
+                    "tax_policy_id": str(row[7]),
+                    "tax_amount": row[8],
+                    "total": row[9],
+                    "purchase_currency": str(row[10]),
+                    "payment_status": str(row[11]),
+                    "payment_intent_id": str(row[12]),
+                    "environment": str(row[13]),
+                    "stored_profile_id": str(row[14]),
+                    "stored_invoice_id": str(row[15]) if row[15] is not None else None,
+                }
+
+    def apply_tenant_settlement_mutation(
+        self,
+        conn: Any,
+        *,
+        canonical_tenant_id: str,
+        purchase: dict[str, Any],
+        provider_event_id: str,
+        payload_hash: str,
+        normalized_lines: list[dict[str, Any]],
+        subtotal: int,
+        tax_amount: int,
+        total: int,
+    ) -> dict[str, Any]:
+        """Executes all settlement mutations strictly under tenant_transaction(canonical_tenant_id).
+
+        Runs with ROLE authenticated and app.current_tenant_id set to canonical_tenant_id.
+        Service_role privileges are never extended to merchant mutations.
+        """
+        purchase_id = purchase["id"]
+        tenant_id = canonical_tenant_id
+        product = purchase["product"]
+        request_reference = purchase["request_reference"]
+        catalog_version = purchase["catalog_version"]
+        tax_policy_id = purchase["tax_policy_id"]
+        payment_intent_id = purchase["payment_intent_id"]
+
+        with tenant_transaction(canonical_tenant_id, conn):
+            with conn.cursor() as cur:
+                cur.execute(
+                    """
+                    SELECT payment_status
+                    FROM public.saas_billing_purchases
+                    WHERE id = %s
+                    FOR UPDATE;
+                    """,
+                    (purchase_id,),
+                )
+                status_row = cur.fetchone()
+                if not status_row:
+                    raise SaaSSettlementError("BILLING_PURCHASE_NOT_FOUND", 404)
+                payment_status = str(status_row[0])
+
+                if payment_status == "PAID":
                     cur.execute(
                         """
                         SELECT payload_sha256 FROM public.saas_billing_webhook_events
@@ -167,10 +311,6 @@ class SaaSBillingSettlementRepository:
                     )
                     prior = cur.fetchone()
                     if prior:
-                        # Critical identifiers, business scope, currency, and amount were
-                        # validated above. Optional callback fields may differ on redelivery
-                        # or reconciliation, but a paid invoice can never create a second ledger.
-                        conn.commit()
                         return {
                             "purchase_id": str(purchase_id), "duplicate": True,
                             "ledger_entries": 0, "entitlement_events": 0,
@@ -190,7 +330,6 @@ class SaaSBillingSettlementRepository:
                 prior = cur.fetchone()
                 if prior:
                     if str(prior[0]) == payload_hash and str(prior[1]) == "PROCESSED":
-                        conn.commit()
                         return {
                             "purchase_id": str(purchase_id), "duplicate": True,
                             "ledger_entries": 0, "entitlement_events": 0,
@@ -205,37 +344,7 @@ class SaaSBillingSettlementRepository:
                         """,
                         (provider_event_id,),
                     )
-                    conn.commit()
                     raise SaaSSettlementError("BILLING_DUPLICATE_EVENT_PAYLOAD_MISMATCH", 409)
-
-                line_items = _json_value(line_items_raw)
-                if not isinstance(line_items, list) or not line_items:
-                    raise SaaSSettlementError("BILLING_PURCHASE_LINE_ITEMS_INVALID")
-                normalized_lines: list[dict[str, Any]] = []
-                line_sum = 0
-                for line in line_items:
-                    if not isinstance(line, Mapping):
-                        raise SaaSSettlementError("BILLING_PURCHASE_LINE_ITEMS_INVALID")
-                    sku = _required_text(line.get("sku"), "BILLING_PURCHASE_SKU_INVALID")
-                    line_amount = _strict_positive_int(line.get("line_amount_idr"), "BILLING_PURCHASE_LINE_AMOUNT_INVALID")
-                    quantity = _strict_positive_int(line.get("quantity"), "BILLING_PURCHASE_QUANTITY_INVALID")
-                    entitlement_key = _required_text(line.get("entitlement_key"), "BILLING_ENTITLEMENT_KEY_INVALID")
-                    credit_units = line.get("credit_units") or 0
-                    if isinstance(credit_units, bool) or not isinstance(credit_units, int) or credit_units < 0:
-                        raise SaaSSettlementError("BILLING_CREDIT_UNITS_INVALID")
-                    validity_days = line.get("entitlement_validity_days")
-                    if validity_days is not None and (
-                        isinstance(validity_days, bool) or not isinstance(validity_days, int) or validity_days < 1
-                    ):
-                        raise SaaSSettlementError("BILLING_ENTITLEMENT_VALIDITY_INVALID")
-                    normalized_lines.append({
-                        "sku": sku, "line_amount_idr": line_amount, "quantity": quantity,
-                        "entitlement_key": entitlement_key, "credit_units": credit_units,
-                        "validity_days": validity_days,
-                    })
-                    line_sum += line_amount
-                if line_sum != int(subtotal) or int(total) not in {int(subtotal), int(subtotal) + int(tax_amount)}:
-                    raise SaaSSettlementError("BILLING_PURCHASE_SNAPSHOT_TOTAL_MISMATCH")
 
                 cur.execute(
                     """
@@ -367,20 +476,8 @@ class SaaSBillingSettlementRepository:
                     """,
                     (webhook_event_id,),
                 )
-            conn.commit()
             return {
                 "purchase_id": str(purchase_id), "duplicate": False,
                 "ledger_entries": ledger_count, "entitlement_events": entitlement_count,
                 "payment_status": "PAID",
             }
-        except SaaSSettlementError:
-            if conn is not None and not getattr(conn, "closed", True):
-                conn.rollback()
-            raise
-        except Exception as exc:
-            if conn is not None and not getattr(conn, "closed", True):
-                conn.rollback()
-            raise SaaSSettlementError("BILLING_SETTLEMENT_TRANSACTION_FAILED", 503) from exc
-        finally:
-            if conn is not None and not getattr(conn, "closed", True):
-                conn.close()
