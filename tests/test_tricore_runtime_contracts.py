@@ -792,3 +792,307 @@ class TestDisposablePortGuardRuntimeMode(unittest.TestCase):
                     user="postgres",
                     password="runtime-password",
                 )
+
+
+
+# ---------------------------------------------------------------------------
+# Stage 4 Blocker 1A: canonical tenant UUID & real product count under Supabase-style RLS
+# ---------------------------------------------------------------------------
+# The staging Supabase schema differs from migration 027: the `authenticated` role has no
+# privilege on public.tenants / shop_subscriptions, and products RLS keys off
+# request.jwt.claims.tenant_id (not app.current_tenant_id). These tests model exactly that
+# with an in-process fake so they never touch a real database (and never port 5432/5433).
+
+BLOCKER_ONLINEBOOST_TID = "11111111-1111-1111-1111-111111111111"
+BLOCKER_AUDIT_TID = "2f9cc4af-4b81-44c3-9009-69c7c8bc0765"
+BLOCKER_FREE_TID = "33333333-3333-3333-3333-333333333333"
+BLOCKER_OTHER_TID = "11111111-2222-3333-4444-555555555555"
+
+_BLOCKER_TENANT_COLS = [
+    "id", "slug", "name", "tier", "status", "is_active",
+    "trial_ends_at", "subscription_ends_at", "metadata",
+]
+_BLOCKER_PRODUCT_COLS = ["id", "tenant_id", "slug", "title", "name", "is_active", "is_available", "created_at"]
+
+
+class _BlockerPermissionDenied(Exception):
+    pass
+
+
+class _BlockerState:
+    def __init__(self, tenants: list[dict], products: list[dict]):
+        self.tenants = tenants
+        self.products = products
+        self.role = "service"
+        self.app_tenant = None
+        self.jwt_tenant = None
+        self.executed: list[tuple] = []
+
+
+class _BlockerCursor:
+    def __init__(self, state: _BlockerState):
+        self.s = state
+        self._rows: list[tuple] = []
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        return False
+
+    @staticmethod
+    def _selected(text: str) -> list[str]:
+        return text.split(" FROM ")[0][len("SELECT "):].split(", ")
+
+    def execute(self, sql, params=None):
+        s = self.s
+        text = " ".join(str(sql).split())
+        s.executed.append((s.role, text, params, s.app_tenant, s.jwt_tenant))
+        self._rows = []
+        if text.startswith("SET LOCAL ROLE authenticated"):
+            s.role = "authenticated"
+        elif text.startswith("RESET ROLE"):
+            s.role, s.app_tenant, s.jwt_tenant = "service", None, None
+        elif "set_config('app.current_tenant_id'" in text:
+            s.app_tenant = params[0]
+        elif "set_config('request.jwt.claims'" in text:
+            s.jwt_tenant = json.loads(params[0]).get("tenant_id")
+        elif "information_schema.columns" in text:
+            table = params[0]
+            if table == "tenants" and s.role != "authenticated":
+                self._rows = [(c,) for c in _BLOCKER_TENANT_COLS]
+            elif table == "products":
+                self._rows = [(c,) for c in _BLOCKER_PRODUCT_COLS]
+        elif "FROM public.tenants" in text:
+            if s.role == "authenticated":
+                raise _BlockerPermissionDenied("permission denied for table tenants")
+            cols = self._selected(text)
+            target = str(params[0]).lower()
+            for t in s.tenants:
+                if t["id"].lower() == target or t["slug"].lower() == target:
+                    self._rows = [tuple(t.get(c) for c in cols)]
+                    break
+        elif "to_regclass('public.products')" in text:
+            self._rows = [("products",)]
+        elif "to_regclass(" in text:
+            self._rows = [(None,)]
+        elif "FROM public.products" in text:
+            cols = self._selected(text)
+            tid = params[0]
+            if s.role == "authenticated" and s.jwt_tenant != tid:
+                self._rows = []  # RLS: products_merchant_manage_own
+            else:
+                self._rows = [
+                    tuple(p.get(c) for c in cols)
+                    for p in s.products
+                    if p["tenant_id"] == tid
+                ]
+
+    def fetchone(self):
+        return self._rows[0] if self._rows else None
+
+    def fetchall(self):
+        return list(self._rows)
+
+
+class _BlockerConn:
+    def __init__(self, state: _BlockerState):
+        self.state = state
+        self.closed = False
+
+    def cursor(self):
+        return _BlockerCursor(self.state)
+
+    def commit(self):
+        pass
+
+    def rollback(self):
+        pass
+
+    def close(self):
+        self.closed = True
+
+
+def _blocker_state(*, onlineboost_active: int = 7) -> _BlockerState:
+    def tenant(tid, slug, tier):
+        return {
+            "id": tid, "slug": slug, "name": slug, "tier": tier, "status": "active",
+            "is_active": True, "trial_ends_at": None, "subscription_ends_at": None, "metadata": {},
+        }
+
+    base = datetime(2026, 11, 1, tzinfo=timezone.utc)
+
+    def prods(tid, prefix, count, *, inactive=0):
+        rows = []
+        for i in range(count + inactive):
+            rows.append({
+                "id": f"{prefix}-{i + 1:02d}", "tenant_id": tid, "slug": f"{prefix}-{i + 1:02d}",
+                "title": f"{prefix} {i + 1}", "name": f"{prefix} {i + 1}",
+                "is_active": i < count, "is_available": True,
+                "created_at": base + timedelta(hours=i),
+            })
+        return rows
+
+    return _BlockerState(
+        tenants=[
+            tenant(BLOCKER_ONLINEBOOST_TID, "onlineboost", "PRO_SCALE"),
+            tenant(BLOCKER_AUDIT_TID, "staging-merchant-audit", "PRO"),
+            tenant(BLOCKER_FREE_TID, "free-shop", "FREE"),
+            tenant(BLOCKER_OTHER_TID, "toko-demo", "FREE"),
+        ],
+        products=(
+            prods(BLOCKER_ONLINEBOOST_TID, "ob", onlineboost_active, inactive=1)
+            + prods(BLOCKER_AUDIT_TID, "audit", 2)
+            + prods(BLOCKER_FREE_TID, "free", 7)
+            + prods(BLOCKER_OTHER_TID, "other", 3)
+        ),
+    )
+
+
+class TestBlocker1ACanonicalTenantAndProductCount(unittest.TestCase):
+    def setUp(self):
+        self.state = _blocker_state()
+        self.repo = SaaSBillingRepository(connection_factory=lambda: _BlockerConn(self.state))
+
+    def test_canonical_tenant_id_equals_public_tenants_id(self):
+        for slug, expected in (
+            ("onlineboost", BLOCKER_ONLINEBOOST_TID),
+            ("staging-merchant-audit", BLOCKER_AUDIT_TID),
+        ):
+            by_slug = self.repo.get_tenant_subscription_status(tenant_slug_or_id=slug)
+            by_uuid = self.repo.get_tenant_subscription_status(tenant_slug_or_id=expected)
+            for state in (by_slug, by_uuid):
+                self.assertEqual(state["canonical_tenant_id"], expected)
+                self.assertEqual(state["tenant_id"], expected)
+                self.assertEqual(state["tenant_slug"], slug)
+
+    def test_tenants_table_is_never_queried_under_authenticated_role(self):
+        self.repo.get_tenant_product_quota(tenant_slug_or_id="onlineboost")
+        for role, text, *_ in self.state.executed:
+            if "public.tenants" in text:
+                self.assertEqual(role, "service", text)
+
+    def test_persisted_active_product_count_reads_actual_active_rows(self):
+        quota = self.repo.get_tenant_product_quota(tenant_slug_or_id="onlineboost")
+        # 7 active + 1 inactive row in the fixture: only is_active = true counts.
+        self.assertEqual(quota.canonical_tenant_id, BLOCKER_ONLINEBOOST_TID)
+        self.assertEqual(quota.plan_code, "SHOP_ADS_PERFORMANCE")
+        self.assertEqual(quota.persisted_active_product_count, 7)
+        self.assertEqual(quota.effective_active_product_count, 7)
+        self.assertIsNone(quota.product_limit)
+        self.assertIsNone(quota.remaining_product_slots)
+        self.assertTrue(quota.can_create_product)
+        self.assertFalse(quota.is_over_quota)
+        self.assertEqual(len(quota.items), 7)
+
+    def test_free_plan_limit_is_applied_consistently_to_real_count(self):
+        quota = self.repo.get_tenant_product_quota(tenant_slug_or_id="free-shop")
+        self.assertEqual(quota.plan_code, "SHOP_FREE_FOREVER")
+        self.assertEqual(quota.persisted_active_product_count, 7)
+        self.assertEqual(quota.product_limit, 5)
+        self.assertEqual(quota.effective_active_product_count, 5)
+        self.assertEqual(quota.remaining_product_slots, 0)
+        self.assertFalse(quota.can_create_product)
+        self.assertTrue(quota.is_over_quota)
+
+    def test_product_reads_are_scoped_to_the_single_canonical_tenant(self):
+        audit = self.repo.get_tenant_product_quota(tenant_slug_or_id="staging-merchant-audit")
+        self.assertEqual(audit.persisted_active_product_count, 2)
+        other = self.repo.get_tenant_product_quota(tenant_slug_or_id="toko-demo")
+        self.assertEqual(other.persisted_active_product_count, 3)
+        product_queries = [e for e in self.state.executed if "FROM public.products" in e[1]]
+        self.assertTrue(product_queries)
+        for role, _text, params, app_tenant, jwt_tenant in product_queries:
+            self.assertEqual(role, "authenticated")
+            self.assertEqual(app_tenant, params[0])
+            self.assertEqual(jwt_tenant, params[0])
+
+    def test_unknown_tenant_fails_closed(self):
+        from app.services.saas_billing_repository import SaaSBillingRepositoryError
+
+        with self.assertRaises(SaaSBillingRepositoryError) as ctx:
+            self.repo.get_tenant_subscription_status(tenant_slug_or_id="does-not-exist")
+        self.assertEqual(str(ctx.exception), "BILLING_CANONICAL_TENANT_NOT_FOUND")
+
+
+class TestBlocker1ARoutesUseAuthoritativeTenant(unittest.TestCase):
+    def setUp(self):
+        self._sb_patch = patch("app.services.whatsapp_service.get_supabase", return_value=None)
+        self._sb_patch.start()
+        self.state = _blocker_state()
+        self._db_patch = patch(
+            "app.services.saas_billing_repository.get_db_connection",
+            side_effect=lambda: _BlockerConn(self.state),
+        )
+        self._db_patch.start()
+        self.app = FastAPI()
+        self.app.include_router(saas_billing_router)
+        self.client = TestClient(self.app)
+        # Simulate the poisoned process-local registry observed on staging:
+        # a random, non-canonical UUID cached for the same slug.
+        self.random_tid = str(uuid4())
+        onboarding_service._tenants_by_slug["onlineboost"] = {
+            "id": self.random_tid, "slug": "onlineboost", "tier": "STARTER", "is_active": True, "metadata": {},
+        }
+        self.token = _issue_core_jwt(tenant_slug="onlineboost", tenant_id=BLOCKER_ONLINEBOOST_TID)
+
+    def tearDown(self):
+        onboarding_service._tenants_by_slug.pop("onlineboost", None)
+        self._db_patch.stop()
+        self._sb_patch.stop()
+
+    def _get(self, suffix: str):
+        return self.client.get(
+            f"/api/v1/saas-billing/tenants/onlineboost/{suffix}",
+            headers={"Authorization": f"Bearer {self.token}"},
+        )
+
+    def test_endpoints_return_public_tenants_id_and_real_counts_despite_poisoned_registry(self):
+        sub = self._get("subscription-status")
+        self.assertEqual(sub.status_code, 200)
+        self.assertEqual(sub.json()["canonical_tenant_id"], BLOCKER_ONLINEBOOST_TID)
+        self.assertNotEqual(sub.json()["canonical_tenant_id"], self.random_tid)
+        self.assertEqual(sub.json()["effective_plan_code"], "SHOP_ADS_PERFORMANCE")
+        self.assertEqual(sub.json()["entitlement_source"], "PAID")
+
+        quota = self._get("product-quota")
+        self.assertEqual(quota.status_code, 200)
+        body = quota.json()
+        self.assertEqual(body["canonical_tenant_id"], BLOCKER_ONLINEBOOST_TID)
+        self.assertEqual(body["persisted_active_product_count"], 7)
+        self.assertEqual(body["effective_active_product_count"], 7)
+        self.assertIsNone(body["product_limit"])
+        self.assertTrue(body["can_create_product"])
+
+    def test_outside_dev_test_unavailable_authoritative_source_fails_closed_503(self):
+        from app.services.saas_billing_repository import SaaSBillingRepositoryError
+
+        with (
+            patch("app.routes.saas_billing_routes._synthetic_fallback_allowed", return_value=False),
+            patch(
+                "app.services.saas_billing_repository.SaaSBillingRepository.get_tenant_subscription_status",
+                side_effect=SaaSBillingRepositoryError("BILLING_DATABASE_UNAVAILABLE"),
+            ),
+        ):
+            sub = self._get("subscription-status")
+            self.assertEqual(sub.status_code, 503)
+            self.assertEqual(sub.json()["error"]["code"], "BILLING_TENANT_STATE_UNAVAILABLE")
+            self.assertNotIn(self.random_tid, sub.text)
+
+            quota = self._get("product-quota")
+            self.assertEqual(quota.status_code, 503)
+            self.assertNotIn(self.random_tid, quota.text)
+
+    def test_outside_dev_test_product_lookup_failure_never_reports_zero(self):
+        from app.services.saas_billing_repository import SaaSBillingRepositoryError
+
+        with (
+            patch("app.routes.saas_billing_routes._synthetic_fallback_allowed", return_value=False),
+            patch(
+                "app.services.saas_billing_repository.SaaSBillingRepository.list_tenant_products_for_quota",
+                side_effect=SaaSBillingRepositoryError("BILLING_PRODUCT_QUOTA_LOOKUP_FAILED"),
+            ),
+        ):
+            quota = self._get("product-quota")
+            self.assertEqual(quota.status_code, 503)
+            self.assertEqual(quota.json()["error"]["code"], "CORE_BILLING_UNAVAILABLE")

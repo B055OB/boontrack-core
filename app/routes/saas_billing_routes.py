@@ -216,6 +216,17 @@ async def reconcile_saas_payment_intent(intent_id: str, request: Request) -> JSO
     return _error("BILLING_RECONCILIATION_NOT_AVAILABLE", 503, retryable=True)
 
 
+def _synthetic_fallback_allowed() -> bool:
+    """In-memory/permissive tenant fallbacks are permitted only in dev/test processes.
+
+    Outside dev/test (e.g. Railway staging/production) they would otherwise be able to
+    serve a process-local random tenant UUID and a zero product count as if authoritative.
+    """
+    from app.core.jwt_secret import _is_dev_or_test
+
+    return _is_dev_or_test()
+
+
 def _lookup_canonical_tenant_id_for_auth(tenant_slug: str) -> str | None:
     """Best-effort internal UUID lookup solely for comparing JWT tenant_id claim against path slug."""
     clean_slug = str(tenant_slug or "").strip().lower()
@@ -228,6 +239,8 @@ def _lookup_canonical_tenant_id_for_auth(tenant_slug: str) -> str | None:
             return str(state["canonical_tenant_id"])
     except Exception:
         pass
+    if not _synthetic_fallback_allowed():
+        return None
     try:
         from app.services.onboarding_service import onboarding_service
         row = onboarding_service._tenants_by_slug.get(clean_slug)
@@ -254,7 +267,11 @@ async def read_tenant_subscription_status(tenant_slug: str, request: Request) ->
         )
         from app.core.subscription_guard import get_tenant_subscription_state
 
-        raw_state = get_tenant_subscription_state(clean_slug)
+        raw_state = get_tenant_subscription_state(
+            clean_slug, allow_synthetic_fallback=_synthetic_fallback_allowed()
+        )
+        if raw_state.get("unavailable"):
+            return _error("BILLING_TENANT_STATE_UNAVAILABLE", 503, retryable=True)
         if raw_state.get("not_found"):
             return _error("BILLING_CANONICAL_TENANT_NOT_FOUND", 404)
 
@@ -307,13 +324,17 @@ async def read_tenant_product_quota(tenant_slug: str, request: Request) -> JSONR
         from app.core.subscription_guard import get_tenant_subscription_state
         from app.services.entitlement_service import get_tenant_product_quota
 
-        sub_state = get_tenant_subscription_state(clean_slug)
+        allow_synthetic = _synthetic_fallback_allowed()
+        sub_state = get_tenant_subscription_state(clean_slug, allow_synthetic_fallback=allow_synthetic)
+        if sub_state.get("unavailable"):
+            return _error("BILLING_TENANT_STATE_UNAVAILABLE", 503, retryable=True)
         if sub_state.get("not_found"):
             return _error("BILLING_CANONICAL_TENANT_NOT_FOUND", 404)
 
         quota: TenantProductQuota = get_tenant_product_quota(
             clean_slug,
             subscription_state_override=sub_state,
+            allow_synthetic_fallback=allow_synthetic,
         )
         return JSONResponse(content=quota.model_dump(mode="json"))
     except SaaSBillingAuthorizationError as exc:

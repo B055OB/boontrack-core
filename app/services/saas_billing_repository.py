@@ -7,8 +7,9 @@ from __future__ import annotations
 import hashlib
 import json
 import uuid
+from contextlib import contextmanager
 from datetime import datetime
-from typing import Any, Callable, Mapping
+from typing import Any, Callable, Iterator, Mapping
 
 from app.core.database import get_db_connection, tenant_transaction
 from app.schemas.saas_billing import SaaSProduct, TenantProductQuota
@@ -416,6 +417,68 @@ class SaaSBillingRepository:
         )
         return {str(r[0]) for r in cur.fetchall()}
 
+    def _resolve_tenant_row(self, conn: Any, target: str) -> dict[str, Any]:
+        """Authoritative read-only tenant resolution by exact UUID or slug.
+
+        Runs on the service connection role BEFORE any tenant-scoped role switch,
+        exactly like ``CanonicalTenantResolver``. The ``authenticated`` role has no
+        table privilege on ``public.tenants`` in Supabase, so resolving the tenant
+        under ``tenant_transaction`` yields no columns and previously made callers
+        fall back to a synthetic in-memory tenant with a random UUID.
+        The returned ``id`` is always ``public.tenants.id``.
+        """
+        clean_target = str(target or "").strip()
+        if not clean_target:
+            raise ValueError("BILLING_CANONICAL_TENANT_REQUIRED")
+        try:
+            with conn.cursor() as cur:
+                tenant_cols = self._table_columns(cur, "tenants")
+                if not tenant_cols:
+                    raise SaaSBillingRepositoryError("BILLING_CANONICAL_TENANT_NOT_FOUND")
+
+                select_fields = ["id", "slug", "is_active"]
+                for optional_col in ("tier", "status", "subscription_ends_at", "trial_ends_at", "metadata"):
+                    if optional_col in tenant_cols:
+                        select_fields.append(optional_col)
+
+                try:
+                    uuid.UUID(clean_target)
+                    is_uuid_target = True
+                except (ValueError, AttributeError, TypeError):
+                    is_uuid_target = False
+
+                where_sql = "id = %s" if is_uuid_target else "lower(slug) = lower(%s)"
+                cur.execute(
+                    f"SELECT {', '.join(select_fields)} FROM public.tenants WHERE {where_sql} LIMIT 1;",
+                    (clean_target,),
+                )
+                t_raw = cur.fetchone()
+        finally:
+            # Read-only: always end the service-role transaction before role switching.
+            conn.rollback()
+
+        if not t_raw:
+            raise SaaSBillingRepositoryError("BILLING_CANONICAL_TENANT_NOT_FOUND")
+        tenant_row = self._row_dict(t_raw, tuple(select_fields)) or {}
+        tenant_row["id"] = _validate_canonical_tenant_id(tenant_row.get("id"))
+        return tenant_row
+
+    @contextmanager
+    def _tenant_read_scope(self, conn: Any, tenant_id: str) -> Iterator[None]:
+        """Tenant-isolated read scope for an already-resolved canonical tenant.
+
+        Wraps ``tenant_transaction`` (role ``authenticated`` + ``app.current_tenant_id``) and
+        additionally sets ``request.jwt.claims.tenant_id`` for the same tenant, because the
+        Supabase row-level policies (e.g. ``products_merchant_manage_own``) key off that
+        setting instead of ``app.current_tenant_id``. Both are transaction-local and bound to
+        the one canonical tenant, so isolation is never widened.
+        """
+        claims = json.dumps({"role": "authenticated", "tenant_id": tenant_id}, separators=(",", ":"))
+        with tenant_transaction(tenant_id, conn):
+            with conn.cursor() as cur:
+                cur.execute("SELECT set_config('request.jwt.claims', %s, true);", (claims,))
+            yield
+
     def get_tenant_subscription_status(
         self,
         *,
@@ -440,36 +503,12 @@ class SaaSBillingRepository:
             if conn is None or getattr(conn, "closed", False):
                 raise SaaSBillingRepositoryError("BILLING_DATABASE_UNAVAILABLE")
 
-            with tenant_transaction(clean_target, conn):
+            tenant_row = self._resolve_tenant_row(conn, clean_target)
+            tenant_id = str(tenant_row["id"])
+            tenant_slug = str(tenant_row["slug"]).strip().lower()
+
+            with self._tenant_read_scope(conn, tenant_id):
                 with conn.cursor() as cur:
-                    tenant_cols = self._table_columns(cur, "tenants")
-                    if not tenant_cols:
-                        raise SaaSBillingRepositoryError("BILLING_CANONICAL_TENANT_NOT_FOUND")
-
-                    select_fields = ["id", "slug", "is_active"]
-                    for optional_col in ("tier", "status", "subscription_ends_at", "trial_ends_at", "metadata"):
-                        if optional_col in tenant_cols:
-                            select_fields.append(optional_col)
-
-                    is_uuid_target = False
-                    try:
-                        uuid.UUID(clean_target)
-                        is_uuid_target = True
-                    except (ValueError, AttributeError, TypeError):
-                        is_uuid_target = False
-
-                    where_sql = "id = %s" if is_uuid_target else "lower(slug) = lower(%s)"
-                    cur.execute(
-                        f"SELECT {', '.join(select_fields)} FROM public.tenants WHERE {where_sql} LIMIT 1;",
-                        (clean_target,),
-                    )
-                    t_raw = cur.fetchone()
-                    if not t_raw:
-                        raise SaaSBillingRepositoryError("BILLING_CANONICAL_TENANT_NOT_FOUND")
-
-                    tenant_row = self._row_dict(t_raw, tuple(select_fields)) or {}
-                    tenant_id = str(tenant_row["id"])
-                    tenant_slug = str(tenant_row["slug"]).strip().lower()
 
                     billing_ctx: dict[str, Any] = {
                         "active_entitlement_keys": [],
@@ -531,8 +570,14 @@ class SaaSBillingRepository:
                             active_keys = [str(r[0]) for r in cur.fetchall() or []]
                         billing_ctx["active_entitlement_keys"] = sorted(set(active_keys))
 
-                    # Inspect legacy shop_subscriptions (if present and no newer Migration 038 paid plan)
-                    if product == SaaSProduct.SHOP and billing_ctx["latest_paid_plan_code"] is None:
+            # The scope above has ended: the connection is back on the service role (read-only below).
+            # Legacy shop_subscriptions is guarded by an RLS policy that depends on auth.uid() and a
+            # sub-select of public.tenants, neither of which the `authenticated` role can satisfy on
+            # Supabase, so it cannot be read inside the tenant scope. It is read here on the service
+            # role, SELECT-only, strictly filtered by the already-resolved canonical tenant slug.
+            if product == SaaSProduct.SHOP and billing_ctx["latest_paid_plan_code"] is None:
+                try:
+                    with conn.cursor() as cur:
                         cur.execute("SELECT to_regclass('public.shop_subscriptions');")
                         has_shop_subs = bool((cur.fetchone() or [None])[0])
                         if has_shop_subs:
@@ -551,14 +596,16 @@ class SaaSBillingRepository:
                             if sub:
                                 billing_ctx["legacy_plan_id"] = str(sub[0] or "").strip().upper() or None
                                 billing_ctx["legacy_period_end"] = sub[2]
+                finally:
+                    conn.rollback()
 
-                    return evaluate_subscription_status(
-                        tenant_row,
-                        billing_entitlements=billing_ctx,
-                        now=now,
-                        grace_period_hours=grace_period_hours,
-                        product=product.value,
-                    )
+            return evaluate_subscription_status(
+                tenant_row,
+                billing_entitlements=billing_ctx,
+                now=now,
+                grace_period_hours=grace_period_hours,
+                product=product.value,
+            )
         except SaaSBillingRepositoryError:
             if conn is not None and not getattr(conn, "closed", True):
                 conn.rollback()
@@ -590,25 +637,10 @@ class SaaSBillingRepository:
             if conn is None or getattr(conn, "closed", False):
                 raise SaaSBillingRepositoryError("BILLING_DATABASE_UNAVAILABLE")
 
-            with tenant_transaction(clean_target, conn):
+            tenant_id = str(self._resolve_tenant_row(conn, clean_target)["id"])
+
+            with self._tenant_read_scope(conn, tenant_id):
                 with conn.cursor() as cur:
-                    is_uuid_target = False
-                    try:
-                        uuid.UUID(clean_target)
-                        is_uuid_target = True
-                    except (ValueError, AttributeError, TypeError):
-                        is_uuid_target = False
-
-                    where_sql = "id = %s" if is_uuid_target else "lower(slug) = lower(%s)"
-                    cur.execute(
-                        f"SELECT id FROM public.tenants WHERE {where_sql} LIMIT 1;",
-                        (clean_target,),
-                    )
-                    t_row = cur.fetchone()
-                    if not t_row:
-                        raise SaaSBillingRepositoryError("BILLING_CANONICAL_TENANT_NOT_FOUND")
-                    tenant_id = str(t_row[0])
-
                     cur.execute("SELECT to_regclass('public.products');")
                     if not bool((cur.fetchone() or [None])[0]):
                         return []

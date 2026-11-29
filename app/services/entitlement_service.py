@@ -802,8 +802,13 @@ def _load_products_for_quota(
     canonical_tenant_id: Optional[str] = None,
     repository: Optional[Any] = None,
     supabase_client: Optional[Any] = None,
+    allow_synthetic_fallback: bool = True,
 ) -> List[Dict[str, Any]]:
-    """Read-only product loader across PostgreSQL, Supabase, and in-memory test registry."""
+    """Read-only product loader across PostgreSQL, Supabase, and in-memory test registry.
+
+    With ``allow_synthetic_fallback=False`` the in-memory registry (which may hold synthetic,
+    process-local tenants) is never consulted; an unreachable authoritative source raises.
+    """
     clean_slug = str(tenant_slug or "").strip().lower()
 
     # 1. PostgreSQL SaaSBillingRepository when available
@@ -822,7 +827,7 @@ def _load_products_for_quota(
                 if rows is not None:
                     return list(rows)
         except Exception as pg_exc:
-            logger.debug(f"[QUOTA] PostgreSQL product lookup skipped/unavailable for '{clean_slug}': {pg_exc}")
+            logger.warning(f"[QUOTA] PostgreSQL product lookup unavailable for '{clean_slug}': {pg_exc}")
 
     # 2. Supabase client
     sb = supabase_client
@@ -852,6 +857,9 @@ def _load_products_for_quota(
         except Exception as sb_exc:
             logger.debug(f"[QUOTA] Supabase product lookup note for '{clean_slug}': {sb_exc}")
 
+    if not allow_synthetic_fallback:
+        raise RuntimeError("BILLING_PRODUCT_LOOKUP_UNAVAILABLE")
+
     # 3. In-memory onboarding_service fallback (test fixtures & local runtime)
     try:
         from app.services.onboarding_service import onboarding_service
@@ -872,6 +880,7 @@ def get_tenant_product_quota(
     supabase_client: Optional[Any] = None,
     products_override: Optional[Sequence[Mapping[str, Any]]] = None,
     subscription_state_override: Optional[Mapping[str, Any]] = None,
+    allow_synthetic_fallback: bool = True,
 ) -> TenantProductQuota:
     """Authoritative read-only Contract D evaluator for a tenant's product quota & access states."""
     from app.core.subscription_guard import get_tenant_subscription_state
@@ -884,6 +893,7 @@ def get_tenant_product_quota(
             now=now,
             repository=repository,
             supabase_client=supabase_client,
+            allow_synthetic_fallback=allow_synthetic_fallback,
         )
     )
     resolved_slug = str(sub_state.get("tenant_slug") or sub_state.get("slug") or tenant_slug).strip().lower()
@@ -898,6 +908,7 @@ def get_tenant_product_quota(
             canonical_tenant_id=str(canonical_tid) if canonical_tid else None,
             repository=repository,
             supabase_client=supabase_client,
+            allow_synthetic_fallback=allow_synthetic_fallback,
         )
 
     return evaluate_tenant_product_quota(

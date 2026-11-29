@@ -516,10 +516,16 @@ def get_tenant_subscription_state(
     repository: Optional[Any] = None,
     supabase_client: Optional[Any] = None,
     grace_period_hours: Optional[int] = None,
+    allow_synthetic_fallback: bool = True,
 ) -> Dict[str, Any]:
     """
     Queries PostgreSQL / Supabase 'tenants' & SaaS billing entitlements and determines
     authoritative Contract C subscription state for the tenant.
+
+    ``allow_synthetic_fallback=False`` (used by the authenticated billing read endpoints outside
+    dev/test) forbids the in-memory ``onboarding_service`` registry and the permissive default,
+    which can contain process-local random tenant UUIDs. In that mode an unreachable
+    authoritative source yields ``{"unavailable": True}`` so callers fail closed.
     """
     clean_target = str(slug_or_id or "").strip().lower()
     if not clean_target:
@@ -549,7 +555,7 @@ def get_tenant_subscription_state(
                 if pg_state:
                     return pg_state
         except Exception as pg_exc:
-            logger.debug(f"PostgreSQL subscription status lookup skipped/unavailable for '{clean_target}': {pg_exc}")
+            logger.warning(f"PostgreSQL subscription status lookup unavailable for '{clean_target}': {pg_exc}")
 
     # 2. Try Supabase client fallback
     supabase = supabase_client
@@ -594,6 +600,16 @@ def get_tenant_subscription_state(
             }
         except Exception as exc:
             logger.debug(f"Supabase subscription status check note for {clean_target}: {exc}")
+
+    if not allow_synthetic_fallback:
+        return {
+            "unavailable": True,
+            "subscription_status": "unavailable",
+            "entitlement_source": "FREE_DEFAULT",
+            "effective_plan_code": FREE_FOREVER_PLAN_CODE,
+            "renewal_reminder": "NONE",
+            "reason": "Authoritative tenant source unavailable.",
+        }
 
     # 3. In-memory onboarding_service registry fallback (used in offline/unit tests)
     try:
