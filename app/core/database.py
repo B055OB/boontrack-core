@@ -10,7 +10,10 @@ from contextlib import contextmanager
 import psycopg2
 from psycopg2.extras import RealDictCursor, RealDictRow
 from app.core.config import settings
-from app.core.security.test_isolation_guard import assert_disposable_postgres_target
+from app.core.security.test_isolation_guard import (
+    assert_disposable_postgres_target,
+    is_strict_test_guard_active,
+)
 from sqlalchemy.ext.declarative import declarative_base
 
 logger = logging.getLogger("APP_DATABASE")
@@ -151,7 +154,8 @@ def get_db_connection():
     database_url = os.getenv("DATABASE_URL", "").strip()
     if database_url:
         assert_disposable_postgres_target(dsn=database_url, allow_if_unconfigured=False)
-        _validate_disposable_target_port(dsn=database_url)
+        if is_strict_test_guard_active():
+            _validate_disposable_target_port(dsn=database_url)
         return psycopg2.connect(database_url)
 
     host = os.getenv("POSTGRES_HOST") or settings.POSTGRES_HOST
@@ -183,11 +187,11 @@ def get_db_connection():
         user=user,
         allow_if_unconfigured=False,
     )
-    validated_port = _validate_disposable_target_port(port=port)
+    target_port: Any = _validate_disposable_target_port(port=port) if is_strict_test_guard_active() else port
 
     return psycopg2.connect(
         host=host,
-        port=validated_port,
+        port=target_port,
         dbname=dbname,
         user=user,
         password=password

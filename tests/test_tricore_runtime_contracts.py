@@ -719,3 +719,76 @@ class TestContractCDPostgresRepository(unittest.TestCase):
             other_quota = self.repo.get_tenant_product_quota(tenant_slug_or_id=self.other_slug)
             self.assertEqual(other_quota.persisted_active_product_count, 0)
             self.assertEqual(other_quota.remaining_product_slots, 5)
+
+
+class TestDisposablePortGuardRuntimeMode(unittest.TestCase):
+    def test_strict_guard_active_rejects_non_5433_port_before_connect(self):
+        with (
+            patch("app.core.database.is_strict_test_guard_active", return_value=True),
+            patch("app.core.security.test_isolation_guard.is_strict_test_guard_active", return_value=True),
+            patch("app.core.database.psycopg2.connect") as mock_connect,
+        ):
+            with patch.dict(
+                os.environ,
+                {"DATABASE_URL": "postgresql://postgres@127.0.0.1:5432/test_boontrack"},
+                clear=False,
+            ):
+                with self.assertRaises(RuntimeError) as ctx_url:
+                    get_db_connection()
+                self.assertIn("5432", str(ctx_url.exception))
+                self.assertIn("5433", str(ctx_url.exception))
+                mock_connect.assert_not_called()
+
+            with patch.dict(
+                os.environ,
+                {
+                    "DATABASE_URL": "",
+                    "POSTGRES_HOST": "127.0.0.1",
+                    "POSTGRES_PORT": "5432",
+                    "POSTGRES_DB": "test_boontrack",
+                    "POSTGRES_USER": "postgres",
+                    "POSTGRES_PASSWORD": "postgres",
+                },
+                clear=False,
+            ):
+                with self.assertRaises(RuntimeError) as ctx_discrete:
+                    get_db_connection()
+                self.assertIn("5432", str(ctx_discrete.exception))
+                self.assertIn("5433", str(ctx_discrete.exception))
+                mock_connect.assert_not_called()
+
+    def test_strict_guard_inactive_allows_runtime_port_5432(self):
+        fake_conn = object()
+        with (
+            patch("app.core.database.is_strict_test_guard_active", return_value=False),
+            patch("app.core.security.test_isolation_guard.is_strict_test_guard_active", return_value=False),
+            patch("app.core.database.psycopg2.connect", return_value=fake_conn) as mock_connect,
+        ):
+            staging_dsn = "postgresql://postgres@127.0.0.1:5432/boontrack_staging"
+            with patch.dict(os.environ, {"DATABASE_URL": staging_dsn}, clear=False):
+                conn = get_db_connection()
+                self.assertIs(conn, fake_conn)
+                mock_connect.assert_called_once_with(staging_dsn)
+
+            mock_connect.reset_mock()
+            with patch.dict(
+                os.environ,
+                {
+                    "DATABASE_URL": "",
+                    "POSTGRES_HOST": "127.0.0.1",
+                    "POSTGRES_PORT": "5432",
+                    "POSTGRES_DB": "boontrack_staging",
+                    "POSTGRES_USER": "postgres",
+                    "POSTGRES_PASSWORD": "runtime-password",
+                },
+                clear=False,
+            ):
+                conn = get_db_connection()
+                self.assertIs(conn, fake_conn)
+                mock_connect.assert_called_once_with(
+                    host="127.0.0.1",
+                    port="5432",
+                    dbname="boontrack_staging",
+                    user="postgres",
+                    password="runtime-password",
+                )
