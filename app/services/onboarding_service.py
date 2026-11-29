@@ -1317,24 +1317,39 @@ class OnboardingService:
         )
         now_iso = datetime.now(timezone.utc).isoformat()
 
+        existing_match = next(
+            (p for p in existing_products if str(p.get("id")) == prod_id),
+            None,
+        )
+        resolved_is_active = (
+            bool(product_data["is_active"])
+            if "is_active" in product_data and product_data["is_active"] is not None
+            else (bool(existing_match.get("is_active", True)) if existing_match else True)
+        )
+        if str(product_data.get("status") or "").strip().upper() == "ARCHIVED" or product_data.get("archived") is True:
+            resolved_is_active = False
+
         new_prod = {
             "id": prod_id,
             "tenant_id": t_id,
             "title": prod_title,
             "slug": prod_slug,
             "category": product_data.get("category", "Digital Course"),
-            "price": float(product_data.get("price", 0)),
+            "price": float(product_data.get("price", existing_match.get("price", 0) if existing_match else 0)),
             "promo_price": float(product_data.get("promo_price")) if product_data.get("promo_price") is not None else None,
             "description": product_data.get("description", ""),
             "product_type": product_data.get("product_type", "DIGITAL_COURSE"),
             "delivery_url": product_data.get("delivery_url") or None,
             "asset_reference": product_data.get("asset_reference") or prod_slug,
-            "is_available": product_data.get("is_available", True),
+            "is_active": resolved_is_active,
+            "is_available": product_data.get("is_available", True if resolved_is_active else False),
             "image": product_data.get("image") or product_data.get("primary_image") or "",
             "images": product_data.get("images") or [],
             "stock": int(product_data.get("stock", 0)) if product_data.get("stock") is not None else 0,
             "updated_at": now_iso,
         }
+        if product_data.get("created_at") and not existing_match:
+            new_prod["created_at"] = product_data["created_at"]
 
         updated = False
         for idx, p in enumerate(existing_products):
@@ -1345,7 +1360,7 @@ class OnboardingService:
                 break
 
         if not updated:
-            new_prod["created_at"] = now_iso
+            new_prod.setdefault("created_at", now_iso)
             existing_products.append(new_prod)
 
         self._products_by_tenant[t_id] = existing_products
@@ -1367,6 +1382,7 @@ class OnboardingService:
                     "product_type": new_prod["product_type"],
                     "delivery_url": new_prod["delivery_url"],
                     "asset_reference": new_prod["asset_reference"],
+                    "is_active": new_prod["is_active"],
                     "is_available": new_prod["is_available"],
                     "updated_at": now_iso,
                 }
@@ -1378,6 +1394,59 @@ class OnboardingService:
                 logger.debug(f"[OnboardingService product db sync note]: {db_err}")
 
         return new_prod
+
+    def archive_tenant_product(self, slug: str, product_id: str) -> Optional[Dict[str, Any]]:
+        """Explicitly archives/deactivates a product (is_active = False) without deleting history."""
+        clean_slug = slugify(slug)
+        details = self.get_tenant_details_by_slug(clean_slug)
+        if not details:
+            return None
+        t_id = str(details["tenant"].get("id"))
+        clean_pid = str(product_id).strip()
+        prods = self.get_tenant_products(clean_slug) or []
+        archived_prod = None
+        now_iso = datetime.now(timezone.utc).isoformat()
+        for idx, p in enumerate(prods):
+            if str(p.get("id")) == clean_pid or str(p.get("slug")) == clean_pid:
+                prods[idx] = {**p, "is_active": False, "is_available": False, "status": "ARCHIVED", "updated_at": now_iso}
+                archived_prod = prods[idx]
+                break
+        if archived_prod is None:
+            return None
+        self._products_by_tenant[t_id] = prods
+
+        supabase = get_supabase()
+        if supabase:
+            try:
+                supabase.table("products").update({"is_active": False, "is_available": False, "updated_at": now_iso}).eq("id", str(archived_prod["id"])).execute()
+            except Exception as db_err:
+                logger.debug(f"[OnboardingService archive product db note]: {db_err}")
+        return archived_prod
+
+    def delete_tenant_product(self, slug: str, product_id: str) -> Optional[Dict[str, Any]]:
+        """Explicitly deletes a product from tenant catalog (in-memory & DB)."""
+        clean_slug = slugify(slug)
+        details = self.get_tenant_details_by_slug(clean_slug)
+        if not details:
+            return None
+        t_id = str(details["tenant"].get("id"))
+        clean_pid = str(product_id).strip()
+        prods = self.get_tenant_products(clean_slug) or []
+        removed = next(
+            (p for p in prods if str(p.get("id")) == clean_pid or str(p.get("slug")) == clean_pid),
+            None,
+        )
+        remaining = [p for p in prods if str(p.get("id")) != clean_pid and str(p.get("slug")) != clean_pid]
+        self._products_by_tenant[t_id] = remaining
+
+        supabase = get_supabase()
+        if supabase:
+            try:
+                target_db_id = str(removed["id"]) if removed and removed.get("id") else clean_pid
+                supabase.table("products").delete().eq("tenant_id", t_id).eq("id", target_db_id).execute()
+            except Exception as db_err:
+                logger.debug(f"[OnboardingService delete product db note]: {db_err}")
+        return {"deleted": removed, "remaining": remaining}
 
     def get_tenant_products(self, slug: str) -> Optional[list]:
         """Returns all products in tenant catalog, including category field."""

@@ -69,7 +69,30 @@ class TenantProductUpsertRequest(BaseModel):
     image: Optional[str] = Field(None, description="Primary product image URL")
     images: Optional[List[str]] = Field(None, description="Gallery images")
     stock: Optional[int] = Field(None, description="Product stock quantity")
+    is_active: bool = Field(True, description="Active flag")
     is_available: bool = Field(True, description="Availability flag")
+
+
+class TenantProductPatchRequest(BaseModel):
+    """Partial payload for patching/archiving/activating a store product."""
+    model_config = {"extra": "allow"}
+
+    id: Optional[str] = Field(None, description="Existing product ID")
+    title: Optional[str] = Field(None, description="Product title / course name")
+    slug: Optional[str] = Field(None, description="Custom or updated product URL slug")
+    category: Optional[str] = Field(None, description="Product category")
+    price: Optional[float] = Field(None, gt=0, description="Standard price in IDR")
+    promo_price: Optional[float] = Field(None, description="Optional discounted promotional price")
+    description: Optional[str] = Field(None, description="Product description")
+    product_type: Optional[str] = Field(None, description="Product type key")
+    delivery_url: Optional[str] = Field(None, description="Direct download link")
+    asset_reference: Optional[str] = Field(None, description="Asset reference key")
+    image: Optional[str] = Field(None, description="Primary product image URL")
+    images: Optional[List[str]] = Field(None, description="Gallery images")
+    stock: Optional[int] = Field(None, description="Product stock quantity")
+    is_active: Optional[bool] = Field(None, description="Active flag (false to archive/deactivate)")
+    status: Optional[str] = Field(None, description="Optional product status (e.g. ARCHIVED)")
+    is_available: Optional[bool] = Field(None, description="Availability flag")
 
 
 @tenant_router.get("/{slug}/settings", summary="Get Tenant CMS Store Settings")
@@ -257,10 +280,28 @@ async def upsert_tenant_product_endpoint(
     payload: TenantProductUpsertRequest = Body(...),
 ):
     """Creates a new product or updates an existing one in the tenant's catalog."""
-    from app.core.subscription_guard import assert_tenant_mutation_allowed
-    assert_tenant_mutation_allowed(slug)
+    from app.services.entitlement_service import assert_product_mutation_allowed
 
-    product = onboarding_service.upsert_tenant_product(slug, payload.model_dump())
+    raw_data = payload.model_dump()
+    existing_products = onboarding_service.get_tenant_products(slug) or []
+    existing_prod = (
+        next(
+            (p for p in existing_products if str(p.get("id")) == str(payload.id) or str(p.get("slug")) == str(payload.id)),
+            None,
+        )
+        if payload.id
+        else None
+    )
+    action = "update" if existing_prod is not None else "create"
+    assert_product_mutation_allowed(
+        slug,
+        action=action,
+        product_id=str(existing_prod.get("id")) if existing_prod else payload.id,
+        updates=raw_data,
+        existing_product=existing_prod,
+    )
+
+    product = onboarding_service.upsert_tenant_product(slug, raw_data)
     if not product:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
@@ -274,18 +315,29 @@ async def upsert_tenant_product_endpoint(
 
 
 @tenant_router.put("/{slug}/products/{id}", summary="Update Tenant Product via PUT")
-@tenant_router.patch("/{slug}/products/{id}", summary="Update Tenant Product via PATCH")
 async def update_tenant_product_by_id_endpoint(
     slug: str,
     id: str,
     payload: TenantProductUpsertRequest = Body(...),
 ):
     """Memperbarui produk tenant berdasarkan ID termasuk custom/updated URL slug."""
-    from app.core.subscription_guard import assert_tenant_mutation_allowed
-    assert_tenant_mutation_allowed(slug)
+    from app.services.entitlement_service import assert_product_mutation_allowed
 
     data = payload.model_dump()
     data["id"] = id
+    existing_products = onboarding_service.get_tenant_products(slug) or []
+    existing_prod = next(
+        (p for p in existing_products if str(p.get("id")) == str(id) or str(p.get("slug")) == str(id)),
+        None,
+    )
+    assert_product_mutation_allowed(
+        slug,
+        action="update",
+        product_id=id,
+        updates=data,
+        existing_product=existing_prod,
+    )
+
     product = onboarding_service.upsert_tenant_product(slug, data)
     if not product:
         raise HTTPException(
@@ -299,6 +351,79 @@ async def update_tenant_product_by_id_endpoint(
     }
 
 
+@tenant_router.patch("/{slug}/products/{id}", summary="Patch/Archive Tenant Product via PATCH")
+async def patch_tenant_product_by_id_endpoint(
+    slug: str,
+    id: str,
+    payload: TenantProductPatchRequest = Body(...),
+):
+    """Partial update / archive / activate for a tenant product with Contract D enforcement."""
+    from app.services.entitlement_service import (
+        assert_product_mutation_allowed,
+        is_archive_or_deactivate_only_mutation,
+    )
+
+    updates = {k: v for k, v in payload.model_dump().items() if v is not None}
+    existing_products = onboarding_service.get_tenant_products(slug) or []
+    existing_prod = next(
+        (p for p in existing_products if str(p.get("id")) == str(id) or str(p.get("slug")) == str(id)),
+        None,
+    )
+    assert_product_mutation_allowed(
+        slug,
+        action="update",
+        product_id=id,
+        updates=updates,
+        existing_product=existing_prod,
+    )
+
+    if is_archive_or_deactivate_only_mutation(updates):
+        archived = onboarding_service.archive_tenant_product(slug, id)
+        if not archived:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail=f"Product '{id}' for tenant '{slug}' not found",
+            )
+        return {
+            "status": "success",
+            "message": f"Product '{archived.get('title')}' archived successfully for tenant '{slug}'",
+            "product": archived,
+        }
+
+    merged = {**(existing_prod or {}), **updates, "id": id}
+    product = onboarding_service.upsert_tenant_product(slug, merged)
+    if not product:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=f"Tenant with slug '{slug}' not found",
+        )
+    return {
+        "status": "success",
+        "message": f"Product '{product.get('title')}' successfully updated for tenant '{slug}'",
+        "product": product,
+    }
+
+
+@tenant_router.post("/{slug}/products/{id}/archive", summary="Archive Tenant Product")
+@tenant_router.patch("/{slug}/products/{id}/archive", summary="Archive Tenant Product Alias")
+async def archive_tenant_product_endpoint(slug: str, id: str):
+    """Explicitly archives/deactivates a product (is_active=False), always allowed under Contract D."""
+    from app.services.entitlement_service import assert_product_mutation_allowed
+
+    assert_product_mutation_allowed(slug, action="archive", product_id=id)
+    archived = onboarding_service.archive_tenant_product(slug, id)
+    if not archived:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=f"Product '{id}' for tenant '{slug}' not found",
+        )
+    return {
+        "status": "success",
+        "message": f"Product '{archived.get('title')}' archived successfully for tenant '{slug}'",
+        "product": archived,
+    }
+
+
 @tenant_router.delete("/{slug}/products/{id}", summary="Delete Tenant Product by ID")
 @tenant_router.delete("/{slug}/products", summary="Delete Tenant Product with query ID")
 async def delete_tenant_product_endpoint(
@@ -306,29 +431,24 @@ async def delete_tenant_product_endpoint(
     id: Optional[str] = None,
     product_id: Optional[str] = None,
 ):
-    """Deletes a product from tenant catalog with subscription mutation guard."""
-    from app.core.subscription_guard import assert_tenant_mutation_allowed
-    assert_tenant_mutation_allowed(slug)
-
+    """Deletes a product from tenant catalog; explicitly permitted even when over-quota / PAUSED."""
     target_id = id or product_id
     if not target_id:
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail="Product ID is required for deletion.",
         )
-    settings = onboarding_service.get_tenant_settings(slug) or {}
-    meta = settings.get("metadata") or {}
-    products = settings.get("products") or meta.get("products") or []
-    remaining = [p for p in products if str(p.get("id")) != str(target_id) and str(p.get("slug")) != str(target_id)]
 
-    onboarding_service.update_tenant_settings(slug, {"products": remaining})
+    from app.services.entitlement_service import assert_product_mutation_allowed
+    assert_product_mutation_allowed(slug, action="delete", product_id=target_id)
 
-    supabase = get_supabase()
-    if supabase:
-        try:
-            supabase.table("products").delete().eq("tenant_slug", slug).eq("id", str(target_id)).execute()
-        except Exception:
-            pass
+    deleted_res = onboarding_service.delete_tenant_product(slug, target_id)
+    if deleted_res is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=f"Tenant with slug '{slug}' not found",
+        )
+    remaining = deleted_res["remaining"]
 
     return {
         "status": "success",

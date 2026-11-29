@@ -12,10 +12,16 @@ from typing import Any
 from fastapi import APIRouter, Request
 from fastapi.responses import JSONResponse
 
-from app.schemas.saas_billing import SaaSProduct, SaaSQuoteRequest
+from app.schemas.saas_billing import (
+    SaaSProduct,
+    SaaSQuoteRequest,
+    TenantProductQuota,
+    TenantSubscriptionStatus,
+)
 from app.services.saas_billing_auth import (
     SaaSBillingAuthorizationError,
     verify_internal_saas_billing_request,
+    verify_tenant_billing_read_request,
 )
 from app.services.saas_billing_xendit import SaaSXenditProfileError, SaaSXenditProvider
 from app.services.saas_billing_settlement import SaaSBillingSettlementRepository, SaaSSettlementError
@@ -208,3 +214,109 @@ async def receive_saas_xendit_webhook(request: Request) -> JSONResponse:
 @saas_billing_router.post("/reconciliation/{intent_id}")
 async def reconcile_saas_payment_intent(intent_id: str, request: Request) -> JSONResponse:
     return _error("BILLING_RECONCILIATION_NOT_AVAILABLE", 503, retryable=True)
+
+
+def _lookup_canonical_tenant_id_for_auth(tenant_slug: str) -> str | None:
+    """Best-effort internal UUID lookup solely for comparing JWT tenant_id claim against path slug."""
+    clean_slug = str(tenant_slug or "").strip().lower()
+    if not clean_slug:
+        return None
+    try:
+        from app.services.saas_billing_repository import SaaSBillingRepository
+        state = SaaSBillingRepository().get_tenant_subscription_status(tenant_slug_or_id=clean_slug)
+        if state and state.get("canonical_tenant_id"):
+            return str(state["canonical_tenant_id"])
+    except Exception:
+        pass
+    try:
+        from app.services.onboarding_service import onboarding_service
+        row = onboarding_service._tenants_by_slug.get(clean_slug)
+        if isinstance(row, dict) and row.get("id"):
+            return str(row["id"])
+    except Exception:
+        pass
+    return None
+
+
+@saas_billing_router.get("/tenants/{tenant_slug}/subscription-status")
+async def read_tenant_subscription_status(tenant_slug: str, request: Request) -> JSONResponse:
+    """Contract C: Authenticated authoritative subscription & grace-period status."""
+    clean_slug = str(tenant_slug or "").strip().lower()
+    try:
+        expected_tid = _lookup_canonical_tenant_id_for_auth(clean_slug)
+        verify_tenant_billing_read_request(
+            headers=request.headers,
+            tenant_slug=clean_slug,
+            canonical_path=f"/api/v1/saas-billing/tenants/{tenant_slug}/subscription-status",
+            cookies=getattr(request, "cookies", None),
+            query_params=getattr(request, "query_params", None),
+            expected_canonical_tenant_id=expected_tid,
+        )
+        from app.core.subscription_guard import get_tenant_subscription_state
+
+        raw_state = get_tenant_subscription_state(clean_slug)
+        if raw_state.get("not_found"):
+            return _error("BILLING_CANONICAL_TENANT_NOT_FOUND", 404)
+
+        payload = TenantSubscriptionStatus(
+            canonical_tenant_id=raw_state.get("canonical_tenant_id"),
+            tenant_id=raw_state.get("tenant_id"),
+            tenant_slug=str(raw_state.get("tenant_slug") or raw_state.get("slug") or clean_slug),
+            product=str(raw_state.get("product") or "SHOP"),
+            entitlement_source=raw_state["entitlement_source"],
+            subscription_status=raw_state["subscription_status"],
+            effective_plan_code=raw_state["effective_plan_code"],
+            origin_plan_code=raw_state.get("origin_plan_code"),
+            tier=str(raw_state.get("tier") or "FREE"),
+            is_active=bool(raw_state.get("is_active", True)),
+            is_suspended=bool(raw_state.get("is_suspended", False)),
+            reason=raw_state.get("reason"),
+            grace_period_hours=int(raw_state.get("grace_period_hours", 72)),
+            grace_period_started_at=raw_state.get("grace_period_started_at"),
+            grace_period_ends_at=raw_state.get("grace_period_ends_at"),
+            period_ends_at=raw_state.get("period_ends_at"),
+            trial_ends_at=raw_state.get("trial_ends_at"),
+            subscription_ends_at=raw_state.get("subscription_ends_at"),
+            renewal_reminder=raw_state.get("renewal_reminder", "NONE"),
+            days_remaining=raw_state.get("days_remaining"),
+            hours_remaining=raw_state.get("hours_remaining"),
+            evaluated_at=str(raw_state.get("evaluated_at")),
+            active_entitlement_keys=list(raw_state.get("active_entitlement_keys") or []),
+        )
+        return JSONResponse(content=payload.model_dump(mode="json"))
+    except SaaSBillingAuthorizationError as exc:
+        return _error(exc.code, exc.http_status, retryable=exc.http_status == 503)
+    except Exception:
+        return _error("CORE_BILLING_UNAVAILABLE", 503, retryable=True)
+
+
+@saas_billing_router.get("/tenants/{tenant_slug}/product-quota")
+async def read_tenant_product_quota(tenant_slug: str, request: Request) -> JSONResponse:
+    """Contract D: Authenticated read-only Free Forever product quota & ProductAccessState projection."""
+    clean_slug = str(tenant_slug or "").strip().lower()
+    try:
+        expected_tid = _lookup_canonical_tenant_id_for_auth(clean_slug)
+        verify_tenant_billing_read_request(
+            headers=request.headers,
+            tenant_slug=clean_slug,
+            canonical_path=f"/api/v1/saas-billing/tenants/{tenant_slug}/product-quota",
+            cookies=getattr(request, "cookies", None),
+            query_params=getattr(request, "query_params", None),
+            expected_canonical_tenant_id=expected_tid,
+        )
+        from app.core.subscription_guard import get_tenant_subscription_state
+        from app.services.entitlement_service import get_tenant_product_quota
+
+        sub_state = get_tenant_subscription_state(clean_slug)
+        if sub_state.get("not_found"):
+            return _error("BILLING_CANONICAL_TENANT_NOT_FOUND", 404)
+
+        quota: TenantProductQuota = get_tenant_product_quota(
+            clean_slug,
+            subscription_state_override=sub_state,
+        )
+        return JSONResponse(content=quota.model_dump(mode="json"))
+    except SaaSBillingAuthorizationError as exc:
+        return _error(exc.code, exc.http_status, retryable=exc.http_status == 503)
+    except Exception:
+        return _error("CORE_BILLING_UNAVAILABLE", 503, retryable=True)

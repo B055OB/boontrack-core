@@ -170,14 +170,30 @@ async def bulk_import_products(
 
     # Validasi tenant keberadaan / inisialisasi di onboarding_service
     clean_tenant_slug = slugify(tenant_slug)
-    from app.core.subscription_guard import assert_tenant_mutation_allowed
-    assert_tenant_mutation_allowed(clean_tenant_slug)
+    from app.services.entitlement_service import assert_product_mutation_allowed
+    quota_before_import = assert_product_mutation_allowed(clean_tenant_slug, action="create")
 
     tenant_details = onboarding_service.get_tenant_details_by_slug(clean_tenant_slug)
     if not tenant_details:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
             detail=f"Tenant dengan slug '{tenant_slug}' tidak ditemukan"
+        )
+
+    if quota_before_import.remaining_product_slots is not None and len(df) > quota_before_import.remaining_product_slots:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail={
+                "error": "PRODUCT_QUOTA_EXCEEDED",
+                "code": "PRODUCT_QUOTA_EXCEEDED",
+                "message": (
+                    f"Sisa slot produk aktif ({quota_before_import.remaining_product_slots}) tidak mencukupi "
+                    f"untuk mengimpor {len(df)} produk pada paket {quota_before_import.plan_code}."
+                ),
+                "plan_code": quota_before_import.plan_code,
+                "product_limit": quota_before_import.product_limit,
+                "remaining_product_slots": quota_before_import.remaining_product_slots,
+            },
         )
 
     total_imported = 0
@@ -307,6 +323,8 @@ class ProductUpdateRequest(BaseModel):
     image: Optional[str] = Field(None, description="Primary product image URL")
     images: Optional[List[str]] = Field(None, description="Gallery image URLs")
     stock: Optional[int] = Field(None, description="Product stock quantity")
+    is_active: Optional[bool] = Field(None, description="Active flag (false to archive/deactivate)")
+    status: Optional[str] = Field(None, description="Optional product status (e.g. ARCHIVED)")
     is_available: Optional[bool] = Field(None, description="Availability flag")
     product_type: Optional[str] = Field(None, description="Product type key")
     tenant_slug: Optional[str] = Field(None, description="Target tenant slug identifier")
@@ -369,8 +387,6 @@ def handle_product_update(
         target_tenant_slug = "onlineboost"
 
     clean_tenant_slug = slugify(target_tenant_slug)
-    from app.core.subscription_guard import assert_tenant_mutation_allowed
-    assert_tenant_mutation_allowed(clean_tenant_slug)
 
     # 2. Ambil data produk yang sudah ada jika ada
     existing_products = onboarding_service.get_tenant_products(clean_tenant_slug) or []
@@ -385,6 +401,23 @@ def handle_product_update(
                 existing_prod = db_res.data[0]
         except Exception:
             pass
+
+    from app.services.entitlement_service import (
+        assert_product_mutation_allowed,
+        is_archive_or_deactivate_only_mutation,
+    )
+    assert_product_mutation_allowed(
+        clean_tenant_slug,
+        action="update",
+        product_id=str(existing_prod.get("id")) if existing_prod else clean_id,
+        updates=updates,
+        existing_product=existing_prod,
+    )
+
+    if is_archive_or_deactivate_only_mutation(updates):
+        archived = onboarding_service.archive_tenant_product(clean_tenant_slug, clean_id)
+        if archived:
+            return archived
 
     # 3. Siapkan title dan sanitasi slug baru
     new_title = updates.get("title") or (existing_prod.get("title") if existing_prod else "Product")
@@ -581,17 +614,34 @@ async def aiohttp_tenant_upsert_product(request: web.Request) -> web.Response:
     slug = request.match_info.get("slug")
     if not slug:
         return web.json_response({"status": "error", "detail": "Tenant slug is required"}, status=400, headers=cors_headers)
-    try:
-        from app.core.subscription_guard import assert_tenant_mutation_allowed
-        assert_tenant_mutation_allowed(slug)
-    except HTTPException as exc:
-        err_payload = exc.detail if isinstance(exc.detail, dict) else {"error": "SUBSCRIPTION_REQUIRED", "message": str(exc.detail)}
-        return web.json_response(err_payload, status=exc.status_code, headers=cors_headers)
 
     try:
         body = await request.json()
     except Exception:
         body = {}
+
+    try:
+        from app.services.entitlement_service import assert_product_mutation_allowed
+        existing_products = onboarding_service.get_tenant_products(slugify(slug)) or []
+        req_pid = body.get("id") if isinstance(body, dict) else None
+        existing_prod = (
+            next(
+                (p for p in existing_products if str(p.get("id")) == str(req_pid) or str(p.get("slug")) == str(req_pid)),
+                None,
+            )
+            if req_pid
+            else None
+        )
+        assert_product_mutation_allowed(
+            slug,
+            action="update" if existing_prod is not None else "create",
+            product_id=str(existing_prod.get("id")) if existing_prod else (str(req_pid) if req_pid else None),
+            updates=body if isinstance(body, dict) else {},
+            existing_product=existing_prod,
+        )
+    except HTTPException as exc:
+        err_payload = exc.detail if isinstance(exc.detail, dict) else {"error": "SUBSCRIPTION_REQUIRED", "message": str(exc.detail)}
+        return web.json_response(err_payload, status=exc.status_code, headers=cors_headers)
 
     try:
         prod = onboarding_service.upsert_tenant_product(slug, body)
@@ -613,6 +663,52 @@ from pydantic import BaseModel, Field
 class DeductStockPayload(BaseModel):
     quantity: int = Field(1, description="Quantity to deduct", ge=1)
     product_id: Optional[str] = Field(None, description="Optional product ID if not in path")
+    tenant_slug: Optional[str] = Field(None, description="Optional tenant slug for quota/pause enforcement")
+
+
+def _resolve_product_tenant_slug(product_id: str, explicit_slug: Optional[str] = None) -> Optional[str]:
+    if explicit_slug:
+        return slugify(explicit_slug)
+    clean_id = str(product_id or "").strip()
+    for t_id, prods in onboarding_service._products_by_tenant.items():
+        if isinstance(prods, list) and any(
+            str(p.get("id")) == clean_id or str(p.get("slug")) == clean_id for p in prods
+        ):
+            for s, t_dict in onboarding_service._tenants_by_slug.items():
+                if str(t_dict.get("id")) == str(t_id):
+                    return s
+            return str(t_id)
+    return None
+
+
+@product_router.delete("/{id}", summary="Delete Product by ID")
+@product_singular_router.delete("/{id}", summary="Delete Product Singular by ID")
+async def delete_product_by_id_endpoint(
+    id: str,
+    tenant_slug: Optional[str] = Query(None, description="Target tenant slug identifier"),
+) -> Dict[str, Any]:
+    """Explicitly deletes a product; permitted even when over-quota / PAUSED under Contract D."""
+    resolved_slug = _resolve_product_tenant_slug(id, tenant_slug)
+    if not resolved_slug:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=f"Tenant for product '{id}' not found",
+        )
+    from app.services.entitlement_service import assert_product_mutation_allowed
+    assert_product_mutation_allowed(resolved_slug, action="delete", product_id=id)
+    deleted_res = onboarding_service.delete_tenant_product(resolved_slug, id)
+    if deleted_res is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=f"Tenant with slug '{resolved_slug}' not found",
+        )
+    return {
+        "status": "success",
+        "message": f"Product '{id}' deleted successfully for tenant '{resolved_slug}'",
+        "remaining_count": len(deleted_res["remaining"]),
+        "products": deleted_res["remaining"],
+    }
+
 
 @product_router.post("/{product_id}/deduct-stock", summary="Atomic stock deduction")
 @product_router.post("/deduct-stock", summary="Atomic stock deduction with body")
@@ -620,6 +716,7 @@ async def deduct_product_stock_endpoint(
     product_id: Optional[str] = None,
     payload: Optional[DeductStockPayload] = None,
     id: Optional[str] = None,
+    tenant_slug: Optional[str] = Query(None),
 ):
     """
     Eksekusi pengurangan stok secara atomic query:
@@ -630,6 +727,14 @@ async def deduct_product_stock_endpoint(
     qty = payload.quantity if payload else 1
     if not target_id:
         raise HTTPException(status_code=400, detail="product_id is required")
+
+    resolved_slug = _resolve_product_tenant_slug(
+        target_id,
+        tenant_slug or (payload.tenant_slug if payload else None),
+    )
+    if resolved_slug:
+        from app.services.entitlement_service import assert_product_mutation_allowed
+        assert_product_mutation_allowed(resolved_slug, action="deduct_stock", product_id=target_id)
 
     try:
         res = deduct_stock_atomic(product_id=target_id, quantity=qty)
@@ -661,6 +766,18 @@ async def aiohttp_deduct_product_stock(request: web.Request) -> web.Response:
 
     if not target_id:
         return web.json_response({"status": "error", "detail": "product_id is required"}, status=400, headers=cors_headers)
+
+    resolved_slug = _resolve_product_tenant_slug(
+        str(target_id),
+        request.query.get("tenant_slug") or body.get("tenant_slug"),
+    )
+    if resolved_slug:
+        try:
+            from app.services.entitlement_service import assert_product_mutation_allowed
+            assert_product_mutation_allowed(resolved_slug, action="deduct_stock", product_id=str(target_id))
+        except HTTPException as exc:
+            err_payload = exc.detail if isinstance(exc.detail, dict) else {"error": "PRODUCT_PAUSED_BY_QUOTA", "message": str(exc.detail)}
+            return web.json_response(err_payload, status=exc.status_code, headers=cors_headers)
 
     try:
         res = deduct_stock_atomic(product_id=target_id, quantity=quantity)

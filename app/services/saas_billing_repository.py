@@ -7,10 +7,11 @@ from __future__ import annotations
 import hashlib
 import json
 import uuid
+from datetime import datetime
 from typing import Any, Callable, Mapping
 
 from app.core.database import get_db_connection, tenant_transaction
-from app.schemas.saas_billing import SaaSProduct
+from app.schemas.saas_billing import SaaSProduct, TenantProductQuota
 from app.services.saas_billing_catalog import SaaSQuote
 
 
@@ -402,3 +403,276 @@ class SaaSBillingRepository:
             canonical_tenant_id=canonical_tenant_id, product=product,
         )
         return str(entitlement_key).strip() in state["active_entitlement_keys"]
+
+    @staticmethod
+    def _table_columns(cur: Any, table_name: str) -> set[str]:
+        cur.execute(
+            """
+            SELECT column_name
+            FROM information_schema.columns
+            WHERE table_schema = 'public' AND table_name = %s;
+            """,
+            (table_name,),
+        )
+        return {str(r[0]) for r in cur.fetchall()}
+
+    def get_tenant_subscription_status(
+        self,
+        *,
+        tenant_slug_or_id: str,
+        canonical_tenant_id: str | None = None,
+        product: SaaSProduct = SaaSProduct.SHOP,
+        now: datetime | None = None,
+        grace_period_hours: int | None = None,
+    ) -> dict[str, Any]:
+        """Authoritative PostgreSQL read for Contract C subscription & grace-period evaluation."""
+        from app.core.subscription_guard import evaluate_subscription_status
+
+        clean_target = str(canonical_tenant_id or tenant_slug_or_id or "").strip()
+        if not clean_target:
+            raise ValueError("BILLING_CANONICAL_TENANT_REQUIRED")
+        if canonical_tenant_id is not None:
+            clean_target = _validate_canonical_tenant_id(canonical_tenant_id)
+
+        conn = None
+        try:
+            conn = self._connection_factory()
+            if conn is None or getattr(conn, "closed", False):
+                raise SaaSBillingRepositoryError("BILLING_DATABASE_UNAVAILABLE")
+
+            with tenant_transaction(clean_target, conn):
+                with conn.cursor() as cur:
+                    tenant_cols = self._table_columns(cur, "tenants")
+                    if not tenant_cols:
+                        raise SaaSBillingRepositoryError("BILLING_CANONICAL_TENANT_NOT_FOUND")
+
+                    select_fields = ["id", "slug", "is_active"]
+                    for optional_col in ("tier", "status", "subscription_ends_at", "trial_ends_at", "metadata"):
+                        if optional_col in tenant_cols:
+                            select_fields.append(optional_col)
+
+                    is_uuid_target = False
+                    try:
+                        uuid.UUID(clean_target)
+                        is_uuid_target = True
+                    except (ValueError, AttributeError, TypeError):
+                        is_uuid_target = False
+
+                    where_sql = "id = %s" if is_uuid_target else "lower(slug) = lower(%s)"
+                    cur.execute(
+                        f"SELECT {', '.join(select_fields)} FROM public.tenants WHERE {where_sql} LIMIT 1;",
+                        (clean_target,),
+                    )
+                    t_raw = cur.fetchone()
+                    if not t_raw:
+                        raise SaaSBillingRepositoryError("BILLING_CANONICAL_TENANT_NOT_FOUND")
+
+                    tenant_row = self._row_dict(t_raw, tuple(select_fields)) or {}
+                    tenant_id = str(tenant_row["id"])
+                    tenant_slug = str(tenant_row["slug"]).strip().lower()
+
+                    billing_ctx: dict[str, Any] = {
+                        "active_entitlement_keys": [],
+                        "latest_paid_plan_code": None,
+                        "latest_paid_valid_until": None,
+                        "legacy_plan_id": None,
+                        "legacy_period_end": None,
+                    }
+
+                    # Inspect Migration 038 saas_billing_entitlement_events (if present)
+                    cur.execute("SELECT to_regclass('public.saas_billing_entitlement_events');")
+                    has_saas_events = bool((cur.fetchone() or [None])[0])
+                    if has_saas_events:
+                        cur.execute(
+                            """
+                            SELECT sku, entitlement_key, valid_until
+                            FROM public.saas_billing_entitlement_events
+                            WHERE canonical_tenant_id = %s
+                              AND product = %s
+                              AND event_status = 'ACTIVATED'
+                            ORDER BY valid_until DESC NULLS FIRST, created_at DESC;
+                            """,
+                            (tenant_id, product.value),
+                        )
+                        events = cur.fetchall() or []
+                        current_dt = now
+                        active_keys: list[str] = []
+                        for ev_sku, ev_key, ev_until in events:
+                            ev_key_str = str(ev_key or "").strip()
+                            ev_sku_str = str(ev_sku or "").strip().upper()
+                            if ev_until is None or (current_dt is not None and ev_until > current_dt):
+                                active_keys.append(ev_key_str)
+                            elif current_dt is None:
+                                # Compare against DB time via separate check below if needed
+                                pass
+                            if (
+                                billing_ctx["latest_paid_plan_code"] is None
+                                and ev_sku_str not in {"", "SHOP_FREE_FOREVER"}
+                                and ev_key_str not in {"", "SHOP_FREE_FOREVER"}
+                            ):
+                                # Only package/subscription SKUs override plan code (add-ons stay in active_keys)
+                                if not ev_sku_str.startswith("SHOP_ADDON_"):
+                                    billing_ctx["latest_paid_plan_code"] = ev_sku_str
+                                    billing_ctx["latest_paid_valid_until"] = ev_until
+                        if current_dt is None:
+                            cur.execute(
+                                """
+                                SELECT entitlement_key
+                                FROM public.saas_billing_entitlement_events
+                                WHERE canonical_tenant_id = %s
+                                  AND product = %s
+                                  AND event_status = 'ACTIVATED'
+                                  AND (valid_from IS NULL OR valid_from <= NOW())
+                                  AND (valid_until IS NULL OR valid_until > NOW())
+                                ORDER BY entitlement_key;
+                                """,
+                                (tenant_id, product.value),
+                            )
+                            active_keys = [str(r[0]) for r in cur.fetchall() or []]
+                        billing_ctx["active_entitlement_keys"] = sorted(set(active_keys))
+
+                    # Inspect legacy shop_subscriptions (if present and no newer Migration 038 paid plan)
+                    if product == SaaSProduct.SHOP and billing_ctx["latest_paid_plan_code"] is None:
+                        cur.execute("SELECT to_regclass('public.shop_subscriptions');")
+                        has_shop_subs = bool((cur.fetchone() or [None])[0])
+                        if has_shop_subs:
+                            cur.execute(
+                                """
+                                SELECT plan_tier, status, current_period_end
+                                FROM public.shop_subscriptions
+                                WHERE lower(tenant_slug) = %s
+                                  AND upper(status::text) IN ('ACTIVE', 'GRACE_PERIOD', 'EXPIRED')
+                                ORDER BY current_period_end DESC NULLS FIRST, created_at DESC
+                                LIMIT 1;
+                                """,
+                                (tenant_slug,),
+                            )
+                            sub = cur.fetchone()
+                            if sub:
+                                billing_ctx["legacy_plan_id"] = str(sub[0] or "").strip().upper() or None
+                                billing_ctx["legacy_period_end"] = sub[2]
+
+                    return evaluate_subscription_status(
+                        tenant_row,
+                        billing_entitlements=billing_ctx,
+                        now=now,
+                        grace_period_hours=grace_period_hours,
+                        product=product.value,
+                    )
+        except SaaSBillingRepositoryError:
+            if conn is not None and not getattr(conn, "closed", True):
+                conn.rollback()
+            raise
+        except Exception as exc:
+            if conn is not None and not getattr(conn, "closed", True):
+                conn.rollback()
+            raise SaaSBillingRepositoryError("BILLING_SUBSCRIPTION_STATUS_LOOKUP_FAILED") from exc
+        finally:
+            if conn is not None and not getattr(conn, "closed", True):
+                conn.close()
+
+    def list_tenant_products_for_quota(
+        self,
+        *,
+        tenant_slug_or_id: str,
+        canonical_tenant_id: str | None = None,
+    ) -> list[dict[str, Any]]:
+        """Read-only PostgreSQL fetch of tenant products sorted deterministically (created_at ASC, id ASC)."""
+        clean_target = str(canonical_tenant_id or tenant_slug_or_id or "").strip()
+        if not clean_target:
+            raise ValueError("BILLING_CANONICAL_TENANT_REQUIRED")
+        if canonical_tenant_id is not None:
+            clean_target = _validate_canonical_tenant_id(canonical_tenant_id)
+
+        conn = None
+        try:
+            conn = self._connection_factory()
+            if conn is None or getattr(conn, "closed", False):
+                raise SaaSBillingRepositoryError("BILLING_DATABASE_UNAVAILABLE")
+
+            with tenant_transaction(clean_target, conn):
+                with conn.cursor() as cur:
+                    is_uuid_target = False
+                    try:
+                        uuid.UUID(clean_target)
+                        is_uuid_target = True
+                    except (ValueError, AttributeError, TypeError):
+                        is_uuid_target = False
+
+                    where_sql = "id = %s" if is_uuid_target else "lower(slug) = lower(%s)"
+                    cur.execute(
+                        f"SELECT id FROM public.tenants WHERE {where_sql} LIMIT 1;",
+                        (clean_target,),
+                    )
+                    t_row = cur.fetchone()
+                    if not t_row:
+                        raise SaaSBillingRepositoryError("BILLING_CANONICAL_TENANT_NOT_FOUND")
+                    tenant_id = str(t_row[0])
+
+                    cur.execute("SELECT to_regclass('public.products');")
+                    if not bool((cur.fetchone() or [None])[0]):
+                        return []
+
+                    prod_cols = self._table_columns(cur, "products")
+                    select_cols = ["id"]
+                    for col in ("slug", "title", "name", "is_active", "is_available", "status", "created_at"):
+                        if col in prod_cols:
+                            select_cols.append(col)
+
+                    order_clause = "ORDER BY created_at ASC, id ASC" if "created_at" in prod_cols else "ORDER BY id ASC"
+                    cur.execute(
+                        f"SELECT {', '.join(select_cols)} FROM public.products WHERE tenant_id = %s {order_clause};",
+                        (tenant_id,),
+                    )
+                    rows = cur.fetchall() or []
+                    results: list[dict[str, Any]] = []
+                    for r in rows:
+                        mapped = self._row_dict(r, tuple(select_cols))
+                        if mapped is not None:
+                            mapped["id"] = str(mapped["id"])
+                            results.append(mapped)
+                    return results
+        except SaaSBillingRepositoryError:
+            if conn is not None and not getattr(conn, "closed", True):
+                conn.rollback()
+            raise
+        except Exception as exc:
+            if conn is not None and not getattr(conn, "closed", True):
+                conn.rollback()
+            raise SaaSBillingRepositoryError("BILLING_PRODUCT_QUOTA_LOOKUP_FAILED") from exc
+        finally:
+            if conn is not None and not getattr(conn, "closed", True):
+                conn.close()
+
+    def get_tenant_product_quota(
+        self,
+        *,
+        tenant_slug_or_id: str,
+        canonical_tenant_id: str | None = None,
+        product: SaaSProduct = SaaSProduct.SHOP,
+        now: datetime | None = None,
+        grace_period_hours: int | None = None,
+    ) -> TenantProductQuota:
+        """Authoritative read-only Contract D evaluation via PostgreSQL."""
+        from app.services.entitlement_service import evaluate_tenant_product_quota
+
+        sub_state = self.get_tenant_subscription_status(
+            tenant_slug_or_id=tenant_slug_or_id,
+            canonical_tenant_id=canonical_tenant_id,
+            product=product,
+            now=now,
+            grace_period_hours=grace_period_hours,
+        )
+        products = self.list_tenant_products_for_quota(
+            tenant_slug_or_id=tenant_slug_or_id,
+            canonical_tenant_id=sub_state.get("canonical_tenant_id") or sub_state.get("tenant_id"),
+        )
+        return evaluate_tenant_product_quota(
+            tenant_slug=str(sub_state.get("tenant_slug") or tenant_slug_or_id),
+            plan_code=str(sub_state.get("effective_plan_code") or "SHOP_FREE_FOREVER"),
+            products=products,
+            canonical_tenant_id=sub_state.get("canonical_tenant_id"),
+            subscription_status=str(sub_state.get("subscription_status") or "ACTIVE"),
+            entitlement_source=str(sub_state.get("entitlement_source") or "FREE_DEFAULT"),
+            now=now,
+        )

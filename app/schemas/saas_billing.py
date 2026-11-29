@@ -9,7 +9,9 @@ from __future__ import annotations
 from dataclasses import dataclass
 from enum import Enum
 import re
-from typing import Any, Mapping, Tuple
+from typing import Any, List, Mapping, Optional, Tuple
+
+from pydantic import BaseModel, Field
 
 
 class SaaSProduct(str, Enum):
@@ -151,3 +153,101 @@ class SaaSQuote:
     total_idr: int | None
     quote_status: str
     payment_intent_allowed: bool
+
+
+# ---------------------------------------------------------------------------
+# Contract C: Subscription Status & Grace Period
+# ---------------------------------------------------------------------------
+
+
+class EntitlementSource(str, Enum):
+    PAID = "PAID"
+    TRIAL = "TRIAL"
+    GRANTED = "GRANTED"
+    FREE_DEFAULT = "FREE_DEFAULT"
+
+
+class SubscriptionStatus(str, Enum):
+    ACTIVE = "ACTIVE"
+    GRACE_PERIOD = "GRACE_PERIOD"
+    FREE_FOREVER_FALLBACK = "FREE_FOREVER_FALLBACK"
+    SUSPENDED = "SUSPENDED"
+
+
+class RenewalReminderBadge(str, Enum):
+    H_MINUS_3 = "H-3"
+    H_MINUS_1 = "H-1"
+    GRACE = "GRACE"
+    NONE = "NONE"
+
+
+class TenantSubscriptionStatus(BaseModel):
+    canonical_tenant_id: Optional[str] = None
+    tenant_id: Optional[str] = None
+    tenant_slug: str
+    product: str = "SHOP"
+    entitlement_source: EntitlementSource
+    subscription_status: SubscriptionStatus
+    effective_plan_code: str
+    origin_plan_code: Optional[str] = None
+    tier: str
+    is_active: bool = True
+    is_suspended: bool = False
+    reason: Optional[str] = None
+    grace_period_hours: int = 72
+    grace_period_started_at: Optional[str] = None
+    grace_period_ends_at: Optional[str] = None
+    period_ends_at: Optional[str] = None
+    trial_ends_at: Optional[str] = None
+    subscription_ends_at: Optional[str] = None
+    renewal_reminder: RenewalReminderBadge = RenewalReminderBadge.NONE
+    days_remaining: Optional[int] = None
+    hours_remaining: Optional[int] = None
+    evaluated_at: str
+    active_entitlement_keys: List[str] = Field(default_factory=list)
+
+
+# ---------------------------------------------------------------------------
+# Contract D: Free Forever Quota & ProductAccessState
+# ---------------------------------------------------------------------------
+
+
+class ProductAccessStatus(str, Enum):
+    ACTIVE = "ACTIVE"
+    PAUSED = "PAUSED"
+
+
+class ProductAccessReason(str, Enum):
+    WITHIN_QUOTA = "WITHIN_QUOTA"
+    OVER_FREE_FOREVER_QUOTA = "OVER_FREE_FOREVER_QUOTA"
+    OVER_PLAN_QUOTA = "OVER_PLAN_QUOTA"
+
+
+class ProductAccessState(BaseModel):
+    product_id: str
+    slug: Optional[str] = None
+    title: Optional[str] = None
+    created_at: Optional[str] = None
+    persisted_is_active: bool = True
+    access_status: ProductAccessStatus
+    reason: ProductAccessReason
+    rank: int
+    can_edit: bool
+    can_mutate_stock: bool
+    can_archive_or_delete: bool = True
+
+
+class TenantProductQuota(BaseModel):
+    canonical_tenant_id: Optional[str] = None
+    tenant_slug: str
+    plan_code: str
+    subscription_status: str
+    entitlement_source: str
+    product_limit: Optional[int] = None
+    persisted_active_product_count: int
+    effective_active_product_count: int
+    remaining_product_slots: Optional[int] = None
+    can_create_product: bool
+    is_over_quota: bool
+    effective_at: str
+    items: List[ProductAccessState] = Field(default_factory=list)
