@@ -178,31 +178,20 @@ def test_preview_upgrade_fastapi_endpoint():
 
 
 @pytest.mark.asyncio
-async def test_create_subscription_invoice_upgrade_mode():
+async def test_create_subscription_invoice_upgrade_mode_remains_blocked_by_stage3_hold():
     payload = CreateSubPayload(
         tenant_slug="test-upgrade-store",
         plan_tier="PRO_SCALE",
         customer_email="merchant@boontrack.com",
         is_upgrade=True
     )
-
-    with patch("app.services.subscription_service.calculate_upgrade_proration") as mock_calc:
-        mock_calc.return_value = ProrationResult({
-            "current_tier": "STARTER",
-            "target_tier": "PRO_SCALE",
-            "days_remaining": 15,
-            "credit_amount": 99500,
-            "new_tier_cost": 149500,
-            "final_upgrade_amount": 50000,
-            "new_valid_until": "2026-10-04T12:00:00+00:00"
-        })
-
+    with patch.dict("os.environ", {"SAAS_BILLING_STAGE3_HOLD": "true"}):
         res = await create_subscription_logic(payload)
-        assert res["status"] == "success"
-        assert res["amount"] == 50000
-        assert res["is_upgrade"] is True
-        assert res["external_id"].startswith("sub_upgrade_")
-        assert res["proration"]["final_upgrade_amount"] == 50000
+    assert res["status"] == "error"
+    assert res["error"]["code"] == "BILLING_STAGE3_HOLD"
+    assert res["error"]["http_status"] == 403
+    assert "invoice_url" not in res
+
 
 
 @pytest.mark.asyncio
