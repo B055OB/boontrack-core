@@ -98,6 +98,9 @@ async def read_saas_billing_catalog(product: str) -> JSONResponse:
                 "credit_units": entry.credit_units,
                 "sellable": entry.sellable and entry.approval_state.value == "APPROVED",
                 "dependency_keys": list(entry.dependency_keys),
+                "included_addon_skus": list(entry.included_addon_skus),
+                "cs_seat_limit": entry.cs_seat_limit,
+                "approval_state": entry.approval_state.value,
                 "is_default_checkout": entry.is_default_checkout,
                 "campaign_key": entry.campaign_key,
             }
