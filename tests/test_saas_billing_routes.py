@@ -30,6 +30,16 @@ class TestSaaSBillingRoutesFailClosed(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("SHOP_ADDON_NON_WABA_SCAN_BARCODE", skus)
         self.assertEqual(payload["currency"], "IDR")
 
+    async def test_catalog_route_exposes_included_skus_and_cs_seat_limits(self):
+        response = await read_saas_billing_catalog("SHOP")
+        payload = json.loads(response.body)
+        items = {item["sku"]: item for item in payload["items"]}
+        self.assertEqual(items["SHOP_STARTER_GROWTH_BUNDLE"]["included_addon_skus"], ["SHOP-DYNAMIC-QRIS"])
+        self.assertEqual(items["TEAM_SCALE"]["cs_seat_limit"], 10)
+        self.assertEqual(items["SHOP-SMARTCHATBOX-7CH"]["cs_seat_limit"], 3)
+        self.assertIn("SHOP-CRM-DATABASE", items["TEAM_SCALE"]["included_addon_skus"])
+        self.assertFalse(items["SHOP-CRM-DATABASE"]["sellable"])
+
     async def test_payment_intent_route_keeps_tax_policy_hard_gate(self):
         response = await create_saas_payment_intent(
             _Request({"product": "STUDIO", "quote_id": "sq_ci_test"})
