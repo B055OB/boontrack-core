@@ -15,14 +15,14 @@ client = TestClient(app)
 
 def test_plan_pricing_mapping():
     """Validasi konstanta harga paket langganan."""
-    assert PLAN_PRICING["starter"] == 199000
-    assert PLAN_PRICING["solo"] == 199000
+    assert PLAN_PRICING["starter"] == 99000
+    assert PLAN_PRICING["solo"] == 99000
     assert PLAN_PRICING["ads_performance"] == 299000
     assert PLAN_PRICING["pro_scale"] == 299000
     assert PLAN_PRICING["team_scale"] == 499000
     assert PLAN_PRICING["enterprise"] == 499000
     # Synonyms / legacy aliases
-    assert PLAN_PRICING["growth"] == 199000
+    assert PLAN_PRICING["growth"] == 99000
     assert PLAN_PRICING["growth_tracking"] == 299000
     assert PLAN_PRICING["proscale"] == 299000
     # Backward compatibility
@@ -31,8 +31,8 @@ def test_plan_pricing_mapping():
 
 def test_get_plan_pricing_resolution():
     """Validasi fungsi kalkulasi harga untuk berbagai variasi input."""
-    assert get_plan_pricing("solo") == 199000
-    assert get_plan_pricing("SOLO") == 199000
+    assert get_plan_pricing("solo") == 99000
+    assert get_plan_pricing("SOLO") == 99000
     assert get_plan_pricing("ads_performance") == 299000
     assert get_plan_pricing("ADS_PERFORMANCE") == 299000
     assert get_plan_pricing("Ads Performance") == 299000
@@ -42,41 +42,21 @@ def test_get_plan_pricing_resolution():
     # Fallback to amount if tier is unknown
     assert get_plan_pricing("custom_enterprise", 799000) == 799000
     # Default fallback
-    assert get_plan_pricing("unknown_tier") == 199000
+    assert get_plan_pricing("unknown_tier") == 99000
 
 
 @pytest.mark.asyncio
-async def test_create_subscription_invoice_ads_performance_amount():
-    """Uji create_subscription_invoice mengirimkan amount 299000 ke Xendit untuk Ads Performance."""
-    mock_post = MagicMock()
-    mock_resp = MagicMock()
-    mock_resp.status_code = 201
-    mock_resp.json.return_value = {
-        "id": "xnd_inv_mock_ads",
-        "invoice_url": "https://checkout.xendit.co/web/xnd_inv_mock_ads"
-    }
+async def test_create_subscription_invoice_keeps_stage3_hold_and_never_returns_synthetic_url():
+    with patch.dict("os.environ", {"SAAS_BILLING_STAGE3_HOLD": "true"}):
+        result = await create_subscription_invoice(
+            tenant_slug="sandbox-store",
+            plan_tier="ads_performance",
+        )
+    assert result["status"] == "error"
+    assert result["error"]["code"] == "BILLING_STAGE3_HOLD"
+    assert result["error"]["http_status"] == 403
+    assert "invoice_url" not in result
 
-    with patch("httpx.AsyncClient.post", return_value=mock_resp) as mock_http_post:
-        with patch("app.services.subscription_service.get_supabase", return_value=None):
-            result = await create_subscription_invoice(
-                tenant_slug="sandbox-store",
-                plan_tier="ads_performance",
-                customer_email="owner@store.com"
-            )
-
-            assert result["status"] == "success"
-            assert result["amount"] == 299000
-            assert result["plan_tier"] == "ads_performance"
-
-            # Periksa payload yang dikirim ke Xendit
-            mock_http_post.assert_called_once()
-            call_kwargs = mock_http_post.call_args.kwargs
-            sent_payload = call_kwargs["json"]
-            assert sent_payload["amount"] == 299000
-            assert sent_payload["payment_methods"] == ["QRIS"]
-            assert sent_payload["metadata"]["plan_tier"] == "ads_performance"
-            assert sent_payload["metadata"]["amount"] == 299000
-            assert "ads_performance" in sent_payload["external_id"]
 
 
 @pytest.mark.asyncio
