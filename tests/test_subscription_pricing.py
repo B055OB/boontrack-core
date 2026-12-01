@@ -85,37 +85,21 @@ async def test_process_successful_subscription_split():
         assert split["platform_net_70_percent"] == 299000 - split["affiliate_share"] - split["am_share"]
 
 
-def test_api_create_subscription_endpoint():
-    """Uji endpoint API /api/v1/shop/subscriptions/create dengan payload Ads Performance."""
-    with patch("app.routes.shop_subscription_routes.create_subscription_invoice") as mock_invoice:
-        mock_invoice.return_value = {
-            "status": "success",
-            "tenant_slug": "tokokeren",
-            "plan_tier": "ads_performance",
-            "amount": 299000,
-            "invoice_url": "https://checkout.xendit.co/web/test",
-            "external_id": "sub_tokokeren_ads_performance_123"
-        }
-        with patch("app.routes.shop_subscription_routes.get_supabase", return_value=None):
-            resp = client.post(
-                "/api/v1/shop/subscriptions/create",
-                json={
-                    "tenant_slug": "tokokeren",
-                    "plan_tier": "ads_performance",
-                    "amount": 299000,
-                    "merchant_name": "Pak Budi",
-                    "merchant_phone": "08123456789",
-                    "customer_email": "budi@example.com"
-                }
-            )
-            assert resp.status_code == 200
-            data = resp.json()
-            assert data["status"] == "success"
-            assert data["amount"] == 299000
-            assert data["plan_tier"] == "ads_performance"
-
-            # Pastikan amount diteruskan ke create_subscription_invoice
-            mock_invoice.assert_called_once()
-            call_kwargs = mock_invoice.call_args.kwargs
-            assert call_kwargs["plan_tier"] == "ads_performance"
-            assert call_kwargs["amount"] == 299000
+def test_api_create_subscription_endpoint_respects_stage3_hold():
+    with patch.dict("os.environ", {"SAAS_BILLING_STAGE3_HOLD": "true"}):
+        with patch("app.routes.shop_subscription_routes.create_subscription_invoice") as mock_invoice:
+            with patch("app.routes.shop_subscription_routes.get_supabase", return_value=None):
+                resp = client.post(
+                    "/api/v1/shop/subscriptions/create",
+                    json={
+                        "tenant_slug": "tokokeren",
+                        "plan_tier": "ads_performance",
+                        "amount": 299000,
+                        "merchant_name": "Pak Budi",
+                        "merchant_phone": "08123456789",
+                        "customer_email": "budi@example.com"
+                    }
+                )
+    assert resp.status_code == 403
+    assert resp.json()["error"]["code"] == "BILLING_STAGE3_HOLD"
+    mock_invoice.assert_not_called()
