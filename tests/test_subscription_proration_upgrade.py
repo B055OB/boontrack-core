@@ -32,7 +32,7 @@ def test_normalize_tier_name_and_pricing():
     assert normalize_tier_name("free") == "FREE"
     assert normalize_tier_name(None) == "FREE"
 
-    assert get_tier_base_price("STARTER") == 199000
+    assert get_tier_base_price("STARTER") == 99000
     assert get_tier_base_price("PRO_SCALE") == 299000
     assert get_tier_base_price("ENTERPRISE") == 499000
     assert get_tier_base_price("FREE") == 0
@@ -69,7 +69,7 @@ def test_trial_and_free_tier_proration():
     )
     assert res_none["days_remaining"] == 0
     assert res_none["credit_amount"] == 0
-    assert res_none["final_upgrade_amount"] == 199000
+    assert res_none["final_upgrade_amount"] == 99000
 
 
 def test_starter_to_pro_scale_active_proration():
@@ -87,12 +87,12 @@ def test_starter_to_pro_scale_active_proration():
     assert res["current_tier"] == "STARTER"
     assert res["target_tier"] == "PRO_SCALE"
     assert res["days_remaining"] == 15
-    # credit = round((15/30) * 199000) = 99500
-    assert res["credit_amount"] == 99500
+    # credit = round((15/30) * 99000) = 49500
+    assert res["credit_amount"] == 49500
     # new_cost = round((15/30) * 299000) = 149500
     assert res["new_tier_cost"] == 149500
-    # upgrade_amount = max(10000, 149500 - 99500) = 50000
-    assert res["final_upgrade_amount"] == 50000
+    # upgrade_amount = max(10000, 149500 - 49500) = 100000
+    assert res["final_upgrade_amount"] == 100000
     assert res["new_valid_until"] == valid_until.isoformat()
 
 
@@ -111,18 +111,18 @@ def test_starter_to_enterprise_proration():
     assert res["current_tier"] == "STARTER"
     assert res["target_tier"] == "ENTERPRISE"
     assert res["days_remaining"] == 20
-    # credit = round((20/30) * 199000) = 132667
-    assert res["credit_amount"] == 132667
+    # credit = round((20/30) * 99000) = 66000
+    assert res["credit_amount"] == 66000
     # new_cost = round((20/30) * 499000) = 332667
     assert res["new_tier_cost"] == 332667
-    # upgrade_amount = max(10000, 332667 - 132667) = 200000
-    assert res["final_upgrade_amount"] == 200000
+    # upgrade_amount = max(10000, 332667 - 66000) = 266667
+    assert res["final_upgrade_amount"] == 266667
     assert res["new_valid_until"] == valid_until.isoformat()
 
 
 def test_gateway_minimum_transaction_guard():
     now = datetime(2026, 9, 19, 12, 0, 0, tzinfo=timezone.utc)
-    # 1 day remaining: credit=6633, new_cost=9967, diff=3334 < 10000
+    # 1 day remaining: credit=3300, new_cost=9967, diff=6667 < 10000
     valid_until = now + timedelta(days=1)
 
     res = calculate_upgrade_proration(
@@ -134,7 +134,7 @@ def test_gateway_minimum_transaction_guard():
         now=now
     )
     assert res["days_remaining"] == 1
-    assert res["credit_amount"] == 6633
+    assert res["credit_amount"] == 3300
     assert res["new_tier_cost"] == 9967
     # Must clamp to gateway minimum Rp 10.000
     assert res["final_upgrade_amount"] == 10000
