@@ -20,7 +20,7 @@ from app.schemas.saas_billing import (
     SaaSQuoteLineRequest,
 )
 
-CATALOG_VERSION = "saas-billing.v1-2026-11-28"
+CATALOG_VERSION = "saas-billing.v1-2026-12-01"
 CURRENCY = "IDR"
 SAAS_BILLING_LIVE_ENABLED = False
 TAX_POLICY_PENDING = "TAX_POLICY_PENDING"
@@ -51,6 +51,8 @@ class CatalogEntry:
     entitlement_validity_days: int | None = None
     is_default_checkout: bool = False
     campaign_key: str | None = None
+    included_addon_skus: tuple[str, ...] = ()
+    cs_seat_limit: int | None = None
 
 
 @dataclass(frozen=True)
@@ -102,6 +104,7 @@ CATALOG: tuple[CatalogEntry, ...] = (
         display_name="Starter / Shop Growth Bundle", item_kind=BillingItemKind.SUBSCRIPTION,
         approval_state=CatalogApprovalState.APPROVED, cadence=BillingCadence.MONTHLY,
         amount_idr=99000, entitlement_key="SHOP_STARTER_GROWTH_BUNDLE", sellable=True,
+        included_addon_skus=("SHOP-DYNAMIC-QRIS",),
     ),
     # Existing Tier 4 / Team Scale. Keep the legacy ENTERPRISE entitlement mapping;
     # this catalog alias does not rewrite existing subscription rows or customer history.
@@ -110,6 +113,11 @@ CATALOG: tuple[CatalogEntry, ...] = (
         display_name="Team Scale (Tier 4)", item_kind=BillingItemKind.SUBSCRIPTION,
         approval_state=CatalogApprovalState.APPROVED, cadence=BillingCadence.MONTHLY,
         amount_idr=499000, entitlement_key="ENTERPRISE", sellable=True,
+        included_addon_skus=(
+            "SHOP-DYNAMIC-QRIS", "SHOP-BOOKING-PRO", "SHOP-SMARTCHATBOX-7CH",
+            "SHOP-WABA-OFFICIAL", "SHOP-AI-AUTOREPLY-300", "SHOP-CRM-DATABASE",
+        ),
+        cs_seat_limit=10,
     ),
     CatalogEntry(
         product=SaaSProduct.SHOP, sku="SHOP_ADS_PERFORMANCE",
@@ -118,37 +126,81 @@ CATALOG: tuple[CatalogEntry, ...] = (
         amount_idr=299000, entitlement_key="SHOP_ADS_PERFORMANCE", sellable=True,
     ),
     CatalogEntry(
-        product=SaaSProduct.SHOP, sku="SHOP_ADDON_DYNAMIC_QRIS",
+        product=SaaSProduct.SHOP, sku="SHOP-DYNAMIC-QRIS",
         display_name="Dynamic QRIS", item_kind=BillingItemKind.STANDALONE_ADDON,
         approval_state=CatalogApprovalState.APPROVED, cadence=BillingCadence.MONTHLY,
         amount_idr=39000, entitlement_key="SHOP_DYNAMIC_QRIS", sellable=True,
     ),
     CatalogEntry(
-        product=SaaSProduct.SHOP, sku="SHOP_ADDON_SMARTCHATBOX_MULTI_CS",
+        product=SaaSProduct.SHOP, sku="SHOP-SMARTCHATBOX-7CH",
         display_name="SmartChatbox / Multi-CS — All-in-One Channel Cockpit",
         item_kind=BillingItemKind.STANDALONE_ADDON,
         approval_state=CatalogApprovalState.APPROVED, cadence=BillingCadence.MONTHLY,
         amount_idr=149000, entitlement_key="SHOP_SMARTCHATBOX_MULTI_CS", sellable=True,
+        cs_seat_limit=3,
     ),
     CatalogEntry(
-        product=SaaSProduct.SHOP, sku="SHOP_ADDON_AI_AUTOREPLY_300",
+        product=SaaSProduct.SHOP, sku="SHOP-AI-AUTOREPLY-300",
         display_name="AI Auto-Reply — 300 replies", item_kind=BillingItemKind.STANDALONE_ADDON,
         approval_state=CatalogApprovalState.APPROVED, cadence=BillingCadence.MONTHLY,
         amount_idr=199000, entitlement_key="SHOP_AI_AUTOREPLY_300", sellable=True,
     ),
     CatalogEntry(
-        product=SaaSProduct.SHOP, sku="SHOP_ADDON_BOOKING_PRO",
+        product=SaaSProduct.SHOP, sku="SHOP-BOOKING-PRO",
         display_name="Booking Pro", item_kind=BillingItemKind.STANDALONE_ADDON,
-        approval_state=CatalogApprovalState.APPROVED, cadence=BillingCadence.MONTHLY,
-        amount_idr=49000, entitlement_key="SHOP_BOOKING_PRO", sellable=True,
+        approval_state=CatalogApprovalState.APPROVED, cadence=BillingCadence.LIFETIME,
+        amount_idr=79000, entitlement_key="SHOP_BOOKING_PRO", sellable=True,
     ),
     CatalogEntry(
-        product=SaaSProduct.SHOP, sku="SHOP_ADDON_WABA_OFFICIAL",
+        product=SaaSProduct.SHOP, sku="SHOP-WABA-OFFICIAL",
         display_name="WABA Official — Meta fees billed separately",
         item_kind=BillingItemKind.STANDALONE_ADDON,
         approval_state=CatalogApprovalState.APPROVED, cadence=BillingCadence.MONTHLY,
         amount_idr=149000, entitlement_key="SHOP_WABA_OFFICIAL", sellable=True,
-        dependency_keys=("META_FEES_PASS_THROUGH",),
+        dependency_keys=("META_FEES_PASS_THROUGH", "META_TEMPLATE_BROADCAST_MODULE"),
+    ),
+    CatalogEntry(
+        product=SaaSProduct.SHOP, sku="SHOP-CRM-DATABASE",
+        display_name="Customer CRM Database 360",
+        item_kind=BillingItemKind.STANDALONE_ADDON,
+        approval_state=CatalogApprovalState.DEFERRED, cadence=BillingCadence.MONTHLY,
+        amount_idr=None, entitlement_key="SHOP_CRM_DATABASE", sellable=False,
+        dependency_keys=("CUSTOMER_360", "FOLLOW_UP_H3_H7", "META_CUSTOM_AUDIENCE_CSV"),
+    ),
+    CatalogEntry(
+        product=SaaSProduct.SHOP, sku="SHOP-WA-NONWABA-ENGINE",
+        display_name="WhatsApp Non-WABA Engine",
+        item_kind=BillingItemKind.STANDALONE_ADDON,
+        approval_state=CatalogApprovalState.DEFERRED, cadence=BillingCadence.MONTHLY,
+        amount_idr=None, entitlement_key="SHOP_WA_NONWABA_ENGINE", sellable=False,
+    ),
+    CatalogEntry(
+        product=SaaSProduct.SHOP, sku="SHOP-TEMPLATE-ECOMMERCE",
+        display_name="E-Commerce Frontpage Template",
+        item_kind=BillingItemKind.LIFETIME_LICENSE,
+        approval_state=CatalogApprovalState.DEFERRED, cadence=BillingCadence.LIFETIME,
+        amount_idr=None, entitlement_key="SHOP_TEMPLATE_ECOMMERCE", sellable=False,
+    ),
+    CatalogEntry(
+        product=SaaSProduct.SHOP, sku="SHOP-TEMPLATE-MICROSITE",
+        display_name="Microsite Frontpage Template",
+        item_kind=BillingItemKind.LIFETIME_LICENSE,
+        approval_state=CatalogApprovalState.DEFERRED, cadence=BillingCadence.LIFETIME,
+        amount_idr=None, entitlement_key="SHOP_TEMPLATE_MICROSITE", sellable=False,
+    ),
+    CatalogEntry(
+        product=SaaSProduct.SHOP, sku="SHOP-TEMPLATE-WEBPROFILE",
+        display_name="Web Profile Frontpage Template",
+        item_kind=BillingItemKind.LIFETIME_LICENSE,
+        approval_state=CatalogApprovalState.DEFERRED, cadence=BillingCadence.LIFETIME,
+        amount_idr=None, entitlement_key="SHOP_TEMPLATE_WEBPROFILE", sellable=False,
+    ),
+    CatalogEntry(
+        product=SaaSProduct.SHOP, sku="SHOP-AFFILIATE-DOMAIN",
+        display_name="Affiliate Domain",
+        item_kind=BillingItemKind.STANDALONE_ADDON,
+        approval_state=CatalogApprovalState.DEFERRED, cadence=BillingCadence.ANNUAL,
+        amount_idr=None, entitlement_key="SHOP_AFFILIATE_DOMAIN", sellable=False,
     ),
     CatalogEntry(
         product=SaaSProduct.STUDIO, sku="STUDIO-MONTHLY-29K",
