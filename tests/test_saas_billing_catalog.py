@@ -56,11 +56,11 @@ class TestSaaSBillingCatalog(unittest.TestCase):
         cases = {
             "SHOP_STARTER_GROWTH_BUNDLE": (99000, BillingCadence.MONTHLY),
             "SHOP_ADS_PERFORMANCE": (299000, BillingCadence.MONTHLY),
-            "SHOP_ADDON_DYNAMIC_QRIS": (39000, BillingCadence.MONTHLY),
-            "SHOP_ADDON_SMARTCHATBOX_MULTI_CS": (149000, BillingCadence.MONTHLY),
-            "SHOP_ADDON_AI_AUTOREPLY_300": (199000, BillingCadence.MONTHLY),
-            "SHOP_ADDON_BOOKING_PRO": (49000, BillingCadence.MONTHLY),
-            "SHOP_ADDON_WABA_OFFICIAL": (149000, BillingCadence.MONTHLY),
+            "SHOP-DYNAMIC-QRIS": (39000, BillingCadence.MONTHLY),
+            "SHOP-SMARTCHATBOX-7CH": (149000, BillingCadence.MONTHLY),
+            "SHOP-AI-AUTOREPLY-300": (199000, BillingCadence.MONTHLY),
+            "SHOP-BOOKING-PRO": (79000, BillingCadence.LIFETIME),
+            "SHOP-WABA-OFFICIAL": (149000, BillingCadence.MONTHLY),
         }
         for sku, expected in cases.items():
             with self.subTest(sku=sku):
@@ -78,9 +78,31 @@ class TestSaaSBillingCatalog(unittest.TestCase):
         self.assertTrue(entry.sellable)
 
     def test_shop_waba_meta_fees_are_pass_through_dependency(self):
-        entry = get_catalog_entry(SaaSProduct.SHOP, "SHOP_ADDON_WABA_OFFICIAL")
+        entry = get_catalog_entry(SaaSProduct.SHOP, "SHOP-WABA-OFFICIAL")
         self.assertIn("META_FEES_PASS_THROUGH", entry.dependency_keys)
+        self.assertIn("META_TEMPLATE_BROADCAST_MODULE", entry.dependency_keys)
         self.assertEqual(entry.amount_idr, 149000)
+
+    def test_founder_included_skus_and_cs_seat_limits(self):
+        starter = get_catalog_entry(SaaSProduct.SHOP, "SHOP_STARTER_GROWTH_BUNDLE")
+        team = get_catalog_entry(SaaSProduct.SHOP, "TEAM_SCALE")
+        smartchatbox = get_catalog_entry(SaaSProduct.SHOP, "SHOP-SMARTCHATBOX-7CH")
+        expected = {
+            "SHOP-DYNAMIC-QRIS", "SHOP-BOOKING-PRO", "SHOP-SMARTCHATBOX-7CH",
+            "SHOP-WABA-OFFICIAL", "SHOP-AI-AUTOREPLY-300", "SHOP-CRM-DATABASE",
+        }
+        self.assertEqual(set(starter.included_addon_skus), {"SHOP-DYNAMIC-QRIS"})
+        self.assertEqual(set(team.included_addon_skus), expected)
+        self.assertEqual(smartchatbox.cs_seat_limit, 3)
+        self.assertEqual(team.cs_seat_limit, 10)
+
+    def test_crm_is_pending_but_included_in_team_scale(self):
+        crm = get_catalog_entry(SaaSProduct.SHOP, "SHOP-CRM-DATABASE")
+        team = get_catalog_entry(SaaSProduct.SHOP, "TEAM_SCALE")
+        self.assertIsNone(crm.amount_idr)
+        self.assertFalse(crm.sellable)
+        self.assertEqual(crm.approval_state.value, "DEFERRED")
+        self.assertIn("SHOP-CRM-DATABASE", team.included_addon_skus)
 
     def test_shop_free_forever_is_zero_and_never_creates_payment_intent(self):
         quote = self._quote("SHOP", [{"sku": "SHOP_FREE_FOREVER"}])
@@ -91,18 +113,17 @@ class TestSaaSBillingCatalog(unittest.TestCase):
 
     def test_hold_items_are_absent_from_purchasable_catalog(self):
         hold_skus = [
-            "SHOP_ADDON_WHATSAPP_NON_WABA",
-            "SHOP_TEMPLATE_FRONT_PAGE_ECOMMERCE",
-            "SHOP_TEMPLATE_FRONT_PAGE_MICROSITE",
-            "SHOP_TEMPLATE_FRONT_PAGE_WEB_PROFILE",
-            "SHOP_ADDON_AFFILIATE_DOMAIN",
-            "SHOP_ADDON_OFFLINE_EVENT_UPLOAD",
+            "SHOP-WA-NONWABA-ENGINE",
+            "SHOP-TEMPLATE-ECOMMERCE",
+            "SHOP-TEMPLATE-MICROSITE",
+            "SHOP-TEMPLATE-WEBPROFILE",
+            "SHOP-AFFILIATE-DOMAIN",
         ]
         for sku in hold_skus:
             with self.subTest(sku=sku):
-                with self.assertRaises(CatalogError) as raised:
-                    get_catalog_entry(SaaSProduct.SHOP, sku)
-                self.assertEqual(raised.exception.code, "BILLING_SKU_NOT_FOUND")
+                entry = get_catalog_entry(SaaSProduct.SHOP, sku)
+                self.assertIsNone(entry.amount_idr)
+                self.assertFalse(entry.sellable)
 
     def test_package_and_addon_combination_fails_closed_until_bundle_map_is_ratified(self):
         request = SaaSQuoteRequest.from_mapping({
