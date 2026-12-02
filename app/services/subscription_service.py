@@ -16,9 +16,9 @@ PLAN_PRICING = {
 
     # 3 Official Plan Tiers
     # 1. Solo / Starter -> STARTER (Rp 199.000 / bln)
-    "starter": 199000,
-    "solo": 199000,
-    "solo_trial": 199000,
+    "starter": 99000,
+    "solo": 99000,
+    "solo_trial": 99000,
 
     # 2. Ads Performance -> PRO_SCALE (Rp 299.000 / bln)
     "ads_performance": 299000,
@@ -32,7 +32,7 @@ PLAN_PRICING = {
     "scale": 499000,
 
     # Backward Compatibility
-    "growth": 199000,
+    "growth": 99000,
     "free": 0,
 }
 
@@ -68,7 +68,7 @@ def get_tier_base_price(tier_name: str) -> int:
     if canonical == "PRO_SCALE":
         return 299000
     if canonical == "STARTER":
-        return 199000
+        return 99000
     if canonical == "FREE":
         return 0
     return get_plan_pricing(canonical.lower())
@@ -259,14 +259,14 @@ def get_plan_pricing(plan_tier: str, amount: Optional[int] = None) -> int:
     Menghitung harga paket langganan secara deterministik:
     1. Mencocokkan plan_tier ke PLAN_PRICING (case-insensitive, strip whitespace & hyphen/underscore).
     2. Jika tier tidak ada di dict tapi amount eksplisit valid (> 0) dikirim dari request, gunakan amount.
-    3. Default fallback: 199000 (Solo / Growth).
+    3. Default fallback: 99000 (Starter).
     """
     clean_tier = str(plan_tier).strip().lower().replace("-", "_").replace(" ", "_")
     if clean_tier in PLAN_PRICING:
         return PLAN_PRICING[clean_tier]
     if amount and isinstance(amount, (int, float)) and amount > 0:
         return int(amount)
-    return 199000
+    return 99000
 
 
 async def create_subscription_invoice(
@@ -279,30 +279,51 @@ async def create_subscription_invoice(
     is_upgrade: bool = False,
     proration_data: Optional[Dict[str, Any]] = None
 ) -> Dict[str, Any]:
-    """Membuat invoice langganan Xendit Sandbox untuk paket SaaS toko (mendukung mode Upgrade Prorata)."""
-    import httpx
-    
-    clean_slug = str(tenant_slug).strip().lower()
-    clean_tier = str(plan_tier).strip().lower().replace("-", "_").replace(" ", "_")
-    canonical_tier = normalize_tier_name(clean_tier)
+    """Create a subscription invoice only after the explicit Stage 3 hold is cleared.
 
-    # Kalkulasi prorata jika mode upgrade
+    Fail-closed by design: provider failure never produces a synthetic checkout URL,
+    pending subscription row, or payable-looking success response.
+    """
+    import httpx
+
+    hold_enabled = str(os.getenv("SAAS_BILLING_STAGE3_HOLD", "true")).strip().lower() not in {"0", "false", "off"}
+    if hold_enabled:
+        return {
+            "status": "error",
+            "error": {"code": "BILLING_STAGE3_HOLD", "http_status": 403},
+        }
+
+    clean_slug = str(tenant_slug or "").strip().lower()
+    clean_tier = str(plan_tier or "").strip().lower().replace("-", "_").replace(" ", "_")
+    if not clean_slug or not clean_tier:
+        return {"status": "error", "error": {"code": "BILLING_SUBSCRIPTION_REQUEST_INVALID", "http_status": 400}}
+
+    canonical_tier = normalize_tier_name(clean_tier)
     if is_upgrade:
         if not proration_data:
             proration_data = calculate_upgrade_proration(clean_slug, canonical_tier)
         final_amount = amount or proration_data.get("final_upgrade_amount") or get_plan_pricing(clean_tier, amount)
     else:
         final_amount = get_plan_pricing(clean_tier, amount)
-    
-    xendit_secret_key = os.getenv("XENDIT_SECRET_KEY", "xnd_development_dummy_key_2026")
+    if isinstance(final_amount, bool) or not isinstance(final_amount, int) or final_amount <= 0:
+        return {"status": "error", "error": {"code": "BILLING_AMOUNT_INVALID", "http_status": 400}}
+
+    # This legacy subscription path is sandbox-only. Never fall back to shared
+    # OnlineBoost credentials or a fabricated checkout URL.
+    if str(os.getenv("SAAS_XENDIT_ENV", "sandbox")).strip().lower() != "sandbox":
+        return {"status": "error", "error": {"code": "BILLING_PROVIDER_ENVIRONMENT_INVALID", "http_status": 503}}
+    xendit_secret_key = str(os.getenv("SAAS_XENDIT_SANDBOX_SECRET_KEY", "")).strip()
+    api_url = str(os.getenv("SAAS_XENDIT_SANDBOX_API_URL", "https://api.xendit.co")).strip().rstrip("/")
+    if not xendit_secret_key or "dummy" in xendit_secret_key.lower():
+        return {"status": "error", "error": {"code": "BILLING_PROVIDER_PROFILE_UNAVAILABLE", "http_status": 503}}
+
     prefix_ext = "sub_upgrade" if is_upgrade else "sub"
-    external_id = f"{prefix_ext}_{clean_slug}_{clean_tier}_{int(datetime.now().timestamp())}"
+    external_id = f"{prefix_ext}_{clean_slug}_{clean_tier}_{int(datetime.now(timezone.utc).timestamp())}"
     desc = (
         f"Upgrade Proration BoonTrack Shop ({canonical_tier}) - Store: {clean_slug}"
         if is_upgrade else
         f"Subscription BoonTrack Shop ({clean_tier.upper()}) - Store: {clean_slug}"
     )
-    
     payload = {
         "external_id": external_id,
         "amount": final_amount,
@@ -322,42 +343,47 @@ async def create_subscription_invoice(
             "amount": final_amount,
             "new_valid_until": proration_data.get("new_valid_until") if proration_data else None,
             "credit_amount": proration_data.get("credit_amount") if proration_data else 0,
-            "days_remaining": proration_data.get("days_remaining") if proration_data else 0
-        }
+            "days_remaining": proration_data.get("days_remaining") if proration_data else 0,
+        },
     }
-    
-    invoice_url = f"https://checkout-staging.xendit.co/web/{external_id}"
-    invoice_id = external_id
-    
+
     try:
         async with httpx.AsyncClient(timeout=20.0) as client:
             resp = await client.post(
-                "https://api.xendit.co/v2/invoices",
+                f"{api_url}/v2/invoices",
                 json=payload,
-                auth=(xendit_secret_key, "")
+                auth=(xendit_secret_key, ""),
             )
-            if resp.status_code in (200, 201):
-                data = resp.json()
-                invoice_url = data.get("invoice_url", invoice_url)
-                invoice_id = data.get("id", invoice_id)
-    except Exception as err:
-        logger.warning(f"[XENDIT SUB API FALLBACK] {err}")
-        
-    # Catat draft langganan pending ke database
+            if resp.status_code not in (200, 201):
+                logger.warning("[XENDIT SUB API ERROR] status=%s", resp.status_code)
+                return {"status": "error", "error": {"code": "BILLING_PROVIDER_REQUEST_FAILED", "http_status": 502}}
+            data = resp.json()
+    except Exception:
+        logger.exception("[XENDIT SUB API ERROR]")
+        return {"status": "error", "error": {"code": "BILLING_PROVIDER_UNAVAILABLE", "http_status": 502}}
+
+    invoice_url = str(data.get("invoice_url") or "").strip()
+    invoice_id = str(data.get("id") or "").strip()
+    provider_external_id = str(data.get("external_id") or "").strip()
+    if not invoice_url.startswith("https://") or not invoice_id or provider_external_id != external_id:
+        return {"status": "error", "error": {"code": "BILLING_PROVIDER_RESPONSE_INVALID", "http_status": 502}}
+
     supabase = get_supabase()
-    if supabase:
-        try:
-            supabase.table("shop_subscriptions").insert({
-                "tenant_slug": clean_slug,
-                "plan_tier": clean_tier,
-                "amount": final_amount,
-                "status": "PENDING",
-                "xendit_invoice_id": invoice_id,
-                "xendit_external_id": external_id
-            }).execute()
-        except Exception as db_err:
-            logger.warning(f"[DB SUB PENDING ERROR] {db_err}")
-            
+    if not supabase:
+        return {"status": "error", "error": {"code": "BILLING_SUBSCRIPTION_STORE_UNAVAILABLE", "http_status": 503}}
+    try:
+        supabase.table("shop_subscriptions").insert({
+            "tenant_slug": clean_slug,
+            "plan_tier": clean_tier,
+            "amount": final_amount,
+            "status": "PENDING",
+            "xendit_invoice_id": invoice_id,
+            "xendit_external_id": external_id,
+        }).execute()
+    except Exception:
+        logger.exception("[DB SUB PENDING ERROR]")
+        return {"status": "error", "error": {"code": "BILLING_SUBSCRIPTION_STORE_FAILED", "http_status": 503}}
+
     return {
         "status": "success",
         "tenant_slug": clean_slug,
@@ -366,7 +392,7 @@ async def create_subscription_invoice(
         "is_upgrade": is_upgrade,
         "proration": proration_data if is_upgrade else None,
         "invoice_url": invoice_url,
-        "external_id": external_id
+        "external_id": external_id,
     }
 
 
