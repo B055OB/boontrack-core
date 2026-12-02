@@ -8,15 +8,25 @@ Rules:
   * AM direct sale: 0% Affiliate + 30% AM (30% total)
   * Affiliate recruited by AM: 25% Affiliate + 5% AM rollover (30% total)
   * Independent Affiliate: 25% Affiliate + 0% AM (25% total)
-- Sub-decisions (holding_period_days, final_am_attribution_lock) remain unratified;
-  all commissions are recorded as PENDING_HOLD with payout_eligible=False (fail-closed).
+- Ratified D-09 sub-decisions:
+  * holding_period_days = 14 calendar days from SETTLED (`PENDING_HOLD` -> `HOLD_CLEARED`
+    only after `settled_at + 14 days` without refund/chargeback).
+  * final_am_attribution_lock = True (AM attribution & Affiliate->AM relation locked
+    immutably from the purchase snapshot).
+  * payout_eligible = False (hard fail-closed lock with
+    payout_blocked_reason = "STAGE_3_BILLING_HOLD_AND_GATE_DE_NOT_AUTHORIZED").
 """
 from __future__ import annotations
 
 from dataclasses import dataclass
+from datetime import datetime, timedelta, timezone
 from decimal import Decimal, ROUND_HALF_UP
 import os
 from typing import Any, Mapping
+
+DEFAULT_HOLDING_PERIOD_DAYS = 14
+DEFAULT_FINAL_AM_ATTRIBUTION_LOCK = True
+PAYOUT_BLOCKED_REASON = "STAGE_3_BILLING_HOLD_AND_GATE_DE_NOT_AUTHORIZED"
 
 COMMISSION_ELIGIBLE_TIER_SKUS: frozenset[str] = frozenset(
     {
@@ -40,22 +50,26 @@ def _quantize_idr(value: Decimal) -> int:
     return int(value.quantize(Decimal("1"), rounding=ROUND_HALF_UP))
 
 
-def get_holding_period_config(environ: Mapping[str, str] | None = None) -> tuple[int | None, bool]:
-    """Return (holding_period_days, final_am_attribution_locked).
+def get_holding_period_config(environ: Mapping[str, str] | None = None) -> tuple[int, bool]:
+    """Return (holding_period_days, final_am_attribution_lock).
 
-    Defaults to (None, False) while D-09 sub-decisions remain unratified.
+    Ratified D-09 defaults: (14, True).
     """
     env = environ if environ is not None else os.environ
     raw_days = str(env.get("SAAS_BILLING_COMMISSION_HOLDING_DAYS", "")).strip()
-    holding_days: int | None = None
+    holding_days = DEFAULT_HOLDING_PERIOD_DAYS
     if raw_days:
         try:
             parsed = int(raw_days)
             if parsed > 0:
                 holding_days = parsed
         except ValueError:
-            holding_days = None
-    am_locked = str(env.get("SAAS_BILLING_AM_ATTRIBUTION_LOCKED", "false")).strip().lower() == "true"
+            holding_days = DEFAULT_HOLDING_PERIOD_DAYS
+    raw_lock = env.get("SAAS_BILLING_AM_ATTRIBUTION_LOCKED")
+    if raw_lock is None or not str(raw_lock).strip():
+        am_locked = DEFAULT_FINAL_AM_ATTRIBUTION_LOCK
+    else:
+        am_locked = str(raw_lock).strip().lower() == "true"
     return holding_days, am_locked
 
 
@@ -72,9 +86,14 @@ class SaaSCommissionSnapshot:
     am_amount_idr: int
     platform_net_idr: int
     hold_status: str
-    holding_period_days: int | None
+    holding_period_days: int
     final_am_attribution_locked: bool
     payout_eligible: bool
+    payout_blocked_reason: str = PAYOUT_BLOCKED_REASON
+
+    @property
+    def final_am_attribution_lock(self) -> bool:
+        return self.final_am_attribution_locked
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -91,7 +110,9 @@ class SaaSCommissionSnapshot:
             "hold_status": self.hold_status,
             "holding_period_days": self.holding_period_days,
             "final_am_attribution_locked": self.final_am_attribution_locked,
+            "final_am_attribution_lock": self.final_am_attribution_locked,
             "payout_eligible": self.payout_eligible,
+            "payout_blocked_reason": self.payout_blocked_reason,
         }
 
 
@@ -138,7 +159,7 @@ def calculate_saas_commission(
     am_amount = _quantize_idr(base * Decimal(am_bps) / Decimal(10000))
     platform_net = net_catalog_amount_idr - affiliate_amount - am_amount
 
-    # Fail-closed: payouts remain locked until holding period and AM attribution lock are ratified.
+    # Fail-closed: payouts remain hard-locked during Stage 3 & Gate D/E.
     payout_eligible = False
 
     return SaaSCommissionSnapshot(
@@ -156,16 +177,58 @@ def calculate_saas_commission(
         holding_period_days=holding_days,
         final_am_attribution_locked=am_locked,
         payout_eligible=payout_eligible,
+        payout_blocked_reason=PAYOUT_BLOCKED_REASON,
     )
 
 
+def evaluate_commission_hold_status(
+    *,
+    settled_at: datetime,
+    now_utc: datetime | None = None,
+    refunded_or_chargeback: bool = False,
+    holding_period_days: int = DEFAULT_HOLDING_PERIOD_DAYS,
+    final_am_attribution_lock: bool = DEFAULT_FINAL_AM_ATTRIBUTION_LOCK,
+) -> dict[str, Any]:
+    """Evaluate 14-day calendar hold transition (`PENDING_HOLD` -> `HOLD_CLEARED`) while keeping payout locked."""
+    if isinstance(holding_period_days, bool) or not isinstance(holding_period_days, int) or holding_period_days <= 0:
+        raise ValueError("BILLING_COMMISSION_HOLDING_PERIOD_INVALID")
+    settled = settled_at.replace(tzinfo=timezone.utc) if settled_at.tzinfo is None else settled_at.astimezone(timezone.utc)
+    now = now_utc or datetime.now(timezone.utc)
+    if now.tzinfo is None:
+        now = now.replace(tzinfo=timezone.utc)
+    else:
+        now = now.astimezone(timezone.utc)
+    hold_cleared_at = settled + timedelta(days=holding_period_days)
+
+    if refunded_or_chargeback:
+        hold_status = "REVERSED"
+    elif now >= hold_cleared_at:
+        hold_status = "HOLD_CLEARED"
+    else:
+        hold_status = "PENDING_HOLD"
+
+    return {
+        "hold_status": hold_status,
+        "holding_period_days": holding_period_days,
+        "final_am_attribution_lock": bool(final_am_attribution_lock),
+        "final_am_attribution_locked": bool(final_am_attribution_lock),
+        "settled_at": settled.isoformat(),
+        "hold_cleared_at": hold_cleared_at.isoformat(),
+        "payout_eligible": False,
+        "payout_blocked_reason": PAYOUT_BLOCKED_REASON,
+    }
+
+
 def assert_commission_payout_eligible(commission: Mapping[str, Any] | SaaSCommissionSnapshot) -> None:
-    """Fail-closed guard preventing payout while PENDING_HOLD or sub-decisions are unratified."""
+    """Fail-closed guard preventing payout while PENDING_HOLD or Stage 3 / Gate D/E is locked."""
     data = commission.to_dict() if isinstance(commission, SaaSCommissionSnapshot) else dict(commission)
+    am_locked = bool(
+        data.get("final_am_attribution_locked", data.get("final_am_attribution_lock", False))
+    )
     if (
         not bool(data.get("payout_eligible", False))
-        or str(data.get("hold_status", "")).upper() == "PENDING_HOLD"
+        or str(data.get("hold_status", "")).upper() != "HOLD_CLEARED"
         or data.get("holding_period_days") is None
-        or not bool(data.get("final_am_attribution_locked", False))
+        or not am_locked
     ):
         raise SaaSCommissionPayoutLockedError("BILLING_COMMISSION_PAYOUT_LOCKED")

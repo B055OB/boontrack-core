@@ -44,9 +44,11 @@ from app.services.saas_billing_catalog import (
     quote_catalog_items,
 )
 from app.services.saas_billing_commission import (
+    PAYOUT_BLOCKED_REASON,
     SaaSCommissionPayoutLockedError,
     assert_commission_payout_eligible,
     calculate_saas_commission,
+    evaluate_commission_hold_status,
 )
 from app.services.saas_billing_repository import (
     SaaSBillingIdempotencyConflict,
@@ -633,6 +635,9 @@ class TestSaaSBillingSBXMatrix(unittest.IsolatedAsyncioTestCase):
         starter = get_catalog_entry(SaaSProduct.SHOP, "SHOP-TIER-STARTER-M30")
         ads = get_catalog_entry(SaaSProduct.SHOP, "SHOP-TIER-ADS-PERFORMANCE-M30")
         team = get_catalog_entry(SaaSProduct.SHOP, "SHOP-TIER-TEAM-SCALE-M30")
+        starter_a12 = get_catalog_entry(SaaSProduct.SHOP, "SHOP-TIER-STARTER-A12")
+        ads_a12 = get_catalog_entry(SaaSProduct.SHOP, "SHOP-TIER-ADS-PERFORMANCE-A12")
+        team_a12 = get_catalog_entry(SaaSProduct.SHOP, "SHOP-TIER-TEAM-SCALE-A12")
         bot_static = get_catalog_entry(SaaSProduct.SHOP, "SHOP-ADDON-BOT-STATIC-M30")
         bot_hybrid = get_catalog_entry(SaaSProduct.SHOP, "SHOP-ADDON-BOT-HYBRID-M30")
         reseller = get_catalog_entry(SaaSProduct.SHOP, "SHOP-ADDON-RESELLER-50-M30")
@@ -642,6 +647,9 @@ class TestSaaSBillingSBXMatrix(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((ads.amount_idr, ads.ai_session_quota), (299000, 300))
         self.assertIn("SHOP-ADDON-DYNAMIC-QRIS-M30", ads.included_addon_skus)
         self.assertEqual((team.amount_idr, team.ai_session_quota), (499000, 600))
+        self.assertEqual((starter_a12.amount_idr, starter_a12.validity_months), (990000, 12))
+        self.assertEqual((ads_a12.amount_idr, ads_a12.validity_months), (2990000, 12))
+        self.assertEqual((team_a12.amount_idr, team_a12.validity_months), (4990000, 12))
         self.assertEqual(
             set(team.included_addon_skus),
             {
@@ -753,12 +761,25 @@ class TestSaaSBillingSBXMatrix(unittest.IsolatedAsyncioTestCase):
         )
         self.assertEqual(ready.total_idr, 149000)
 
-    # SBX-06: Annual A12 Calendar Months Asia/Jakarta stored in UTC
+    # SBX-06: Annual A12 Calendar Months Asia/Jakarta stored in UTC & 10-for-12 pricing
     def test_sbx_06_annual_a12_calendar_months_jakarta_utc(self):
         # 2024-02-29 01:00 WIB = 2024-02-28 18:00 UTC -> +12 months in Jakarta = 2025-02-28 01:00 WIB = 2025-02-27 18:00 UTC
         start_utc = datetime(2024, 2, 28, 18, 0, 0, tzinfo=timezone.utc)
         end_utc = add_calendar_months_jakarta_utc(start_utc, 12)
         self.assertEqual(end_utc, datetime(2025, 2, 27, 18, 0, 0, tzinfo=timezone.utc))
+
+        for sku, expected_total in (
+            ("SHOP-TIER-STARTER-A12", 990000),
+            ("SHOP-TIER-ADS-PERFORMANCE-A12", 2990000),
+            ("SHOP-TIER-TEAM-SCALE-A12", 4990000),
+        ):
+            quote = quote_catalog_items(
+                product=SaaSProduct.SHOP,
+                items=[SaaSQuoteLineRequest(sku=sku)],
+                tax_policy=TaxPolicy.default_exempt(),
+            )
+            self.assertEqual(quote.total_idr, expected_total)
+            self.assertEqual(quote.lines[0].validity_months, 12)
 
     # SBX-07: Decimal ROUND_HALF_UP to Rp 1
     def test_sbx_07_decimal_round_half_up(self):
@@ -1182,6 +1203,20 @@ class TestSaaSBillingSBXMatrix(unittest.IsolatedAsyncioTestCase):
         )
         self.assertEqual((aff_ind.affiliate_amount_idr, aff_ind.am_amount_idr, aff_ind.platform_net_idr), (24750, 0, 74250))
 
+        a12_aff_am = calculate_saas_commission(
+            sku="SHOP-TIER-TEAM-SCALE-A12",
+            net_catalog_amount_idr=4990000,
+            affiliate_id="aff-1",
+            am_id="am-1",
+        )
+        self.assertEqual(
+            (a12_aff_am.affiliate_amount_idr, a12_aff_am.am_amount_idr, a12_aff_am.platform_net_idr),
+            (1247500, 249500, 3493000),
+        )
+        self.assertEqual(a12_aff_am.holding_period_days, 14)
+        self.assertTrue(a12_aff_am.final_am_attribution_lock)
+        self.assertFalse(a12_aff_am.payout_eligible)
+
         addon = calculate_saas_commission(
             sku="SHOP-ADDON-DYNAMIC-QRIS-M30",
             net_catalog_amount_idr=39000,
@@ -1198,7 +1233,7 @@ class TestSaaSBillingSBXMatrix(unittest.IsolatedAsyncioTestCase):
         )
         self.assertEqual((tpl.affiliate_amount_idr, tpl.am_amount_idr), (0, 0))
 
-    # SBX-21: Commission PENDING_HOLD & fail-closed payout lock
+    # SBX-21: Commission PENDING_HOLD (14d), attribution lock & fail-closed payout lock
     def test_sbx_21_commission_pending_hold_and_fail_closed_payout(self):
         snap = calculate_saas_commission(
             sku="SHOP-TIER-TEAM-SCALE-M30",
@@ -1208,10 +1243,39 @@ class TestSaaSBillingSBXMatrix(unittest.IsolatedAsyncioTestCase):
         )
         self.assertEqual(snap.hold_status, "PENDING_HOLD")
         self.assertFalse(snap.payout_eligible)
-        self.assertIsNone(snap.holding_period_days)
-        self.assertFalse(snap.final_am_attribution_locked)
+        self.assertEqual(snap.holding_period_days, 14)
+        self.assertTrue(snap.final_am_attribution_locked)
+        self.assertTrue(snap.final_am_attribution_lock)
+        self.assertEqual(snap.payout_blocked_reason, PAYOUT_BLOCKED_REASON)
+        self.assertEqual(PAYOUT_BLOCKED_REASON, "STAGE_3_BILLING_HOLD_AND_GATE_DE_NOT_AUTHORIZED")
         with self.assertRaises(SaaSCommissionPayoutLockedError):
             assert_commission_payout_eligible(snap)
+
+        settled_at = datetime(2026, 12, 1, 0, 0, 0, tzinfo=timezone.utc)
+        before_14d = evaluate_commission_hold_status(
+            settled_at=settled_at,
+            now_utc=settled_at + timedelta(days=13, hours=23),
+        )
+        self.assertEqual(before_14d["hold_status"], "PENDING_HOLD")
+        self.assertFalse(before_14d["payout_eligible"])
+
+        after_14d = evaluate_commission_hold_status(
+            settled_at=settled_at,
+            now_utc=settled_at + timedelta(days=14),
+        )
+        self.assertEqual(after_14d["hold_status"], "HOLD_CLEARED")
+        self.assertFalse(after_14d["payout_eligible"])
+        self.assertEqual(after_14d["payout_blocked_reason"], PAYOUT_BLOCKED_REASON)
+        with self.assertRaises(SaaSCommissionPayoutLockedError):
+            assert_commission_payout_eligible(after_14d)
+
+        reversed_hold = evaluate_commission_hold_status(
+            settled_at=settled_at,
+            now_utc=settled_at + timedelta(days=14),
+            refunded_or_chargeback=True,
+        )
+        self.assertEqual(reversed_hold["hold_status"], "REVERSED")
+        self.assertFalse(reversed_hold["payout_eligible"])
 
     # SBX-22: Two-layer webhook validation (D-10)
     async def test_sbx_22_two_layer_webhook_isolation(self):
