@@ -37,9 +37,8 @@ WHERE r.rolname IN ('bt_app_runtime', 'service_role', 'bt_replay_cleanup');
 Catat output query berikut sebelum menjalankan migrasi apa pun (wajib identik 100% pasca-migrasi):
 ```sql
 SELECT COUNT(*) AS studio_row_count,
-       COALESCE(SUM(credits_balance), 0) AS studio_credits_sum,
-       md5(COALESCE(string_agg(tenant_id::text || ':' || COALESCE(credits_balance::text,'') || ':' || COALESCE(plan_tier,''), '|' ORDER BY tenant_id), '')) AS studio_digest
-FROM public.tenant_entitlements;
+       md5(COALESCE(string_agg(row_to_json(te)::text, '|' ORDER BY te.tenant_id), '')) AS studio_digest
+FROM public.tenant_entitlements te;
 
 SELECT id::text, slug, is_active, updated_at
 FROM public.tenants
@@ -139,9 +138,8 @@ pg_restore --clean --if-exists --no-owner --no-acl -d "${STAGING_MIGRATION_DATAB
 ```sql
 -- 1. Pastikan Studio tenant_entitlements dan legacy tenants TIDAK berubah 1 baris pun
 SELECT COUNT(*) AS studio_row_count,
-       COALESCE(SUM(credits_balance), 0) AS studio_credits_sum,
-       md5(COALESCE(string_agg(tenant_id::text || ':' || COALESCE(credits_balance::text,'') || ':' || COALESCE(plan_tier,''), '|' ORDER BY tenant_id), '')) AS studio_digest
-FROM public.tenant_entitlements;
+       md5(COALESCE(string_agg(row_to_json(te)::text, '|' ORDER BY te.tenant_id), '')) AS studio_digest
+FROM public.tenant_entitlements te;
 
 SELECT id::text, slug, is_active, updated_at
 FROM public.tenants

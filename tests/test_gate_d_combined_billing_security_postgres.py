@@ -219,7 +219,7 @@ def gate_d_pg_env() -> Generator[dict[str, Any], None, None]:
             assert shabu_row is not None
             cur.execute(
                 """
-                INSERT INTO public.tenant_entitlements (tenant_id, credits_balance, plan_tier, updated_at)
+                INSERT INTO public.tenant_entitlements (tenant_id, credits_remaining, tier, updated_at)
                 VALUES (%s::uuid, 500, 'STUDIO_PRO', '2026-11-01T00:00:00Z'::timestamptz)
                 ON CONFLICT (tenant_id) DO NOTHING;
                 """,
@@ -453,7 +453,7 @@ def test_gate_d_3_settlement_and_outbox_activation_under_service_role_without_st
     admin_conn = psycopg2.connect(admin_dsn)
     try:
         with admin_conn.cursor() as cur:
-            cur.execute("SELECT tenant_id::text, credits_balance, plan_tier, updated_at FROM public.tenant_entitlements ORDER BY tenant_id;")
+            cur.execute("SELECT tenant_id::text, credits_remaining, tier, updated_at FROM public.tenant_entitlements ORDER BY tenant_id;")
             studio_before = cur.fetchall()
             cur.execute(
                 "SELECT id::text, slug, is_active FROM public.tenants WHERE slug IN ('shabu-ajhi', 'littlebitefeeding', 'buzzerukm') ORDER BY slug;"
@@ -565,7 +565,7 @@ def test_gate_d_3_settlement_and_outbox_activation_under_service_role_without_st
             comm_row = cur.fetchone()
             assert comm_row == ("PENDING_HOLD", False, 14, True)
 
-            cur.execute("SELECT tenant_id::text, credits_balance, plan_tier, updated_at FROM public.tenant_entitlements ORDER BY tenant_id;")
+            cur.execute("SELECT tenant_id::text, credits_remaining, tier, updated_at FROM public.tenant_entitlements ORDER BY tenant_id;")
             assert cur.fetchall() == studio_before
 
             cur.execute(

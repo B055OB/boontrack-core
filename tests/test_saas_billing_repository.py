@@ -91,6 +91,9 @@ class TestSaaSBillingRepositoryPostgresIntegration(unittest.TestCase):
                         IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'bt_app_runtime') THEN
                             EXECUTE 'GRANT SELECT ON TABLE public.shop_subscriptions TO bt_app_runtime;';
                         END IF;
+                        IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'service_role') THEN
+                            EXECUTE 'GRANT SELECT, INSERT, UPDATE ON TABLE public.shop_subscriptions TO service_role;';
+                        END IF;
                     END
                     $$;
                     """
