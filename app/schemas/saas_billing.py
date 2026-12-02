@@ -40,6 +40,38 @@ class BillingCadence(str, Enum):
     LIFETIME = "LIFETIME"
 
 
+_FORBIDDEN_CLIENT_AUTHORITY_FIELDS = frozenset(
+    {
+        "amount",
+        "amount_idr",
+        "subtotal",
+        "subtotal_idr",
+        "tax",
+        "tax_amount",
+        "tax_amount_idr",
+        "total",
+        "total_idr",
+        "currency",
+        "provider",
+        "payment_provider",
+        "merchant_account",
+        "credential",
+        "credential_profile_id",
+        "tenant_id",
+        "tenant_slug",
+        "canonical_tenant_id",
+        "entitlement",
+        "entitlement_status",
+        "price",
+        "unit_price",
+        "checkout_url",
+        "commission_rate",
+        "commission_amount",
+        "payout_eligible",
+    }
+)
+
+
 @dataclass(frozen=True)
 class SaaSQuoteLineRequest:
     sku: str
@@ -53,21 +85,25 @@ class SaaSQuoteRequest:
     catalog_version: str | None = None
     request_reference: str | None = None
     idempotency_key: str | None = None
+    affiliate_id: str | None = None
+    am_id: str | None = None
 
     @classmethod
     def from_mapping(cls, payload: Mapping[str, Any]) -> "SaaSQuoteRequest":
         if not isinstance(payload, Mapping):
             raise ValueError("BILLING_INVALID_REQUEST")
 
-        allowed = {"product", "items", "catalog_version", "request_reference", "idempotency_key"}
-        forbidden = {
-            "amount", "subtotal", "tax", "tax_amount", "total", "currency",
-            "provider", "payment_provider", "merchant_account", "credential",
-            "credential_profile_id", "tenant_id", "tenant_slug", "entitlement",
-            "entitlement_status", "price", "unit_price",
+        allowed = {
+            "product",
+            "items",
+            "catalog_version",
+            "request_reference",
+            "idempotency_key",
+            "affiliate_id",
+            "am_id",
         }
         keys = {str(key) for key in payload.keys()}
-        if keys & forbidden or keys - allowed:
+        if keys & _FORBIDDEN_CLIENT_AUTHORITY_FIELDS or keys - allowed:
             raise ValueError("BILLING_CLIENT_AUTHORITY_FIELD_PROHIBITED")
 
         try:
@@ -115,12 +151,83 @@ class SaaSQuoteRequest:
             if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._:-]{7,127}", idempotency_key):
                 raise ValueError("BILLING_IDEMPOTENCY_KEY_INVALID")
 
+        affiliate_id = _optional_attribution_id(payload.get("affiliate_id"), "BILLING_AFFILIATE_ID_INVALID")
+        am_id = _optional_attribution_id(payload.get("am_id"), "BILLING_AM_ID_INVALID")
+
         return cls(
             product=product,
             items=tuple(items),
             catalog_version=catalog_version,
             request_reference=request_reference,
             idempotency_key=idempotency_key,
+            affiliate_id=affiliate_id,
+            am_id=am_id,
+        )
+
+
+def _optional_attribution_id(value: Any, error_code: str) -> str | None:
+    if value is None:
+        return None
+    cleaned = str(value).strip()
+    if not cleaned:
+        return None
+    if len(cleaned) > 128 or not re.fullmatch(r"[A-Za-z0-9._:-]{1,128}", cleaned):
+        raise ValueError(error_code)
+    return cleaned
+
+
+@dataclass(frozen=True)
+class SaaSPaymentIntentRequest:
+    product: SaaSProduct
+    quote_id: str
+    request_reference: str
+    idempotency_key: str
+    affiliate_id: str | None = None
+    am_id: str | None = None
+
+    @classmethod
+    def from_mapping(cls, payload: Mapping[str, Any]) -> "SaaSPaymentIntentRequest":
+        if not isinstance(payload, Mapping):
+            raise ValueError("BILLING_INVALID_REQUEST")
+        allowed = {
+            "product",
+            "quote_id",
+            "request_reference",
+            "idempotency_key",
+            "affiliate_id",
+            "am_id",
+        }
+        keys = {str(key) for key in payload.keys()}
+        if keys & _FORBIDDEN_CLIENT_AUTHORITY_FIELDS or keys - allowed:
+            raise ValueError("BILLING_CLIENT_AUTHORITY_FIELD_PROHIBITED")
+
+        try:
+            product = SaaSProduct(str(payload.get("product", "")).upper())
+        except ValueError as exc:
+            raise ValueError("BILLING_PRODUCT_INVALID") from exc
+
+        quote_id = str(payload.get("quote_id") or "").strip()
+        if not quote_id or len(quote_id) > 128:
+            raise ValueError("BILLING_QUOTE_ID_REQUIRED")
+
+        request_reference = str(payload.get("request_reference") or "").strip()
+        if not request_reference or len(request_reference) > 128:
+            raise ValueError("BILLING_REQUEST_REFERENCE_REQUIRED")
+
+        idempotency_key = str(payload.get("idempotency_key") or "").strip()
+        if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._:-]{7,127}", idempotency_key):
+            raise ValueError("BILLING_IDEMPOTENCY_KEY_INVALID")
+
+        affiliate_id = _optional_attribution_id(payload.get("affiliate_id"), "BILLING_AFFILIATE_ID_INVALID")
+        am_id = _optional_attribution_id(payload.get("am_id"), "BILLING_AM_ID_INVALID")
+
+        return cls(
+            product=product,
+            quote_id=quote_id,
+            request_reference=request_reference,
+            idempotency_key=idempotency_key,
+            affiliate_id=affiliate_id,
+            am_id=am_id,
         )
 
 
@@ -136,6 +243,10 @@ class SaaSQuoteLine:
     credit_units: int = 0
     credit_validity_months: int | None = None
     entitlement_validity_days: int | None = None
+    ai_session_quota: int = 0
+    validity_months: int | None = None
+    included_addon_skus: Tuple[str, ...] = ()
+    max_per_account: int | None = None
 
 
 @dataclass(frozen=True)
@@ -151,3 +262,7 @@ class SaaSQuote:
     total_idr: int | None
     quote_status: str
     payment_intent_allowed: bool
+    tax_policy_id: str | None = None
+    expires_at: str | None = None
+    affiliate_id: str | None = None
+    am_id: str | None = None

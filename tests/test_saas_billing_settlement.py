@@ -1,15 +1,21 @@
+import json
 import os
+import time
 import unittest
 from types import SimpleNamespace
-from uuid import uuid4
 from unittest.mock import patch
+from uuid import uuid4
+
+from cryptography.hazmat.primitives import serialization
+from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 
 from app.schemas.saas_billing import SaaSProduct, SaaSQuoteLineRequest
 from app.services.saas_billing_catalog import TaxPolicy, quote_catalog_items
+from app.services.saas_billing_reconciliation import SaaSBillingReconciliationService
 from app.services.saas_billing_repository import SaaSBillingRepository
 from app.services.saas_billing_settlement import SaaSBillingSettlementRepository, SaaSSettlementError
+from app.services.saas_billing_webhook_security import sign_saas_webhook_ed25519
 from app.workers.saas_billing_outbox_consumer import SaaSOutboxConsumer
-from app.services.saas_billing_reconciliation import SaaSBillingReconciliationService
 
 
 @unittest.skipUnless(os.environ.get("CI") == "true", "requires disposable CI PostgreSQL")
@@ -26,8 +32,8 @@ class TestSaaSBillingP0PostgresE2E(unittest.IsolatedAsyncioTestCase):
         self.quote = quote_catalog_items(
             product=SaaSProduct.SHOP,
             items=[
-                SaaSQuoteLineRequest(sku="SHOP_ADDON_DYNAMIC_QRIS"),
-                SaaSQuoteLineRequest(sku="SHOP_ADDON_SMARTCHATBOX_MULTI_CS"),
+                SaaSQuoteLineRequest(sku="SHOP-ADDON-DYNAMIC-QRIS-M30"),
+                SaaSQuoteLineRequest(sku="SHOP-ADDON-BOOKING-PRO-M30"),
             ],
             tax_policy=TaxPolicy(
                 status="APPROVED",
@@ -49,13 +55,13 @@ class TestSaaSBillingP0PostgresE2E(unittest.IsolatedAsyncioTestCase):
         )
         return purchase
 
-    async def test_multi_sku_outbox_invoice_reconciliation_settlement_and_activation(self):
+    async def test_multi_sku_outbox_qris_reconciliation_settlement_and_activation(self):
         from app.core.database import get_db_connection
 
         purchase = self._create_purchase()
         self.assertFalse(purchase["reused"])
         purchase_id = purchase["id"]
-        self.assertEqual(self.quote.subtotal_idr, 188000)
+        self.assertEqual(self.quote.subtotal_idr, 118000)
 
         class FakeProvider:
             profile = SimpleNamespace(
@@ -66,13 +72,14 @@ class TestSaaSBillingP0PostgresE2E(unittest.IsolatedAsyncioTestCase):
             def __init__(self):
                 self.adapter = self
 
-            async def create_invoice(self, *, purchase_reference, amount_idr, description):
+            async def create_dynamic_qris(self, *, purchase_reference, amount_idr, description, expires_at=None):
                 return {
                     "provider": "XENDIT",
                     "environment": "sandbox",
                     "profile_id": self.profile.profile_id,
-                    "provider_invoice_id": "invoice-" + purchase_reference,
-                    "checkout_url": "https://checkout.example.test/" + purchase_reference,
+                    "provider_qr_id": "invoice-" + purchase_reference,
+                    "qr_string": "00020101021226580011ID.XENDIT.WWW" + purchase_reference,
+                    "expires_at": expires_at or "2026-12-03T00:00:00+00:00",
                     "amount_idr": amount_idr,
                     "status": "PENDING",
                 }
@@ -80,14 +87,14 @@ class TestSaaSBillingP0PostgresE2E(unittest.IsolatedAsyncioTestCase):
             async def check_status(self, invoice_id):
                 return SimpleNamespace(
                     status="SUCCESS",
-                    amount=188000,
+                    amount=118000,
                     raw_response={
                         "id": invoice_id,
                         "external_id": purchase_id,
                         "business_id": self.profile.business_id,
                         "status": "PAID",
-                        "amount": 188000,
-                        "paid_amount": 188000,
+                        "amount": 118000,
+                        "paid_amount": 118000,
                         "currency": "IDR",
                         "payment_method": "QRIS",
                     },
@@ -107,14 +114,16 @@ class TestSaaSBillingP0PostgresE2E(unittest.IsolatedAsyncioTestCase):
             with conn.cursor() as cur:
                 cur.execute(
                     """
-                    SELECT provider_invoice_id, checkout_url, payment_status
-                    FROM public.saas_billing_purchases WHERE id = %s;
+                    SELECT p.provider_invoice_id, pi.qr_string, p.payment_status
+                    FROM public.saas_billing_purchases p
+                    JOIN public.payment_intents pi ON pi.id = p.payment_intent_id
+                    WHERE p.id = %s;
                     """,
                     (purchase_id,),
                 )
-                invoice_id, checkout_url, payment_status = cur.fetchone()
+                invoice_id, qr_string, payment_status = cur.fetchone()
                 self.assertEqual(invoice_id, "invoice-" + purchase_id)
-                self.assertTrue(checkout_url.startswith("https://checkout.example.test/"))
+                self.assertTrue(str(qr_string).startswith("000201010212"))
                 self.assertEqual(payment_status, "ACTIVE")
                 cur.execute(
                     """
@@ -137,14 +146,13 @@ class TestSaaSBillingP0PostgresE2E(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(reconciled["reconciled"])
         self.assertEqual(reconciled["status"], "PAID")
 
-        # Exact callback replay is acknowledged but never writes a second ledger row.
         duplicate_payload = {
             "id": "invoice-" + purchase_id,
             "external_id": purchase_id,
             "business_id": self.BUSINESS_ID,
             "status": "PAID",
-            "amount": 188000,
-            "paid_amount": 188000,
+            "amount": 118000,
+            "paid_amount": 118000,
             "currency": "IDR",
             "payment_method": "QRIS",
         }
@@ -154,7 +162,7 @@ class TestSaaSBillingP0PostgresE2E(unittest.IsolatedAsyncioTestCase):
             business_id=self.BUSINESS_ID,
         )
         self.assertTrue(duplicate["duplicate"])
-        tampered_replay = dict(duplicate_payload, amount=188001)
+        tampered_replay = dict(duplicate_payload, amount=118001)
         with self.assertRaisesRegex(SaaSSettlementError, "BILLING_PROVIDER_AMOUNT_MISMATCH"):
             settlement_repo.settle_xendit_paid_event(
                 tampered_replay,
@@ -175,9 +183,9 @@ class TestSaaSBillingP0PostgresE2E(unittest.IsolatedAsyncioTestCase):
                 ledger = cur.fetchall()
                 self.assertEqual(len(ledger), 2)
                 self.assertEqual({row[0] for row in ledger}, {
-                    "SHOP_ADDON_DYNAMIC_QRIS", "SHOP_ADDON_SMARTCHATBOX_MULTI_CS"
+                    "SHOP-ADDON-DYNAMIC-QRIS-M30", "SHOP-ADDON-BOOKING-PRO-M30"
                 })
-                self.assertEqual(sum(row[1] for row in ledger), 188000)
+                self.assertEqual(sum(row[1] for row in ledger), 118000)
                 cur.execute(
                     """
                     SELECT COUNT(*) FROM public.saas_billing_webhook_events
@@ -242,7 +250,7 @@ class TestSaaSBillingP0PostgresE2E(unittest.IsolatedAsyncioTestCase):
             "external_id": purchase["id"],
             "business_id": "some-other-business",
             "status": "PAID",
-            "amount": 188000,
+            "amount": 118000,
             "currency": "IDR",
         }
         settlement = SaaSBillingSettlementRepository()
@@ -252,7 +260,6 @@ class TestSaaSBillingP0PostgresE2E(unittest.IsolatedAsyncioTestCase):
                 credential_profile_id=self.PROFILE_ID,
                 business_id=self.BUSINESS_ID,
             )
-
 
     def test_settlement_transaction_rolls_back_all_records_when_activation_outbox_insert_fails(self):
         from app.core.database import get_db_connection
@@ -296,7 +303,7 @@ class TestSaaSBillingP0PostgresE2E(unittest.IsolatedAsyncioTestCase):
             "external_id": purchase_id,
             "business_id": self.BUSINESS_ID,
             "status": "PAID",
-            "amount": 188000,
+            "amount": 118000,
             "currency": "IDR",
         }
         try:
@@ -346,23 +353,50 @@ class TestSaaSBillingP0PostgresE2E(unittest.IsolatedAsyncioTestCase):
         finally:
             verify.close()
 
+
 class TestSaaSBillingWebhookRoute(unittest.IsolatedAsyncioTestCase):
     async def test_authenticated_saas_callback_calls_only_saas_settlement_repository(self):
-        import json
-        from unittest.mock import patch
         from app.routes.saas_billing_routes import receive_saas_xendit_webhook
+
+        priv = Ed25519PrivateKey.generate()
+        priv_hex = priv.private_bytes(
+            encoding=serialization.Encoding.Raw,
+            format=serialization.PrivateFormat.Raw,
+            encryption_algorithm=serialization.NoEncryption(),
+        ).hex()
+        pub_hex = priv.public_key().public_bytes(
+            encoding=serialization.Encoding.Raw,
+            format=serialization.PublicFormat.Raw,
+        ).hex()
+        keyring_json = json.dumps({"wh-key-v1": {"public_key_hex": pub_hex, "status": "ACTIVE"}})
 
         payload = {
             "id": "invoice-ci-route",
             "external_id": "00000000-0000-0000-0000-000000000001",
             "business_id": "ci-business",
             "status": "PAID",
-            "amount": 1000,
+            "amount": 299000,
             "currency": "IDR",
         }
+        raw_body = json.dumps(payload).encode("utf-8")
+        ts = str(int(time.time()))
+        sig = sign_saas_webhook_ed25519(
+            raw_body=raw_body,
+            key_id="wh-key-v1",
+            timestamp=ts,
+            private_key_hex=priv_hex,
+        )
 
         class FakeRequest:
-            headers = {"x-callback-token": "ci-dedicated-callback-token"}
+            headers = {
+                "x-callback-token": "ci-dedicated-callback-token",
+                "x-webhook-key-id": "wh-key-v1",
+                "x-webhook-timestamp": ts,
+                "x-webhook-signature": sig,
+            }
+
+            async def body(self):
+                return raw_body
 
             async def json(self):
                 return payload
@@ -378,13 +412,25 @@ class TestSaaSBillingWebhookRoute(unittest.IsolatedAsyncioTestCase):
                 return token == "ci-dedicated-callback-token"
 
         class FakeSettlement:
-            def settle_xendit_paid_event(self, received, *, credential_profile_id, business_id):
+            def settle_xendit_paid_event(
+                self,
+                received,
+                *,
+                credential_profile_id,
+                business_id,
+                l2_key_id=None,
+                l2_signature_verified=False,
+            ):
                 assert received == payload
                 assert credential_profile_id == "ci-dedicated-profile"
                 assert business_id == "ci-business"
+                assert l2_key_id == "wh-key-v1"
+                assert l2_signature_verified is True
                 return {"purchase_id": received["external_id"], "duplicate": False, "payment_status": "PAID"}
 
-        with patch("app.routes.saas_billing_routes.SaaSXenditProvider", return_value=FakeProvider()), patch(
+        with patch.dict("os.environ", {"SAAS_WEBHOOK_ED25519_PUBLIC_KEYRING_JSON": keyring_json}), patch(
+            "app.routes.saas_billing_routes.SaaSXenditProvider", return_value=FakeProvider()
+        ), patch(
             "app.routes.saas_billing_routes.SaaSBillingSettlementRepository", return_value=FakeSettlement()
         ):
             response = await receive_saas_xendit_webhook(FakeRequest())
@@ -393,14 +439,16 @@ class TestSaaSBillingWebhookRoute(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(json.loads(response.body)["payment_status"], "PAID")
 
     async def test_unauthenticated_saas_callback_never_calls_settlement(self):
-        from unittest.mock import patch
         from app.routes.saas_billing_routes import receive_saas_xendit_webhook
 
         class FakeRequest:
             headers = {"x-callback-token": "wrong-token"}
 
+            async def body(self):
+                return b'{"id":"inv-1","status":"PAID"}'
+
             async def json(self):
-                raise AssertionError("unauthenticated callback must not parse or settle")
+                raise AssertionError("unauthenticated callback must not settle")
 
         class FakeProvider:
             class Profile:

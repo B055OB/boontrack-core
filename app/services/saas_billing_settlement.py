@@ -1,12 +1,15 @@
 """SaaS-only Xendit settlement transaction and immutable SKU ledger writer."""
 from __future__ import annotations
 
+from datetime import datetime, timezone
 import hashlib
 import json
 from collections.abc import Mapping
 from typing import Any, Callable
 
 from app.core.database import get_db_connection
+from app.services.saas_billing_catalog import add_calendar_months_jakarta_utc
+from app.services.saas_billing_commission import calculate_saas_commission
 
 
 class SaaSSettlementError(RuntimeError):
@@ -63,6 +66,8 @@ class SaaSBillingSettlementRepository:
         *,
         credential_profile_id: str,
         business_id: str,
+        l2_key_id: str | None = None,
+        l2_signature_verified: bool = False,
     ) -> dict[str, Any]:
         if not isinstance(payload, Mapping):
             raise SaaSSettlementError("BILLING_WEBHOOK_PAYLOAD_INVALID")
@@ -228,10 +233,36 @@ class SaaSBillingSettlementRepository:
                         isinstance(validity_days, bool) or not isinstance(validity_days, int) or validity_days < 1
                     ):
                         raise SaaSSettlementError("BILLING_ENTITLEMENT_VALIDITY_INVALID")
+                    validity_months = line.get("validity_months")
+                    if validity_months is not None and (
+                        isinstance(validity_months, bool) or not isinstance(validity_months, int) or validity_months < 1
+                    ):
+                        raise SaaSSettlementError("BILLING_ENTITLEMENT_VALIDITY_INVALID")
+                    ai_session_quota = line.get("ai_session_quota") or 0
+                    if isinstance(ai_session_quota, bool) or not isinstance(ai_session_quota, int) or ai_session_quota < 0:
+                        raise SaaSSettlementError("BILLING_AI_QUOTA_INVALID")
+                    comm_raw = line.get("commission_snapshot")
+                    if isinstance(comm_raw, Mapping):
+                        commission_snapshot = dict(comm_raw)
+                        commission_snapshot["payout_eligible"] = False
+                        commission_snapshot["hold_status"] = "PENDING_HOLD"
+                    else:
+                        commission_snapshot = calculate_saas_commission(
+                            sku=sku,
+                            net_catalog_amount_idr=line_amount,
+                        ).to_dict()
                     normalized_lines.append({
-                        "sku": sku, "line_amount_idr": line_amount, "quantity": quantity,
-                        "entitlement_key": entitlement_key, "credit_units": credit_units,
+                        "sku": sku,
+                        "cadence": str(line.get("cadence") or ""),
+                        "line_amount_idr": line_amount,
+                        "quantity": quantity,
+                        "entitlement_key": entitlement_key,
+                        "credit_units": credit_units,
                         "validity_days": validity_days,
+                        "validity_months": validity_months,
+                        "ai_session_quota": ai_session_quota,
+                        "included_addon_skus": list(line.get("included_addon_skus") or []),
+                        "commission": commission_snapshot,
                     })
                     line_sum += line_amount
                 if line_sum != int(subtotal) or int(total) not in {int(subtotal), int(subtotal) + int(tax_amount)}:
@@ -239,16 +270,49 @@ class SaaSBillingSettlementRepository:
 
                 cur.execute(
                     """
-                    INSERT INTO public.saas_billing_webhook_events (
-                        provider, provider_event_id, payload_sha256, purchase_id,
-                        payment_intent_id, verification_status, processing_status
-                    ) VALUES ('XENDIT', %s, %s, %s, %s, 'VERIFIED', 'RECEIVED')
-                    RETURNING id;
-                    """,
-                    (provider_event_id, payload_hash, purchase_id, payment_intent_id),
+                    SELECT 1 FROM information_schema.columns
+                    WHERE table_schema = 'public' AND table_name = 'saas_billing_webhook_events'
+                      AND column_name = 'l2_key_id'
+                    LIMIT 1;
+                    """
                 )
+                has_l2_cols = bool(cur.fetchone())
+                if has_l2_cols:
+                    cur.execute(
+                        """
+                        INSERT INTO public.saas_billing_webhook_events (
+                            provider, provider_event_id, payload_sha256, purchase_id,
+                            payment_intent_id, verification_status, processing_status,
+                            l2_key_id, l2_signature_verified
+                        ) VALUES ('XENDIT', %s, %s, %s, %s, 'VERIFIED', 'RECEIVED', %s, %s)
+                        RETURNING id;
+                        """,
+                        (
+                            provider_event_id,
+                            payload_hash,
+                            purchase_id,
+                            payment_intent_id,
+                            l2_key_id,
+                            bool(l2_signature_verified),
+                        ),
+                    )
+                else:
+                    cur.execute(
+                        """
+                        INSERT INTO public.saas_billing_webhook_events (
+                            provider, provider_event_id, payload_sha256, purchase_id,
+                            payment_intent_id, verification_status, processing_status
+                        ) VALUES ('XENDIT', %s, %s, %s, %s, 'VERIFIED', 'RECEIVED')
+                        RETURNING id;
+                        """,
+                        (provider_event_id, payload_hash, purchase_id, payment_intent_id),
+                    )
                 webhook_event_id = cur.fetchone()[0]
 
+                cur.execute("SELECT to_regclass('public.saas_billing_commissions');")
+                has_commissions_table = bool((cur.fetchone() or [None])[0])
+
+                now_utc = datetime.now(timezone.utc)
                 ledger_count = 0
                 entitlement_count = 0
                 for line in normalized_lines:
@@ -257,8 +321,12 @@ class SaaSBillingSettlementRepository:
                         "base_amount_idr": line["line_amount_idr"],
                         "entitlement_key": line["entitlement_key"],
                         "credit_units": line["credit_units"],
+                        "ai_session_quota": line["ai_session_quota"],
                         "validity_days": line["validity_days"],
+                        "validity_months": line["validity_months"],
+                        "included_addon_skus": line["included_addon_skus"],
                         "tax_policy_id": str(tax_policy_id),
+                        "commission": line["commission"],
                     }
                     cur.execute(
                         """
@@ -279,26 +347,80 @@ class SaaSBillingSettlementRepository:
                     )
                     ledger_id = cur.fetchone()[0]
                     ledger_count += 1
+
+                    if has_commissions_table:
+                        comm = line["commission"]
+                        cur.execute(
+                            """
+                            INSERT INTO public.saas_billing_commissions (
+                                purchase_id, canonical_tenant_id, sku, net_catalog_amount_idr,
+                                commission_model, affiliate_id, am_id, affiliate_rate_bps,
+                                am_rate_bps, affiliate_amount_idr, am_amount_idr, platform_net_idr,
+                                hold_status, holding_period_days, final_am_attribution_locked,
+                                payout_eligible
+                            ) VALUES (
+                                %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s,
+                                'PENDING_HOLD', %s, %s, FALSE
+                            )
+                            ON CONFLICT (purchase_id, sku) DO NOTHING;
+                            """,
+                            (
+                                purchase_id,
+                                tenant_id,
+                                line["sku"],
+                                comm["net_catalog_amount_idr"],
+                                comm["commission_model"],
+                                comm["affiliate_id"],
+                                comm["am_id"],
+                                comm["affiliate_rate_bps"],
+                                comm["am_rate_bps"],
+                                comm["affiliate_amount_idr"],
+                                comm["am_amount_idr"],
+                                comm["platform_net_idr"],
+                                comm["holding_period_days"],
+                                bool(comm["final_am_attribution_locked"]),
+                            ),
+                        )
+
                     event_seed = f"{purchase_id}:{line['sku']}:{line['entitlement_key']}:{provider_event_id}"
                     entitlement_event_id = hashlib.sha256(event_seed.encode("utf-8")).hexdigest()
-                    cur.execute(
-                        """
-                        INSERT INTO public.saas_billing_entitlement_events (
-                            event_id, canonical_tenant_id, product, purchase_id, ledger_entry_id,
-                            sku, entitlement_key, quantity, credit_units, valid_from, valid_until,
-                            event_status
-                        ) VALUES (
-                            %s, %s, %s, %s, %s, %s, %s, %s, %s, NOW(),
-                            CASE WHEN %s IS NULL THEN NULL ELSE NOW() + (%s * INTERVAL '1 day') END,
-                            'REQUESTED'
-                        );
-                        """,
-                        (
-                            entitlement_event_id, tenant_id, product, purchase_id, ledger_id,
-                            line["sku"], line["entitlement_key"], line["quantity"], line["credit_units"],
-                            line["validity_days"], line["validity_days"],
-                        ),
-                    )
+                    if line["validity_months"] is not None:
+                        valid_until_dt = add_calendar_months_jakarta_utc(now_utc, int(line["validity_months"]))
+                        cur.execute(
+                            """
+                            INSERT INTO public.saas_billing_entitlement_events (
+                                event_id, canonical_tenant_id, product, purchase_id, ledger_entry_id,
+                                sku, entitlement_key, quantity, credit_units, valid_from, valid_until,
+                                event_status
+                            ) VALUES (
+                                %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, 'REQUESTED'
+                            );
+                            """,
+                            (
+                                entitlement_event_id, tenant_id, product, purchase_id, ledger_id,
+                                line["sku"], line["entitlement_key"], line["quantity"], line["credit_units"],
+                                now_utc, valid_until_dt,
+                            ),
+                        )
+                    else:
+                        cur.execute(
+                            """
+                            INSERT INTO public.saas_billing_entitlement_events (
+                                event_id, canonical_tenant_id, product, purchase_id, ledger_entry_id,
+                                sku, entitlement_key, quantity, credit_units, valid_from, valid_until,
+                                event_status
+                            ) VALUES (
+                                %s, %s, %s, %s, %s, %s, %s, %s, %s, NOW(),
+                                CASE WHEN %s IS NULL THEN NULL ELSE NOW() + (%s * INTERVAL '1 day') END,
+                                'REQUESTED'
+                            );
+                            """,
+                            (
+                                entitlement_event_id, tenant_id, product, purchase_id, ledger_id,
+                                line["sku"], line["entitlement_key"], line["quantity"], line["credit_units"],
+                                line["validity_days"], line["validity_days"],
+                            ),
+                        )
                     entitlement_count += 1
 
                 if int(tax_amount) > 0 and int(total) == int(subtotal) + int(tax_amount):
@@ -338,6 +460,18 @@ class SaaSBillingSettlementRepository:
                             "webhook_event_id": str(webhook_event_id),
                             "product": str(product),
                             "canonical_tenant_id": str(tenant_id),
+                            "total_idr": int(total),
+                            "lines": [
+                                {
+                                    "sku": l["sku"],
+                                    "entitlement_key": l["entitlement_key"],
+                                    "ai_session_quota": l["ai_session_quota"],
+                                    "included_addon_skus": l["included_addon_skus"],
+                                    "validity_days": l["validity_days"],
+                                    "validity_months": l["validity_months"],
+                                }
+                                for l in normalized_lines
+                            ],
                         }, separators=(",", ":")),
                         str(tenant_id), str(request_reference), str(payment_intent_id),
                         provider_event_id, outbox_event_id,
