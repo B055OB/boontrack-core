@@ -48,6 +48,9 @@ from app.core.security.test_isolation_guard import (
 REPO_ROOT = Path(__file__).resolve().parent.parent
 BOOTSTRAP_000_PATH = REPO_ROOT / "migrations" / "reconciliation" / "000_disposable_pg17_base_catalog_bootstrap.sql"
 MIGRATION_032_PATH = REPO_ROOT / "migrations" / "032_create_payment_replay_nonces.sql"
+MIGRATION_033A_PATH = REPO_ROOT / "migrations" / "033a_stage3_payment_settlement_expand_phase.sql"
+MIGRATION_033B_PATH = REPO_ROOT / "migrations" / "033b_stage3_payment_settlement_migrate_validate_phase.sql"
+MIGRATION_033C_PATH = REPO_ROOT / "migrations" / "033c_stage3_payment_settlement_contract_phase.sql"
 MIGRATION_037_PATH = REPO_ROOT / "migrations" / "037_core_payment_intent_idempotency_and_settlement_outbox.sql"
 MIGRATION_040_PATH = REPO_ROOT / "migrations" / "040_issue36_security_rls_and_privilege_hardening.sql"
 MIGRATION_041_PATH = REPO_ROOT / "migrations" / "041_issue36_bt_app_runtime_membership.sql"
@@ -430,9 +433,12 @@ def hardened_pg_env() -> Generator[dict[str, Any], None, None]:
     conn.autocommit = True
     try:
         with conn.cursor() as cur:
-            # Apply 000 bootstrap -> 032 -> 037 -> 038/039 compat -> 040 -> 041
+            # Apply 000 bootstrap -> 032 -> 033a/b/c -> 037 -> 038/039 compat -> 040 -> 041
             cur.execute(BOOTSTRAP_000_PATH.read_text(encoding="utf-8"))
             cur.execute(MIGRATION_032_PATH.read_text(encoding="utf-8"))
+            cur.execute(MIGRATION_033A_PATH.read_text(encoding="utf-8"))
+            cur.execute(MIGRATION_033B_PATH.read_text(encoding="utf-8"))
+            cur.execute(MIGRATION_033C_PATH.read_text(encoding="utf-8"))
             cur.execute(MIGRATION_037_PATH.read_text(encoding="utf-8"))
             cur.execute(SAAS_BILLING_038_039_COMPAT_DDL)
             cur.execute(MIGRATION_040_PATH.read_text(encoding="utf-8"))
@@ -645,8 +651,9 @@ def test_ccc_1_empty_guc_rejected_fail_closed(hardened_pg_env: dict[str, Any], m
                     cur.execute(
                         """
                         INSERT INTO public.financial_ledger (
-                            order_id, tenant_id, provider, event_id, gross_amount
-                        ) VALUES ('ORD-EMPTY-GUC', %s, 'XENDIT', 'evt-empty', 10000);
+                            order_id, tenant_id, provider, event_id, gross_amount,
+                            fee_amount, net_amount, transaction_status, reconciliation_status
+                        ) VALUES ('ORD-EMPTY-GUC', %s, 'XENDIT', 'evt-empty', 10000, NULL, NULL, 'SETTLED', 'PENDING_RECONCILIATION');
                         """,
                         (TENANT_A_UUID,),
                     )
@@ -739,8 +746,9 @@ def test_ccc_2_cross_tenant_isolation_alpha_vs_beta(hardened_pg_env: dict[str, A
                 cur.execute(
                     """
                     INSERT INTO public.financial_ledger (
-                        order_id, tenant_id, provider, event_id, gross_amount
-                    ) VALUES ('ORD-FORGED-B', %s, 'XENDIT', 'evt-forged-b', 50000);
+                        order_id, tenant_id, provider, event_id, gross_amount,
+                        fee_amount, net_amount, transaction_status, reconciliation_status
+                    ) VALUES ('ORD-FORGED-B', %s, 'XENDIT', 'evt-forged-b', 50000, NULL, NULL, 'SETTLED', 'PENDING_RECONCILIATION');
                     """,
                     (TENANT_B_UUID,),
                 )
@@ -809,8 +817,9 @@ def test_ccc_3_permitted_tenant_ops_append_only_and_noinherit_runtime_integratio
             cur.execute(
                 """
                 INSERT INTO public.financial_ledger (
-                    order_id, tenant_id, provider, event_id, gross_amount
-                ) VALUES (%s, %s, 'XENDIT', %s, 149000);
+                    order_id, tenant_id, provider, event_id, gross_amount,
+                    fee_amount, net_amount, transaction_status, reconciliation_status
+                ) VALUES (%s, %s, 'XENDIT', %s, 149000, NULL, NULL, 'SETTLED', 'PENDING_RECONCILIATION');
                 """,
                 (fl_order, TENANT_A_UUID, f"evt-{fl_order}"),
             )
@@ -909,8 +918,9 @@ def test_ccc_4_service_role_mandate_enforcement(hardened_pg_env: dict[str, Any],
             cur.execute(
                 """
                 INSERT INTO public.financial_ledger (
-                    order_id, tenant_id, provider, event_id, gross_amount
-                ) VALUES ('ORD-SVC-B', %s, 'XENDIT', 'evt-svc-b', 33000);
+                    order_id, tenant_id, provider, event_id, gross_amount,
+                    fee_amount, net_amount, transaction_status, reconciliation_status
+                ) VALUES ('ORD-SVC-B', %s, 'XENDIT', 'evt-svc-b', 33000, NULL, NULL, 'SETTLED', 'PENDING_RECONCILIATION');
                 """,
                 (TENANT_B_UUID,),
             )
@@ -927,7 +937,6 @@ def test_ccc_4_service_role_mandate_enforcement(hardened_pg_env: dict[str, Any],
             assert cur.fetchone()[0] >= 0
 
     # Replay store works under elevated service_role via PostgresAuthoritativeReplayStore
-    replay_store = PostgresAuthoritativeReplayStore(None)  # uses elevated factory when None? Wait: test explicit get_db_connection path
     from app.core.database import get_db_connection
 
     replay_store = PostgresAuthoritativeReplayStore(get_db_connection)
