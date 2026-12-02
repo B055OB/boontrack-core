@@ -5,6 +5,7 @@ on:
     branches:
       - feat/core-saas-billing-contract-v1
       - feat/issue-34-founder-catalog-stage1-5
+      - feat/gate-d-billing-security-baseline
   pull_request:
     branches:
       - feat/core-saas-billing-contract-v1
@@ -109,7 +110,7 @@ jobs:
 
       - name: Verify catalog and existing Team Scale regression tests
         run: |
-          pytest -q tests/test_saas_billing_catalog.py tests/test_saas_billing_auth.py tests/test_subscription_pricing.py tests/test_saas_billing_repository.py tests/test_saas_billing_routes.py tests/test_saas_billing_settlement.py tests/test_saas_billing_sbx_matrix.py
+          pytest -q tests/test_saas_billing_catalog.py tests/test_saas_billing_auth.py tests/test_subscription_pricing.py tests/test_saas_billing_repository.py tests/test_saas_billing_routes.py tests/test_saas_billing_settlement.py tests/test_saas_billing_sbx_matrix.py tests/test_issue36_security_hardening.py tests/test_issue36_bt_app_runtime_postgres.py tests/test_gate_d_combined_billing_security_postgres.py
 
       - name: Typecheck SaaS billing schema and catalog
         run: |

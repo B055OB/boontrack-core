@@ -11,7 +11,11 @@ import json
 import threading
 from typing import Any, Callable, Mapping
 
-from app.core.database import get_db_connection
+from app.core.database import (
+    get_db_connection,
+    managed_elevated_transaction,
+    managed_tenant_transaction,
+)
 from app.schemas.saas_billing import SaaSProduct, SaaSQuote, SaaSQuoteLine, BillingCadence, BillingItemKind
 from app.services.saas_billing_catalog import get_catalog_entry
 from app.services.saas_billing_commission import calculate_saas_commission
@@ -201,8 +205,8 @@ class SaaSBillingRepository:
             conn = None
 
         if conn is not None and not getattr(conn, "closed", False):
-            try:
-                with conn.cursor() as cur:
+            with managed_tenant_transaction(tenant_id, lambda _c=conn: _c) as tx_conn:
+                with tx_conn.cursor() as cur:
                     if self._table_exists(cur, "public.saas_billing_quotes"):
                         cur.execute("SELECT pg_advisory_xact_lock(hashtext(%s));", (f"quote:{tenant_id}:{idem}",))
                         cur.execute(
@@ -220,7 +224,6 @@ class SaaSBillingRepository:
                         if existing:
                             if str(existing[1]) != fingerprint or str(existing[2]) != reference:
                                 raise SaaSBillingIdempotencyConflict("BILLING_IDEMPOTENCY_CONFLICT")
-                            conn.commit()
                             return {
                                 "quote_id": str(existing[0]),
                                 "canonical_tenant_id": tenant_id,
@@ -276,16 +279,7 @@ class SaaSBillingRepository:
                                 expires_at,
                             ),
                         )
-                        conn.commit()
                         return record
-                conn.rollback()
-            except SaaSBillingIdempotencyConflict:
-                if not getattr(conn, "closed", True):
-                    conn.rollback()
-                raise
-            finally:
-                if not getattr(conn, "closed", True):
-                    conn.close()
 
         # Fallback immutable quote snapshot store when Migration 039 quote table is unapplied
         with _QUOTE_MEMORY_LOCK:
@@ -300,7 +294,12 @@ class SaaSBillingRepository:
             _QUOTE_MEMORY_BY_ID[quote.quote_id] = dict(record)
             return record
 
-    def get_quote_by_id(self, *, quote_id: str) -> dict[str, Any] | None:
+    def get_quote_by_id(
+        self,
+        *,
+        quote_id: str,
+        canonical_tenant_id: str | None = None,
+    ) -> dict[str, Any] | None:
         clean_id = str(quote_id or "").strip()
         if not clean_id:
             return None
@@ -312,8 +311,13 @@ class SaaSBillingRepository:
             conn = None
 
         if conn is not None and not getattr(conn, "closed", False):
-            try:
-                with conn.cursor() as cur:
+            tx_ctx = (
+                managed_tenant_transaction(canonical_tenant_id, lambda _c=conn: _c)
+                if canonical_tenant_id and str(canonical_tenant_id).strip()
+                else managed_elevated_transaction("saas_billing_quote_lookup", lambda _c=conn: _c)
+            )
+            with tx_ctx as tx_conn:
+                with tx_conn.cursor() as cur:
                     if self._table_exists(cur, "public.saas_billing_quotes"):
                         cur.execute(
                             """
@@ -329,7 +333,6 @@ class SaaSBillingRepository:
                         )
                         row = cur.fetchone()
                         if row:
-                            conn.commit()
                             return {
                                 "quote_id": str(row[0]),
                                 "canonical_tenant_id": str(row[1]),
@@ -351,10 +354,6 @@ class SaaSBillingRepository:
                                 "am_id": row[16],
                                 "expires_at": row[17].isoformat() if hasattr(row[17], "isoformat") else str(row[17]),
                             }
-                conn.commit()
-            finally:
-                if not getattr(conn, "closed", True):
-                    conn.close()
 
         with _QUOTE_MEMORY_LOCK:
             cached = _QUOTE_MEMORY_BY_ID.get(clean_id)
@@ -431,13 +430,12 @@ class SaaSBillingRepository:
         )
         line_items = self._serialize_quote_lines(quote)
 
-        conn = None
         try:
-            conn = self._connection_factory()
-            if conn is None or getattr(conn, "closed", False):
-                raise SaaSBillingRepositoryError("BILLING_DATABASE_UNAVAILABLE", 503)
-            with conn.cursor() as cur:
-                cur.execute("SELECT pg_advisory_xact_lock(hashtext(%s));", (idem,))
+            with managed_tenant_transaction(tenant_id, self._connection_factory) as conn:
+                if conn is None or getattr(conn, "closed", False):
+                    raise SaaSBillingRepositoryError("BILLING_DATABASE_UNAVAILABLE", 503)
+                with conn.cursor() as cur:
+                    cur.execute("SELECT pg_advisory_xact_lock(hashtext(%s));", (idem,))
                 cur.execute(
                     """
                     SELECT p.id, p.canonical_tenant_id, p.product, p.request_reference,
@@ -587,7 +585,6 @@ class SaaSBillingRepository:
                         "saas-intent:" + idem,
                     ),
                 )
-                conn.commit()
                 return {
                     "id": purchase_id,
                     "purchase_id": purchase_id,
@@ -602,16 +599,9 @@ class SaaSBillingRepository:
                     "reused": False,
                 }
         except SaaSBillingRepositoryError:
-            if conn is not None and not getattr(conn, "closed", True):
-                conn.rollback()
             raise
         except Exception as exc:
-            if conn is not None and not getattr(conn, "closed", True):
-                conn.rollback()
             raise SaaSBillingRepositoryError("BILLING_DATABASE_OPERATION_FAILED", 503) from exc
-        finally:
-            if conn is not None and not getattr(conn, "closed", True):
-                conn.close()
 
     def bind_dynamic_qris_result(
         self,
@@ -622,72 +612,69 @@ class SaaSBillingRepository:
         provider_qr_id: str,
         qr_string: str,
         expires_at: str,
+        canonical_tenant_id: str | None = None,
     ) -> None:
         """Persist Dynamic QRIS payload and expiry onto payment_intents and saas_billing_purchases."""
-        conn = None
+        tx_ctx = (
+            managed_tenant_transaction(canonical_tenant_id, self._connection_factory)
+            if canonical_tenant_id and str(canonical_tenant_id).strip()
+            else managed_elevated_transaction("saas_billing_bind_qris", self._connection_factory)
+        )
         try:
-            conn = self._connection_factory()
-            if conn is None or getattr(conn, "closed", False):
-                raise SaaSBillingRepositoryError("BILLING_DATABASE_UNAVAILABLE", 503)
-            with conn.cursor() as cur:
-                has_qr_col = self._column_exists(cur, "saas_billing_purchases", "qr_string")
-                if has_qr_col:
+            with tx_ctx as conn:
+                if conn is None or getattr(conn, "closed", False):
+                    raise SaaSBillingRepositoryError("BILLING_DATABASE_UNAVAILABLE", 503)
+                with conn.cursor() as cur:
+                    has_qr_col = self._column_exists(cur, "saas_billing_purchases", "qr_string")
+                    if has_qr_col:
+                        cur.execute(
+                            """
+                            UPDATE public.saas_billing_purchases
+                            SET provider_invoice_id = %s,
+                                qr_string = %s,
+                                expires_at = %s,
+                                payment_status = 'ACTIVE',
+                                updated_at = NOW()
+                            WHERE id = %s
+                              AND provider_environment = 'sandbox'
+                              AND credential_profile_id = %s
+                              AND (provider_invoice_id IS NULL OR provider_invoice_id = %s);
+                            """,
+                            (provider_qr_id, qr_string, expires_at, purchase_id, credential_profile_id, provider_qr_id),
+                        )
+                    else:
+                        cur.execute(
+                            """
+                            UPDATE public.saas_billing_purchases
+                            SET provider_invoice_id = %s,
+                                expires_at = %s,
+                                payment_status = 'ACTIVE',
+                                updated_at = NOW()
+                            WHERE id = %s
+                              AND provider_environment = 'sandbox'
+                              AND credential_profile_id = %s
+                              AND (provider_invoice_id IS NULL OR provider_invoice_id = %s);
+                            """,
+                            (provider_qr_id, expires_at, purchase_id, credential_profile_id, provider_qr_id),
+                        )
+                    if cur.rowcount != 1:
+                        raise SaaSBillingRepositoryError("BILLING_PURCHASE_PROVIDER_BINDING_CONFLICT", 409)
                     cur.execute(
                         """
-                        UPDATE public.saas_billing_purchases
-                        SET provider_invoice_id = %s,
-                            qr_string = %s,
+                        UPDATE public.payment_intents
+                        SET qr_string = %s,
                             expires_at = %s,
-                            payment_status = 'ACTIVE',
+                            status = 'PENDING',
+                            initiation_state = 'ACTIVE',
                             updated_at = NOW()
-                        WHERE id = %s
-                          AND provider_environment = 'sandbox'
-                          AND credential_profile_id = %s
-                          AND (provider_invoice_id IS NULL OR provider_invoice_id = %s);
+                        WHERE id = %s;
                         """,
-                        (provider_qr_id, qr_string, expires_at, purchase_id, credential_profile_id, provider_qr_id),
+                        (qr_string, expires_at, payment_intent_id),
                     )
-                else:
-                    cur.execute(
-                        """
-                        UPDATE public.saas_billing_purchases
-                        SET provider_invoice_id = %s,
-                            expires_at = %s,
-                            payment_status = 'ACTIVE',
-                            updated_at = NOW()
-                        WHERE id = %s
-                          AND provider_environment = 'sandbox'
-                          AND credential_profile_id = %s
-                          AND (provider_invoice_id IS NULL OR provider_invoice_id = %s);
-                        """,
-                        (provider_qr_id, expires_at, purchase_id, credential_profile_id, provider_qr_id),
-                    )
-                if cur.rowcount != 1:
-                    raise SaaSBillingRepositoryError("BILLING_PURCHASE_PROVIDER_BINDING_CONFLICT", 409)
-                cur.execute(
-                    """
-                    UPDATE public.payment_intents
-                    SET qr_string = %s,
-                        expires_at = %s,
-                        status = 'PENDING',
-                        initiation_state = 'ACTIVE',
-                        updated_at = NOW()
-                    WHERE id = %s;
-                    """,
-                    (qr_string, expires_at, payment_intent_id),
-                )
-            conn.commit()
         except SaaSBillingRepositoryError:
-            if conn is not None and not getattr(conn, "closed", True):
-                conn.rollback()
             raise
         except Exception as exc:
-            if conn is not None and not getattr(conn, "closed", True):
-                conn.rollback()
             raise SaaSBillingRepositoryError("BILLING_DATABASE_OPERATION_FAILED", 503) from exc
-        finally:
-            if conn is not None and not getattr(conn, "closed", True):
-                conn.close()
 
     def get_payment_intent(
         self,
@@ -698,63 +685,59 @@ class SaaSBillingRepository:
         clean_id = str(payment_intent_id or "").strip()
         if not clean_id:
             raise ValueError("BILLING_PAYMENT_INTENT_ID_REQUIRED")
-        conn = None
+        tx_ctx = (
+            managed_tenant_transaction(canonical_tenant_id, self._connection_factory)
+            if canonical_tenant_id and str(canonical_tenant_id).strip()
+            else managed_elevated_transaction("saas_billing_payment_intent_lookup", self._connection_factory)
+        )
         try:
-            conn = self._connection_factory()
-            if conn is None or getattr(conn, "closed", False):
-                raise SaaSBillingRepositoryError("BILLING_DATABASE_UNAVAILABLE", 503)
-            with conn.cursor() as cur:
-                cur.execute(
-                    """
-                    SELECT p.id, p.canonical_tenant_id, p.product, p.payment_intent_id,
-                           p.payment_status, p.total_idr, p.currency, p.expires_at,
-                           pi.qr_string, pi.status
-                    FROM public.saas_billing_purchases p
-                    JOIN public.payment_intents pi ON pi.id = p.payment_intent_id
-                    WHERE p.payment_intent_id::text = %s;
-                    """,
-                    (clean_id,),
-                )
-                row = cur.fetchone()
-                if not row:
-                    raise SaaSBillingRepositoryError("BILLING_PAYMENT_INTENT_NOT_FOUND", 404)
-                purchase_id = str(row[0])
-                row_tenant_id = str(row[1])
-                if canonical_tenant_id and row_tenant_id != str(canonical_tenant_id).strip():
-                    raise SaaSBillingRepositoryError("BILLING_PAYMENT_INTENT_FORBIDDEN", 403)
-                purchase_status = str(row[4]).upper()
-                intent_status = str(row[9] or "PENDING").upper()
-                contract_status = (
-                    "PAID"
-                    if purchase_status == "PAID" or intent_status == "SETTLED"
-                    else ("PENDING" if purchase_status in {"INITIATING", "ACTIVE"} else purchase_status)
-                )
-                exp = row[7]
-                expires_iso = exp.isoformat() if hasattr(exp, "isoformat") else (str(exp) if exp else None)
-                conn.commit()
-                return {
-                    "purchase_id": purchase_id,
-                    "payment_intent_id": str(row[3]),
-                    "canonical_tenant_id": row_tenant_id,
-                    "product": str(row[2]),
-                    "status": contract_status,
-                    "amount_idr": int(row[5]),
-                    "currency": str(row[6]),
-                    "qr_string": row[8],
-                    "expires_at": expires_iso,
-                    "reused": False,
-                }
+            with tx_ctx as conn:
+                if conn is None or getattr(conn, "closed", False):
+                    raise SaaSBillingRepositoryError("BILLING_DATABASE_UNAVAILABLE", 503)
+                with conn.cursor() as cur:
+                    cur.execute(
+                        """
+                        SELECT p.id, p.canonical_tenant_id, p.product, p.payment_intent_id,
+                               p.payment_status, p.total_idr, p.currency, p.expires_at,
+                               pi.qr_string, pi.status
+                        FROM public.saas_billing_purchases p
+                        JOIN public.payment_intents pi ON pi.id = p.payment_intent_id
+                        WHERE p.payment_intent_id::text = %s;
+                        """,
+                        (clean_id,),
+                    )
+                    row = cur.fetchone()
+                    if not row:
+                        raise SaaSBillingRepositoryError("BILLING_PAYMENT_INTENT_NOT_FOUND", 404)
+                    purchase_id = str(row[0])
+                    row_tenant_id = str(row[1])
+                    if canonical_tenant_id and row_tenant_id != str(canonical_tenant_id).strip():
+                        raise SaaSBillingRepositoryError("BILLING_PAYMENT_INTENT_FORBIDDEN", 403)
+                    purchase_status = str(row[4]).upper()
+                    intent_status = str(row[9] or "PENDING").upper()
+                    contract_status = (
+                        "PAID"
+                        if purchase_status == "PAID" or intent_status == "SETTLED"
+                        else ("PENDING" if purchase_status in {"INITIATING", "ACTIVE"} else purchase_status)
+                    )
+                    exp = row[7]
+                    expires_iso = exp.isoformat() if hasattr(exp, "isoformat") else (str(exp) if exp else None)
+                    return {
+                        "purchase_id": purchase_id,
+                        "payment_intent_id": str(row[3]),
+                        "canonical_tenant_id": row_tenant_id,
+                        "product": str(row[2]),
+                        "status": contract_status,
+                        "amount_idr": int(row[5]),
+                        "currency": str(row[6]),
+                        "qr_string": row[8],
+                        "expires_at": expires_iso,
+                        "reused": False,
+                    }
         except SaaSBillingRepositoryError:
-            if conn is not None and not getattr(conn, "closed", True):
-                conn.rollback()
             raise
         except Exception as exc:
-            if conn is not None and not getattr(conn, "closed", True):
-                conn.rollback()
             raise SaaSBillingRepositoryError("BILLING_DATABASE_OPERATION_FAILED", 503) from exc
-        finally:
-            if conn is not None and not getattr(conn, "closed", True):
-                conn.close()
 
     def get_effective_tenant_entitlements(
         self,
@@ -770,97 +753,90 @@ class SaaSBillingRepository:
         tenant_id = str(canonical_tenant_id or "").strip()
         if not tenant_id:
             raise ValueError("BILLING_CANONICAL_TENANT_REQUIRED")
-        conn = None
         try:
-            conn = self._connection_factory()
-            if conn is None or getattr(conn, "closed", False):
-                raise SaaSBillingRepositoryError("BILLING_DATABASE_UNAVAILABLE", 503)
-            result: dict[str, Any] = {
-                "canonical_tenant_id": tenant_id,
-                "product": product.value,
-                "legacy_plan_id": None,
-                "legacy_plan_status": None,
-                "legacy_period_end": None,
-                "legacy_feature_keys": [],
-                "active_entitlement_keys": [],
-                "activated_entitlements": [],
-            }
-            with conn.cursor() as cur:
-                cur.execute("SELECT slug FROM public.tenants WHERE id = %s;", (tenant_id,))
-                tenant_row = cur.fetchone()
-                if not tenant_row:
-                    raise SaaSBillingRepositoryError("BILLING_CANONICAL_TENANT_NOT_FOUND", 404)
-                tenant_slug = str(tenant_row[0]).strip().lower()
+            with managed_tenant_transaction(tenant_id, self._connection_factory) as conn:
+                if conn is None or getattr(conn, "closed", False):
+                    raise SaaSBillingRepositoryError("BILLING_DATABASE_UNAVAILABLE", 503)
+                result: dict[str, Any] = {
+                    "canonical_tenant_id": tenant_id,
+                    "product": product.value,
+                    "legacy_plan_id": None,
+                    "legacy_plan_status": None,
+                    "legacy_period_end": None,
+                    "legacy_feature_keys": [],
+                    "active_entitlement_keys": [],
+                    "activated_entitlements": [],
+                }
+                with conn.cursor() as cur:
+                    cur.execute("SELECT slug FROM public.tenants WHERE id = %s;", (tenant_id,))
+                    tenant_row = cur.fetchone()
+                    if not tenant_row:
+                        raise SaaSBillingRepositoryError("BILLING_CANONICAL_TENANT_NOT_FOUND", 404)
+                    tenant_slug = str(tenant_row[0]).strip().lower()
 
-                if product == SaaSProduct.SHOP and self._table_exists(cur, "public.shop_subscriptions"):
+                    if product == SaaSProduct.SHOP and self._table_exists(cur, "public.shop_subscriptions"):
+                        cur.execute(
+                            """
+                            SELECT plan_tier, status, current_period_end
+                            FROM public.shop_subscriptions
+                            WHERE lower(tenant_slug) = %s
+                              AND status::text = 'ACTIVE'
+                              AND (current_period_end IS NULL OR current_period_end > NOW())
+                            ORDER BY created_at DESC
+                            LIMIT 1;
+                            """,
+                            (tenant_slug,),
+                        )
+                        sub = cur.fetchone()
+                        if sub:
+                            raw_tier = str(sub[0] or "").strip().lower().replace("-", "_").replace(" ", "_")
+                            if raw_tier in {"team_scale", "team", "enterprise", "scale", "shop_tier_team_scale_m30", "shop_tier_team_scale_a12"}:
+                                result["legacy_plan_id"] = "ENTERPRISE"
+                            elif raw_tier in {"ads_performance", "pro_scale", "proscale", "shop_tier_ads_performance_m30", "shop_tier_ads_performance_a12"}:
+                                result["legacy_plan_id"] = "PRO_SCALE"
+                            elif raw_tier in {"starter", "solo", "growth", "shop_tier_starter_m30", "shop_tier_starter_a12"}:
+                                result["legacy_plan_id"] = "STARTER"
+                            else:
+                                result["legacy_plan_id"] = raw_tier.upper() or None
+                            result["legacy_plan_status"] = str(sub[1])
+                            result["legacy_period_end"] = sub[2]
+
+                            if result["legacy_plan_id"] == "ENTERPRISE":
+                                result["active_entitlement_keys"].extend(
+                                    ["ENTERPRISE", "SHOP_DYNAMIC_QRIS", "SHOP_SMARTCHATBOX_MULTI_CS"]
+                                )
+
                     cur.execute(
                         """
-                        SELECT plan_tier, status, current_period_end
-                        FROM public.shop_subscriptions
-                        WHERE lower(tenant_slug) = %s
-                          AND status::text = 'ACTIVE'
-                          AND (current_period_end IS NULL OR current_period_end > NOW())
-                        ORDER BY created_at DESC
-                        LIMIT 1;
+                        SELECT sku, entitlement_key, valid_from, valid_until
+                        FROM public.saas_billing_entitlement_events
+                        WHERE canonical_tenant_id = %s
+                          AND product = %s
+                          AND event_status = 'ACTIVATED'
+                          AND (valid_from IS NULL OR valid_from <= NOW())
+                          AND (valid_until IS NULL OR valid_until > NOW())
+                        ORDER BY entitlement_key;
                         """,
-                        (tenant_slug,),
+                        (tenant_id, product.value),
                     )
-                    sub = cur.fetchone()
-                    if sub:
-                        raw_tier = str(sub[0] or "").strip().lower().replace("-", "_").replace(" ", "_")
-                        if raw_tier in {"team_scale", "team", "enterprise", "scale", "shop_tier_team_scale_m30", "shop_tier_team_scale_a12"}:
-                            result["legacy_plan_id"] = "ENTERPRISE"
-                        elif raw_tier in {"ads_performance", "pro_scale", "proscale", "shop_tier_ads_performance_m30", "shop_tier_ads_performance_a12"}:
-                            result["legacy_plan_id"] = "PRO_SCALE"
-                        elif raw_tier in {"starter", "solo", "growth", "shop_tier_starter_m30", "shop_tier_starter_a12"}:
-                            result["legacy_plan_id"] = "STARTER"
-                        else:
-                            result["legacy_plan_id"] = raw_tier.upper() or None
-                        result["legacy_plan_status"] = str(sub[1])
-                        result["legacy_period_end"] = sub[2]
-
-                        if result["legacy_plan_id"] == "ENTERPRISE":
-                            result["active_entitlement_keys"].extend(
-                                ["ENTERPRISE", "SHOP_DYNAMIC_QRIS", "SHOP_SMARTCHATBOX_MULTI_CS"]
-                            )
-
-                cur.execute(
-                    """
-                    SELECT sku, entitlement_key, valid_from, valid_until
-                    FROM public.saas_billing_entitlement_events
-                    WHERE canonical_tenant_id = %s
-                      AND product = %s
-                      AND event_status = 'ACTIVATED'
-                      AND (valid_from IS NULL OR valid_from <= NOW())
-                      AND (valid_until IS NULL OR valid_until > NOW())
-                    ORDER BY entitlement_key;
-                    """,
-                    (tenant_id, product.value),
-                )
-                for row in cur.fetchall():
-                    sku_val = str(row[0])
-                    key_val = str(row[1])
-                    result["active_entitlement_keys"].append(key_val)
-                    result["activated_entitlements"].append(
-                        {
-                            "sku": sku_val,
-                            "entitlement_key": key_val,
-                            "valid_from": row[2].isoformat() if hasattr(row[2], "isoformat") else row[2],
-                            "valid_until": row[3].isoformat() if hasattr(row[3], "isoformat") else row[3],
-                        }
-                    )
-            conn.commit()
-            result["active_entitlement_keys"] = sorted(set(result["active_entitlement_keys"]))
-            return result
+                    for row in cur.fetchall():
+                        sku_val = str(row[0])
+                        key_val = str(row[1])
+                        result["active_entitlement_keys"].append(key_val)
+                        result["activated_entitlements"].append(
+                            {
+                                "sku": sku_val,
+                                "entitlement_key": key_val,
+                                "valid_from": row[2].isoformat() if hasattr(row[2], "isoformat") else row[2],
+                                "valid_until": row[3].isoformat() if hasattr(row[3], "isoformat") else row[3],
+                            }
+                        )
+                result["active_entitlement_keys"] = sorted(set(result["active_entitlement_keys"]))
+                return result
         except Exception as exc:
-            if conn is not None and not getattr(conn, "closed", True):
-                conn.rollback()
             if isinstance(exc, SaaSBillingRepositoryError):
                 raise
             raise SaaSBillingRepositoryError("BILLING_ENTITLEMENT_LOOKUP_FAILED", 503) from exc
-        finally:
-            if conn is not None and not getattr(conn, "closed", True):
-                conn.close()
 
     def has_effective_entitlement(
         self,

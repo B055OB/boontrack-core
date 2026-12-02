@@ -357,6 +357,7 @@ async def create_saas_payment_intent(request: Request) -> JSONResponse:
             provider_qr_id=str(qris["provider_qr_id"]),
             qr_string=qr_string,
             expires_at=expires_at_iso,
+            canonical_tenant_id=tenant_id,
         )
         logger.info(
             "[SAAS_PAYMENT_INTENT] Issued intent=%s purchase=%s amount=%s qr=%s reused=%s",

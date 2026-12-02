@@ -111,6 +111,13 @@ def init_test_schema():
       END IF;
       GRANT bt_app_runtime TO CURRENT_USER;
       GRANT service_role TO CURRENT_USER;
+      IF NOT EXISTS (SELECT FROM pg_roles WHERE rolname = 'boontrack_runtime_login') THEN
+        CREATE ROLE boontrack_runtime_login WITH LOGIN PASSWORD 'RuntimeLogin!2026' NOSUPERUSER NOBYPASSRLS NOCREATEDB NOCREATEROLE NOINHERIT;
+      ELSE
+        ALTER ROLE boontrack_runtime_login WITH LOGIN PASSWORD 'RuntimeLogin!2026' NOSUPERUSER NOBYPASSRLS NOCREATEDB NOCREATEROLE NOINHERIT;
+      END IF;
+      GRANT bt_app_runtime TO boontrack_runtime_login;
+      GRANT service_role TO boontrack_runtime_login;
       IF NOT EXISTS (SELECT FROM pg_roles WHERE rolname = 'boontrack_test_app_user') THEN
         CREATE ROLE boontrack_test_app_user WITH LOGIN PASSWORD 'TestAppUserPassword!123' NOSUPERUSER NOBYPASSRLS NOCREATEDB NOCREATEROLE;
       END IF;

@@ -3,7 +3,7 @@ from __future__ import annotations
 
 from typing import Any, Callable
 
-from app.core.database import get_db_connection
+from app.core.database import get_db_connection, managed_elevated_transaction
 from app.services.saas_billing_settlement import (
     SaaSBillingSettlementRepository,
     SaaSSettlementError,
@@ -28,8 +28,10 @@ class SaaSBillingReconciliationService:
         clean_id = str(purchase_id or "").strip()
         if not clean_id:
             raise ValueError("BILLING_PURCHASE_ID_REQUIRED")
-        conn = self._connection_factory()
-        try:
+        row = None
+        with managed_elevated_transaction("saas_billing_reconciliation", self._connection_factory) as conn:
+            if conn is None or getattr(conn, "closed", False):
+                raise ValueError("BILLING_DATABASE_UNAVAILABLE")
             with conn.cursor() as cur:
                 cur.execute(
                     """
@@ -41,9 +43,6 @@ class SaaSBillingReconciliationService:
                     (clean_id,),
                 )
                 row = cur.fetchone()
-        finally:
-            if not getattr(conn, "closed", True):
-                conn.close()
         if not row:
             raise ValueError("BILLING_PURCHASE_NOT_FOUND")
         _, current_status, invoice_id, total_idr, profile_id, environment = row
@@ -77,8 +76,9 @@ class SaaSBillingReconciliationService:
                 "reconciled": True, "settlement": settlement,
             }
         if observed_status == "EXPIRED":
-            conn = self._connection_factory()
-            try:
+            with managed_elevated_transaction("saas_billing_reconciliation_expire", self._connection_factory) as conn:
+                if conn is None or getattr(conn, "closed", False):
+                    raise ValueError("BILLING_DATABASE_UNAVAILABLE")
                 with conn.cursor() as cur:
                     cur.execute(
                         """
@@ -98,13 +98,6 @@ class SaaSBillingReconciliationService:
                         """,
                         (clean_id,),
                     )
-                conn.commit()
-            except Exception:
-                conn.rollback()
-                raise
-            finally:
-                if not getattr(conn, "closed", True):
-                    conn.close()
             return {"purchase_id": clean_id, "status": "EXPIRED", "reconciled": True}
         return {
             "purchase_id": clean_id,

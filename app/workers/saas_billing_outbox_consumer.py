@@ -13,7 +13,7 @@ import logging
 from typing import Any, Callable
 from uuid import uuid4
 
-from app.core.database import get_db_connection
+from app.core.database import get_db_connection, managed_elevated_transaction
 from app.services.saas_billing_catalog import add_calendar_months_jakarta_utc
 from app.services.saas_billing_xendit import SaaSXenditProvider, redact_qr_string
 
@@ -31,11 +31,8 @@ class SaaSOutboxConsumer:
         self._provider_factory = provider_factory or SaaSXenditProvider
         self._worker_id = worker_id or f"saas-outbox-{uuid4().hex[:12]}"
 
-    def _connect(self):
-        conn = self._connection_factory()
-        if conn is None or getattr(conn, "closed", False):
-            raise RuntimeError("BILLING_DATABASE_UNAVAILABLE")
-        return conn
+    def _tx(self):
+        return managed_elevated_transaction("saas_billing_outbox_consumer", self._connection_factory)
 
     @staticmethod
     def _table_exists(cur: Any, qualified_name: str) -> bool:
@@ -57,8 +54,9 @@ class SaaSOutboxConsumer:
 
     def reconcile_stalled_activations(self, stale_seconds: int = 300) -> int:
         """Reset expired PROCESSING leases back to PENDING for safe idempotent replay."""
-        conn = self._connect()
-        try:
+        with self._tx() as conn:
+            if conn is None or getattr(conn, "closed", False):
+                raise RuntimeError("BILLING_DATABASE_UNAVAILABLE")
             with conn.cursor() as cur:
                 cur.execute(
                     """
@@ -78,19 +76,12 @@ class SaaSOutboxConsumer:
                     """,
                     (int(stale_seconds),),
                 )
-                recovered = cur.rowcount
-            conn.commit()
-            return recovered
-        except Exception:
-            conn.rollback()
-            raise
-        finally:
-            if not getattr(conn, "closed", True):
-                conn.close()
+                return cur.rowcount
 
     def _claim_one(self) -> dict[str, Any] | None:
-        conn = self._connect()
-        try:
+        with self._tx() as conn:
+            if conn is None or getattr(conn, "closed", False):
+                raise RuntimeError("BILLING_DATABASE_UNAVAILABLE")
             with conn.cursor() as cur:
                 cur.execute(
                     """
@@ -113,7 +104,6 @@ class SaaSOutboxConsumer:
                 )
                 row = cur.fetchone()
                 if not row:
-                    conn.commit()
                     return None
                 event = {
                     "id": str(row[0]),
@@ -132,18 +122,12 @@ class SaaSOutboxConsumer:
                     """,
                     (event["attempt_count"], self._worker_id, event["id"]),
                 )
-            conn.commit()
             return event
-        except Exception:
-            conn.rollback()
-            raise
-        finally:
-            if not getattr(conn, "closed", True):
-                conn.close()
 
     def _complete_event(self, event_id: str) -> None:
-        conn = self._connect()
-        try:
+        with self._tx() as conn:
+            if conn is None or getattr(conn, "closed", False):
+                raise RuntimeError("BILLING_DATABASE_UNAVAILABLE")
             with conn.cursor() as cur:
                 cur.execute(
                     """
@@ -157,17 +141,11 @@ class SaaSOutboxConsumer:
                 )
                 if cur.rowcount != 1:
                     raise RuntimeError("BILLING_OUTBOX_LEASE_LOST")
-            conn.commit()
-        except Exception:
-            conn.rollback()
-            raise
-        finally:
-            if not getattr(conn, "closed", True):
-                conn.close()
 
     def _reschedule(self, event: dict[str, Any], error_code: str) -> None:
-        conn = self._connect()
-        try:
+        with self._tx() as conn:
+            if conn is None or getattr(conn, "closed", False):
+                raise RuntimeError("BILLING_DATABASE_UNAVAILABLE")
             with conn.cursor() as cur:
                 delay_seconds = min(300, 2 ** min(event["attempt_count"], 8))
                 cur.execute(
@@ -200,13 +178,6 @@ class SaaSOutboxConsumer:
                         """,
                         (purchase_id,),
                     )
-            conn.commit()
-        except Exception:
-            conn.rollback()
-            raise
-        finally:
-            if not getattr(conn, "closed", True):
-                conn.close()
 
     def _project_shop_subscription(
         self,
@@ -334,8 +305,9 @@ class SaaSOutboxConsumer:
             payload = event["payload"]
             purchase_id = str(payload.get("purchase_id") or event["aggregate_id"])
             if event_type == "SAAS_PAYMENT_INTENT_CREATE_REQUESTED":
-                conn = self._connect()
-                try:
+                with self._tx() as conn:
+                    if conn is None or getattr(conn, "closed", False):
+                        raise RuntimeError("BILLING_DATABASE_UNAVAILABLE")
                     with conn.cursor() as cur:
                         cur.execute(
                             """
@@ -355,10 +327,6 @@ class SaaSOutboxConsumer:
                             _id, total_idr, product, line_items, existing_invoice_id,
                             payment_intent_id, profile_id, environment, existing_expires_at,
                         ) = purchase
-                    conn.commit()
-                finally:
-                    if not getattr(conn, "closed", True):
-                        conn.close()
 
                 if str(environment) != "sandbox":
                     raise RuntimeError("BILLING_PROVIDER_ENVIRONMENT_FORBIDDEN")
@@ -394,8 +362,9 @@ class SaaSOutboxConsumer:
                             purchase_id,
                             redact_qr_string(qr_string),
                         )
-                        conn = self._connect()
-                        try:
+                        with self._tx() as conn:
+                            if conn is None or getattr(conn, "closed", False):
+                                raise RuntimeError("BILLING_DATABASE_UNAVAILABLE")
                             with conn.cursor() as cur:
                                 has_qr_col = "qr_string" in self._table_columns(cur, "saas_billing_purchases")
                                 if has_qr_col:
@@ -433,13 +402,6 @@ class SaaSOutboxConsumer:
                                     """,
                                     (qr_string, expires_at_val, payment_intent_id),
                                 )
-                            conn.commit()
-                        except Exception:
-                            conn.rollback()
-                            raise
-                        finally:
-                            if not getattr(conn, "closed", True):
-                                conn.close()
                     else:
                         result = await provider.create_invoice(
                             purchase_reference=purchase_id,
@@ -453,8 +415,9 @@ class SaaSOutboxConsumer:
                             or not result.get("provider_invoice_id")
                         ):
                             raise RuntimeError("BILLING_PROVIDER_RESPONSE_MISMATCH")
-                        conn = self._connect()
-                        try:
+                        with self._tx() as conn:
+                            if conn is None or getattr(conn, "closed", False):
+                                raise RuntimeError("BILLING_DATABASE_UNAVAILABLE")
                             with conn.cursor() as cur:
                                 cur.execute(
                                     """
@@ -477,13 +440,6 @@ class SaaSOutboxConsumer:
                                     """,
                                     (payment_intent_id,),
                                 )
-                            conn.commit()
-                        except Exception:
-                            conn.rollback()
-                            raise
-                        finally:
-                            if not getattr(conn, "closed", True):
-                                conn.close()
                 self._complete_event(event["id"])
                 return {
                     "processed": True,
@@ -493,8 +449,9 @@ class SaaSOutboxConsumer:
                 }
 
             if event_type == "SAAS_ENTITLEMENTS_ACTIVATE_REQUESTED":
-                conn = self._connect()
-                try:
+                with self._tx() as conn:
+                    if conn is None or getattr(conn, "closed", False):
+                        raise RuntimeError("BILLING_DATABASE_UNAVAILABLE")
                     now_utc = datetime.now(timezone.utc)
                     with conn.cursor() as cur:
                         cur.execute(
@@ -549,13 +506,6 @@ class SaaSOutboxConsumer:
                             (purchase_id,),
                         )
                         activated = cur.rowcount
-                    conn.commit()
-                except Exception:
-                    conn.rollback()
-                    raise
-                finally:
-                    if not getattr(conn, "closed", True):
-                        conn.close()
                 self._complete_event(event["id"])
                 return {
                     "processed": True,

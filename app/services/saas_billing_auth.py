@@ -86,8 +86,8 @@ def verify_internal_saas_billing_request(
         raise SaaSBillingAuthorizationError("BILLING_IDEMPOTENCY_KEY_REQUIRED", 422)
 
     if db_connection_factory is None:
-        from app.core.database import get_db_connection
-        db_connection_factory = get_db_connection
+        from app.core.database import get_elevated_db_connection_factory
+        db_connection_factory = get_elevated_db_connection_factory("saas_billing_auth")
 
     from app.core.security.payment_auth_guard import (
         PaymentAuthorizationError,
@@ -140,8 +140,8 @@ def verify_internal_saas_billing_read_request(
         raise SaaSBillingAuthorizationError("BILLING_PAYMENT_INTENT_ID_REQUIRED", 422)
 
     if db_connection_factory is None:
-        from app.core.database import get_db_connection
-        db_connection_factory = get_db_connection
+        from app.core.database import get_elevated_db_connection_factory
+        db_connection_factory = get_elevated_db_connection_factory("saas_billing_auth")
 
     from app.core.security.payment_auth_guard import (
         PaymentAuthorizationError,

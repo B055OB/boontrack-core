@@ -231,12 +231,14 @@ def tenant_transaction(arg1, arg2: Optional[str] = None):
                 conn.close()
 
 
-def get_worker_db_connection(worker_name: str, elevated: bool = False):
+def get_worker_db_connection(worker_name: str, elevated: bool = False, conn: Optional[Any] = None):
     """Establishes an isolated database connection for background workers.
     Cross-tenant elevated worker paths are isolated explicitly under `service_role`.
     Non-elevated worker paths execute under `bt_app_runtime` (NOBYPASSRLS, NOSUPERUSER).
     """
-    conn = get_db_connection()
+    owns_conn = conn is None
+    if conn is None:
+        conn = get_db_connection()
     try:
         if getattr(conn, "autocommit", False):
             conn.autocommit = False
@@ -246,7 +248,11 @@ def get_worker_db_connection(worker_name: str, elevated: bool = False):
             else:
                 cur.execute("SET LOCAL ROLE bt_app_runtime;")
     except Exception:
-        close_worker_db_connection(conn, worker_name)
+        if owns_conn:
+            close_worker_db_connection(conn, worker_name)
+        else:
+            if not getattr(conn, "closed", False):
+                conn.rollback()
         raise
     return conn
 
@@ -334,6 +340,14 @@ def open_elevated_db_connection(
         return db_conn_factory(), True, True
     was_factory = callable(db_conn_factory)
     conn = db_conn_factory() if was_factory else db_conn_factory
+    if conn is not None and isinstance(conn, psycopg2.extensions.connection) and was_factory:
+        try:
+            get_worker_db_connection(worker_name, elevated=True, conn=conn)
+            return conn, was_factory, True
+        except Exception:
+            if not getattr(conn, "closed", False):
+                conn.close()
+            raise
     return conn, was_factory, False
 
 
@@ -353,6 +367,82 @@ def close_elevated_db_connection(
         close_worker_db_connection(conn, worker_name)
     elif was_factory and hasattr(conn, "close"):
         conn.close()
+
+
+@contextmanager
+def managed_tenant_transaction(tenant_id: str, connection_factory: Optional[Any] = None):
+    """Runs a database block under `tenant_transaction` (`bt_app_runtime` + tenant GUC)
+    for default `get_db_connection` OR any injected `psycopg2` connection factory, while
+    preserving in-memory/mock `connection_factory` objects in unit tests.
+    """
+    if not tenant_id or not str(tenant_id).strip():
+        raise ValueError("tenant_id is mandatory for managed_tenant_transaction.")
+    if connection_factory is None or connection_factory is get_db_connection:
+        with tenant_transaction(tenant_id) as conn:
+            yield conn
+        return
+
+    conn = connection_factory()
+    if conn is None or getattr(conn, "closed", False):
+        yield None
+        return
+
+    if isinstance(conn, psycopg2.extensions.connection):
+        try:
+            with tenant_transaction(conn, tenant_id) as tx_conn:
+                yield tx_conn
+        finally:
+            if not getattr(conn, "closed", False):
+                conn.close()
+        return
+
+    try:
+        yield conn
+        conn.commit()
+    except Exception:
+        if not getattr(conn, "closed", False):
+            conn.rollback()
+        raise
+    finally:
+        if not getattr(conn, "closed", False):
+            conn.close()
+
+
+@contextmanager
+def managed_elevated_transaction(worker_name: str, connection_factory: Optional[Any] = None):
+    """Runs an elevated cross-tenant block under `worker_elevated_transaction` (`service_role`)
+    for default `get_db_connection` OR any injected `psycopg2` connection factory, while
+    preserving in-memory/mock `connection_factory` objects in unit tests.
+    """
+    if connection_factory is None or connection_factory is get_db_connection:
+        with worker_elevated_transaction(worker_name) as conn:
+            yield conn
+        return
+
+    conn = connection_factory()
+    if conn is None or getattr(conn, "closed", False):
+        yield None
+        return
+
+    if isinstance(conn, psycopg2.extensions.connection):
+        try:
+            with worker_elevated_transaction(worker_name, conn) as tx_conn:
+                yield tx_conn
+        finally:
+            if not getattr(conn, "closed", False):
+                conn.close()
+        return
+
+    try:
+        yield conn
+        conn.commit()
+    except Exception:
+        if not getattr(conn, "closed", False):
+            conn.rollback()
+        raise
+    finally:
+        if not getattr(conn, "closed", False):
+            conn.close()
 
 def _init_db_sync():
     conn = get_db_connection()
