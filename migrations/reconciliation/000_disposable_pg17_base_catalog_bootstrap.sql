@@ -28,6 +28,17 @@ BEGIN
     IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'supabase_auth_admin') THEN
         CREATE ROLE supabase_auth_admin NOSUPERUSER NOBYPASSRLS NOCREATEDB NOCREATEROLE NOLOGIN;
     END IF;
+    IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'bt_migration_owner') THEN
+        CREATE ROLE bt_migration_owner NOSUPERUSER NOBYPASSRLS NOCREATEDB NOCREATEROLE NOLOGIN;
+    END IF;
+    IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'bt_app_runtime') THEN
+        CREATE ROLE bt_app_runtime NOSUPERUSER NOBYPASSRLS NOCREATEDB NOCREATEROLE NOLOGIN;
+    END IF;
+    IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'bt_replay_cleanup') THEN
+        CREATE ROLE bt_replay_cleanup NOSUPERUSER NOBYPASSRLS NOCREATEDB NOCREATEROLE NOLOGIN;
+    END IF;
+    GRANT bt_app_runtime TO CURRENT_USER;
+    GRANT service_role TO CURRENT_USER;
 END
 $$;
 
@@ -75,10 +86,10 @@ AS $$
     );
 $$;
 
-GRANT USAGE ON SCHEMA auth TO anon, authenticated, service_role;
-GRANT EXECUTE ON FUNCTION auth.uid() TO anon, authenticated, service_role;
-GRANT EXECUTE ON FUNCTION auth.role() TO anon, authenticated, service_role;
-GRANT EXECUTE ON FUNCTION auth.jwt() TO anon, authenticated, service_role;
+GRANT USAGE ON SCHEMA auth TO anon, authenticated, service_role, bt_app_runtime;
+GRANT EXECUTE ON FUNCTION auth.uid() TO anon, authenticated, service_role, bt_app_runtime;
+GRANT EXECUTE ON FUNCTION auth.role() TO anon, authenticated, service_role, bt_app_runtime;
+GRANT EXECUTE ON FUNCTION auth.jwt() TO anon, authenticated, service_role, bt_app_runtime;
 
 -- 3. Pre-migration base enums
 DO $$
@@ -642,4 +653,4 @@ VALUES
     ('70c1ea8c-3557-44af-b131-faae75a8b17f', 'Shabu Ajhi', 'shabu-ajhi', 'PRO_SCALE', 'ACTIVE', true)
 ON CONFLICT (slug) DO NOTHING;
 
-GRANT USAGE ON SCHEMA public TO anon, authenticated, service_role;
+GRANT USAGE ON SCHEMA public TO anon, authenticated, service_role, bt_app_runtime;

@@ -848,9 +848,15 @@ class TrustedSettlementVerificationBoundary:
         lease_expires_utc = now_utc + timedelta(seconds=int(s2s_lease_seconds))
         claimed_attempt: int = 1
         was_factory = callable(db_conn_factory)
+        is_elevated_managed = False
         conn: Any = None
         try:
-            conn = db_conn_factory() if was_factory else db_conn_factory
+            from app.core.database import close_elevated_db_connection, open_elevated_db_connection
+
+            conn, was_factory, is_elevated_managed = open_elevated_db_connection(
+                db_conn_factory,
+                "duitku_s2s_lease_claim",
+            )
             if hasattr(conn, "autocommit"):
                 conn.autocommit = False
             cur = conn.cursor()
@@ -984,7 +990,12 @@ class TrustedSettlementVerificationBoundary:
                 http_status=503,
             ) from exc
         finally:
-            _safe_close_conn(conn, was_factory)
+            close_elevated_db_connection(
+                conn,
+                was_factory=was_factory,
+                is_elevated_managed=is_elevated_managed,
+                worker_name="duitku_s2s_lease_claim",
+            )
 
         s2s_request_sig = hmac.new(
             api_key.encode("utf-8"),
@@ -1032,8 +1043,15 @@ class TrustedSettlementVerificationBoundary:
                 )
         except Exception as exc:
             err_conn: Any = None
+            err_was_factory = was_factory
+            err_elevated = False
             try:
-                err_conn = db_conn_factory() if was_factory else db_conn_factory
+                from app.core.database import close_elevated_db_connection, open_elevated_db_connection
+
+                err_conn, err_was_factory, err_elevated = open_elevated_db_connection(
+                    db_conn_factory,
+                    "duitku_s2s_lease_error",
+                )
                 if hasattr(err_conn, "autocommit"):
                     err_conn.autocommit = False
                 err_cur = err_conn.cursor()
@@ -1055,7 +1073,12 @@ class TrustedSettlementVerificationBoundary:
             except Exception:
                 _safe_rollback_conn(err_conn)
             finally:
-                _safe_close_conn(err_conn, was_factory)
+                close_elevated_db_connection(
+                    err_conn,
+                    was_factory=err_was_factory,
+                    is_elevated_managed=err_elevated,
+                    worker_name="duitku_s2s_lease_error",
+                )
 
             if isinstance(exc, SettlementProvenanceError):
                 raise
@@ -1067,8 +1090,15 @@ class TrustedSettlementVerificationBoundary:
 
         # Phase 3: Fenced lease completion to S2S_VERIFIED
         fin_conn: Any = None
+        fin_was_factory = was_factory
+        fin_elevated = False
         try:
-            fin_conn = db_conn_factory() if was_factory else db_conn_factory
+            from app.core.database import close_elevated_db_connection, open_elevated_db_connection
+
+            fin_conn, fin_was_factory, fin_elevated = open_elevated_db_connection(
+                db_conn_factory,
+                "duitku_s2s_lease_finalize",
+            )
             if hasattr(fin_conn, "autocommit"):
                 fin_conn.autocommit = False
             fin_cur = fin_conn.cursor()
@@ -1124,7 +1154,12 @@ class TrustedSettlementVerificationBoundary:
                 http_status=503,
             ) from exc
         finally:
-            _safe_close_conn(fin_conn, was_factory)
+            close_elevated_db_connection(
+                fin_conn,
+                was_factory=fin_was_factory,
+                is_elevated_managed=fin_elevated,
+                worker_name="duitku_s2s_lease_finalize",
+            )
 
 
 # =============================================================================
@@ -1845,8 +1880,15 @@ def commit_verified_settlement_transaction(
         )
 
     conn: Any = None
+    was_factory = callable(db_conn_factory)
+    is_elevated_managed = False
     try:
-        conn = db_conn_factory() if callable(db_conn_factory) else db_conn_factory
+        from app.core.database import close_elevated_db_connection, open_elevated_db_connection
+
+        conn, was_factory, is_elevated_managed = open_elevated_db_connection(
+            db_conn_factory,
+            "provenance_settlement",
+        )
         if conn is None:
             raise RuntimeError("db_conn_factory returned None")
         if hasattr(conn, "autocommit"):
@@ -2344,4 +2386,9 @@ def commit_verified_settlement_transaction(
             http_status=503,
         ) from exc
     finally:
-        _safe_close_conn(conn, callable(db_conn_factory))
+        close_elevated_db_connection(
+            conn,
+            was_factory=was_factory,
+            is_elevated_managed=is_elevated_managed,
+            worker_name="provenance_settlement",
+        )

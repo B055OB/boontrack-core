@@ -15,7 +15,7 @@ import json
 import logging
 from datetime import datetime, timezone
 from typing import Dict, Any, Optional, Tuple
-from app.core.database import get_db_connection
+from app.core.database import get_db_connection, worker_elevated_transaction
 
 logger = logging.getLogger("CHECKOUT_SERVICE")
 
@@ -154,200 +154,186 @@ def execute_order_settlement_transaction(
     - If status already 'PAID' or 'CONFIRMED', returns ALREADY_SETTLED (NO-OP).
     - If stock deduction fails, rolls back entire transaction and raises InsufficientStockError.
     """
-    conn = None
-    cur = None
     now_utc = datetime.now(timezone.utc)
     payload_json = json.dumps(payload, default=str)
 
     try:
-        conn = get_db_connection()
-        cur = conn.cursor()
-
-        # 0. State Guard: Verify current order status
-        cur.execute("SELECT status, product_id, customer_phone FROM orders WHERE id = %s LIMIT 1;", (str(external_id),))
-        ord_row = cur.fetchone()
-        if ord_row:
-            current_status = str(ord_row[0] or "").upper()
-            if current_status in PAID_STATUSES:
-                logger.info(f"[DB State Guard] Order '{external_id}' already has status '{current_status}'. Returning NO-OP.")
-                return {"status": "ALREADY_SETTLED", "order_id": external_id, "current_status": current_status}
-            if current_status not in ("PENDING", "WAITING_PAYMENT", "UNPAID", ""):
-                logger.warning(f"[DB State Guard] Order '{external_id}' state is '{current_status}' (not PENDING). Rejecting.")
-                return {"status": "REJECTED_STATE", "order_id": external_id, "current_status": current_status}
-            order_prod_id = ord_row[1]
-        else:
-            order_prod_id = payload.get("product_id") or "prod_digital"
-
-        # 1. Payment State: Append-Only Immutable Ledger
-        cur.execute(
-            """
-            INSERT INTO payment_events (
-                provider, event_id, reference_id, event_type, payload, status, processed_at, created_at, updated_at,
-                order_id, provider_event_id, amount, raw_payload, tenant_id
-            )
-            VALUES (%s, %s, %s, 'PAYMENT_SETTLED', %s, 'PROCESSED', %s, %s, %s, %s, %s, %s, %s, %s)
-            ON CONFLICT (provider, event_id) DO NOTHING;
-            """,
-            (
-                provider.upper(),
-                str(event_id),
-                str(external_id),
-                payload_json,
-                now_utc,
-                now_utc,
-                now_utc,
-                str(external_id),
-                str(event_id),
-                amount,
-                payload_json,
-                str(tenant_id),
-            )
-        )
-
-        # 2. Financial Event Ledger
-        cur.execute(
-            """
-            INSERT INTO financial_ledger (
-                order_id, tenant_id, provider, event_id, gross_amount, fee_amount, net_amount,
-                currency, transaction_type, status, transaction_status, reconciliation_status, metadata, created_at
-            ) VALUES (%s, %s, %s, %s, %s, NULL, NULL, 'IDR', 'PAYMENT_CREDIT', 'SETTLED', 'SETTLED', 'PENDING_RECONCILIATION', %s, %s);
-            """,
-            (
-                str(external_id),
-                tenant_id,
-                provider.upper(),
-                str(event_id),
-                amount,
-                payload_json,
-                now_utc,
-            )
-        )
-
-        # 2b. Commission Ledger (if affiliate code or manager exists)
-        cur.execute("SELECT affiliate_code, manager_id FROM orders WHERE id = %s LIMIT 1;", (str(external_id),))
-        aff_info = cur.fetchone()
-        aff_code = (aff_info[0] if aff_info else None) or payload.get("affiliate_code")
-        mgr_id = (aff_info[1] if aff_info else None) or payload.get("manager_id")
-
-        if aff_code or mgr_id:
-            aff_rate = 25.0
-            mgr_rate = 5.0
-            aff_amount = round((amount * aff_rate) / 100.0, 2)
-            mgr_amount = round((amount * mgr_rate) / 100.0, 2)
-            net_platform = round(amount - aff_amount - mgr_amount, 2)
-
-            cur.execute(
-                """
-                INSERT INTO commission_ledger (
-                    event_type, reference_id, affiliate_id,
-                    order_id, affiliate_code, tenant_slug,
-                    gross_amount, commission_amount, payout_status,
-                    affiliate_commission_rate, affiliate_commission_amount,
-                    manager_override_rate, manager_override_amount, net_platform_revenue,
-                    status, created_at
-                ) VALUES (
-                    'ORDER_COMMISSION', %s, %s,
-                    %s, %s, %s,
-                    %s, %s, 'UNPAID',
-                    %s, %s,
-                    %s, %s, %s,
-                    'PENDING_PAYOUT', %s
-                )
-                ON CONFLICT (reference_id) DO NOTHING;
-                """,
-                (
-                    str(external_id),
-                    str(aff_code or "DEFAULT"),
-                    str(external_id),
-                    str(aff_code or "DEFAULT"),
-                    tenant_id,
-                    amount,
-                    aff_amount,
-                    aff_rate,
-                    aff_amount,
-                    mgr_rate,
-                    mgr_amount,
-                    net_platform,
-                    now_utc,
-                )
-            )
-
-        # 3. Single-Writer Settlement: mandatory insert into payment_outbox_events (zero direct orders mutation)
-        outbox_key = f"{provider.upper()}:{event_id}:settled"
-        cur.execute(
-            """
-            INSERT INTO public.payment_outbox_events (
-                event_id, aggregate_id, event_type, canonical_tenant_id, order_id, provider, provider_event_id,
-                idempotency_key, payload, status, created_at, updated_at
-            ) VALUES (
-                %s, %s, 'PAYMENT_SETTLED', %s, %s, %s, %s,
-                %s, %s::jsonb, 'PENDING', %s, %s
-            )
-            ON CONFLICT (idempotency_key) DO NOTHING;
-            """,
-            (
-                outbox_key,
-                str(external_id),
-                tenant_id,
-                str(external_id),
-                provider.upper(),
-                str(event_id),
-                outbox_key,
-                payload_json,
-                now_utc,
-                now_utc,
-            ),
-        )
-
-        # 4. Atomic Stock Deduction (FASE 4)
-        if order_prod_id and order_prod_id not in ("prod_digital", "generic_digital"):
+        with worker_elevated_transaction("checkout_order_settlement") as conn:
+            cur = conn.cursor()
             try:
-                deduct_stock_atomic(order_prod_id, quantity=quantity, cur=cur, conn=conn)
-            except InsufficientStockError as is_err:
-                logger.error(f"[SETTLEMENT ROLLBACK] Stock deduction failed for order {external_id}: {is_err}")
-                conn.rollback()
-                raise is_err
+                # 0. State Guard: Verify current order status
+                cur.execute("SELECT status, product_id, customer_phone FROM orders WHERE id = %s LIMIT 1;", (str(external_id),))
+                ord_row = cur.fetchone()
+                if ord_row:
+                    current_status = str(ord_row[0] or "").upper()
+                    if current_status in PAID_STATUSES:
+                        logger.info(f"[DB State Guard] Order '{external_id}' already has status '{current_status}'. Returning NO-OP.")
+                        return {"status": "ALREADY_SETTLED", "order_id": external_id, "current_status": current_status}
+                    if current_status not in ("PENDING", "WAITING_PAYMENT", "UNPAID", ""):
+                        logger.warning(f"[DB State Guard] Order '{external_id}' state is '{current_status}' (not PENDING). Rejecting.")
+                        return {"status": "REJECTED_STATE", "order_id": external_id, "current_status": current_status}
+                    order_prod_id = ord_row[1]
+                else:
+                    order_prod_id = payload.get("product_id") or "prod_digital"
 
-        # 5. Entitlement Activation: Activate tenant / user entitlement
-        try:
-            cur.execute(
-                """
-                INSERT INTO tenant_entitlements (tenant_id, feature, is_active, created_at, updated_at)
-                VALUES (
-                    (SELECT id FROM tenants WHERE slug = %s LIMIT 1),
-                    'APP_SHOP_INTERNAL_FLOW',
-                    TRUE,
-                    %s,
-                    %s
+                # 1. Payment State: Append-Only Immutable Ledger
+                cur.execute(
+                    """
+                    INSERT INTO payment_events (
+                        provider, event_id, reference_id, event_type, payload, status, processed_at, created_at, updated_at,
+                        order_id, provider_event_id, amount, raw_payload, tenant_id
+                    )
+                    VALUES (%s, %s, %s, 'PAYMENT_SETTLED', %s, 'PROCESSED', %s, %s, %s, %s, %s, %s, %s, %s)
+                    ON CONFLICT (provider, event_id) DO NOTHING;
+                    """,
+                    (
+                        provider.upper(),
+                        str(event_id),
+                        str(external_id),
+                        payload_json,
+                        now_utc,
+                        now_utc,
+                        now_utc,
+                        str(external_id),
+                        str(event_id),
+                        amount,
+                        payload_json,
+                        str(tenant_id),
+                    )
                 )
-                ON CONFLICT DO NOTHING;
-                """,
-                (tenant_id, now_utc, now_utc)
-            )
-        except Exception as ent_err:
-            logger.debug(f"[ENTITLEMENT NOTE] {ent_err}")
 
-        # 6. Commit single atomic transaction
-        conn.commit()
-        logger.info(f"[SETTLEMENT TRANSACTION COMMITTED] Order '{external_id}' settled with 100% integrity.")
-        return {"status": "SUCCESS", "order_id": external_id, "amount": amount}
+                # 2. Financial Event Ledger
+                cur.execute(
+                    """
+                    INSERT INTO financial_ledger (
+                        order_id, tenant_id, provider, event_id, gross_amount, fee_amount, net_amount,
+                        currency, transaction_type, status, transaction_status, reconciliation_status, metadata, created_at
+                    ) VALUES (%s, %s, %s, %s, %s, NULL, NULL, 'IDR', 'PAYMENT_CREDIT', 'SETTLED', 'SETTLED', 'PENDING_RECONCILIATION', %s, %s);
+                    """,
+                    (
+                        str(external_id),
+                        tenant_id,
+                        provider.upper(),
+                        str(event_id),
+                        amount,
+                        payload_json,
+                        now_utc,
+                    )
+                )
 
+                # 2b. Commission Ledger (if affiliate code or manager exists)
+                cur.execute("SELECT affiliate_code, manager_id FROM orders WHERE id = %s LIMIT 1;", (str(external_id),))
+                aff_info = cur.fetchone()
+                aff_code = (aff_info[0] if aff_info else None) or payload.get("affiliate_code")
+                mgr_id = (aff_info[1] if aff_info else None) or payload.get("manager_id")
+
+                if aff_code or mgr_id:
+                    aff_rate = 25.0
+                    mgr_rate = 5.0
+                    aff_amount = round((amount * aff_rate) / 100.0, 2)
+                    mgr_amount = round((amount * mgr_rate) / 100.0, 2)
+                    net_platform = round(amount - aff_amount - mgr_amount, 2)
+
+                    cur.execute(
+                        """
+                        INSERT INTO commission_ledger (
+                            event_type, reference_id, affiliate_id,
+                            order_id, affiliate_code, tenant_slug,
+                            gross_amount, commission_amount, payout_status,
+                            affiliate_commission_rate, affiliate_commission_amount,
+                            manager_override_rate, manager_override_amount, net_platform_revenue,
+                            status, created_at
+                        ) VALUES (
+                            'ORDER_COMMISSION', %s, %s,
+                            %s, %s, %s,
+                            %s, %s, 'UNPAID',
+                            %s, %s,
+                            %s, %s, %s,
+                            'PENDING_PAYOUT', %s
+                        )
+                        ON CONFLICT (reference_id) DO NOTHING;
+                        """,
+                        (
+                            str(external_id),
+                            str(aff_code or "DEFAULT"),
+                            str(external_id),
+                            str(aff_code or "DEFAULT"),
+                            tenant_id,
+                            amount,
+                            aff_amount,
+                            aff_rate,
+                            aff_amount,
+                            mgr_rate,
+                            mgr_amount,
+                            net_platform,
+                            now_utc,
+                        )
+                    )
+
+                # 3. Single-Writer Settlement: mandatory insert into payment_outbox_events (zero direct orders mutation)
+                outbox_key = f"{provider.upper()}:{event_id}:settled"
+                cur.execute(
+                    """
+                    INSERT INTO public.payment_outbox_events (
+                        event_id, aggregate_id, event_type, canonical_tenant_id, order_id, provider, provider_event_id,
+                        idempotency_key, payload, status, created_at, updated_at
+                    ) VALUES (
+                        %s, %s, 'PAYMENT_SETTLED', %s, %s, %s, %s,
+                        %s, %s::jsonb, 'PENDING', %s, %s
+                    )
+                    ON CONFLICT (idempotency_key) DO NOTHING;
+                    """,
+                    (
+                        outbox_key,
+                        str(external_id),
+                        tenant_id,
+                        str(external_id),
+                        provider.upper(),
+                        str(event_id),
+                        outbox_key,
+                        payload_json,
+                        now_utc,
+                        now_utc,
+                    ),
+                )
+
+                # 4. Atomic Stock Deduction (FASE 4)
+                if order_prod_id and order_prod_id not in ("prod_digital", "generic_digital"):
+                    try:
+                        deduct_stock_atomic(order_prod_id, quantity=quantity, cur=cur, conn=conn)
+                    except InsufficientStockError as is_err:
+                        logger.error(f"[SETTLEMENT ROLLBACK] Stock deduction failed for order {external_id}: {is_err}")
+                        conn.rollback()
+                        raise is_err
+
+                # 5. Entitlement Activation: Activate tenant / user entitlement
+                try:
+                    cur.execute(
+                        """
+                        INSERT INTO tenant_entitlements (tenant_id, feature, is_active, created_at, updated_at)
+                        VALUES (
+                            (SELECT id FROM tenants WHERE slug = %s LIMIT 1),
+                            'APP_SHOP_INTERNAL_FLOW',
+                            TRUE,
+                            %s,
+                            %s
+                        )
+                        ON CONFLICT DO NOTHING;
+                        """,
+                        (tenant_id, now_utc, now_utc)
+                    )
+                except Exception as ent_err:
+                    logger.debug(f"[ENTITLEMENT NOTE] {ent_err}")
+
+                # 6. Commit single atomic transaction
+                conn.commit()
+                logger.info(f"[SETTLEMENT TRANSACTION COMMITTED] Order '{external_id}' settled with 100% integrity.")
+                return {"status": "SUCCESS", "order_id": external_id, "amount": amount}
+            finally:
+                try:
+                    cur.close()
+                except Exception:
+                    pass
     except Exception as e:
-        if conn:
-            try:
-                conn.rollback()
-            except Exception:
-                pass
         logger.error(f"[SETTLEMENT TRANSACTION FAILED] Order '{external_id}': {e}", exc_info=True)
         raise e
-    finally:
-        if cur:
-            try:
-                cur.close()
-            except Exception:
-                pass
-        if conn:
-            try:
-                conn.close()
-            except Exception:
-                pass
