@@ -478,7 +478,7 @@ class SaaSBillingRepository:
                         return {**existing, "reused": True}
 
                     cur.execute(
-                        "SELECT id FROM public.tenants WHERE id = %s FOR SHARE;",
+                        "SELECT id FROM public.tenants WHERE id = %s;",
                         (tenant_id,),
                     )
                     if not cur.fetchone():
