@@ -5,6 +5,7 @@ from datetime import datetime, timedelta
 import logging
 from collections.abc import Mapping, Sequence
 from typing import Optional, Dict, Any, List, Tuple, Union
+from urllib.parse import unquote, urlparse
 from contextlib import contextmanager
 import psycopg2
 from psycopg2.extras import RealDictCursor, RealDictRow
@@ -89,6 +90,34 @@ def normalize_db_row(
 
 
 
+def _extract_dsn_username(dsn: str) -> str:
+    """Extracts the PostgreSQL username from a URL or libpq keyword DSN."""
+    raw = str(dsn or "").strip()
+    if not raw:
+        return ""
+    parsed = urlparse(raw)
+    if parsed.username:
+        return unquote(parsed.username).strip()
+    for token in raw.split():
+        if token.startswith("user="):
+            return token.split("=", 1)[1].strip().strip("'\"")
+    return ""
+
+
+def _resolve_runtime_db_principal() -> str:
+    """Resolves the configured runtime login principal from DATABASE_URL or POSTGRES_USER."""
+    database_url = os.getenv("DATABASE_URL", "").strip()
+    if database_url:
+        dsn_user = _extract_dsn_username(database_url)
+        if dsn_user:
+            return dsn_user
+    env_user = settings.POSTGRES_USER or os.getenv("POSTGRES_USER")
+    if env_user and str(env_user).strip():
+        return str(env_user).strip()
+    role_hint = settings.BT_DB_RUNTIME_LOGIN_ROLE or os.getenv("BT_DB_RUNTIME_LOGIN_ROLE", "")
+    return str(role_hint or "").strip()
+
+
 def get_db_connection():
     """Returns a raw PostgreSQL database connection.
     Fails closed (raises RuntimeError) if required connection parameters are not configured.
@@ -134,6 +163,78 @@ def get_db_connection():
         dbname=dbname,
         user=user,
         password=password
+    )
+
+
+def get_worker_elevated_db_connection():
+    """Returns a PostgreSQL connection authenticated strictly as the dedicated worker principal.
+    Fails closed (raises RuntimeError) if WORKER_DATABASE_URL / WORKER_POSTGRES_* is missing
+    or shares the same database login principal as the runtime DATABASE_URL / POSTGRES_USER.
+    """
+    runtime_user = _resolve_runtime_db_principal()
+
+    worker_database_url = os.getenv("WORKER_DATABASE_URL", "").strip()
+    if worker_database_url:
+        worker_user = _extract_dsn_username(worker_database_url) or str(
+            settings.WORKER_POSTGRES_USER or os.getenv("WORKER_POSTGRES_USER") or ""
+        ).strip()
+        if not worker_user:
+            raise RuntimeError(
+                "[SECURITY FAIL-CLOSED] WORKER_DATABASE_URL_REQUIRED: "
+                "WORKER_DATABASE_URL must declare an explicit worker login user."
+            )
+        if runtime_user and worker_user.lower() == runtime_user.lower():
+            raise RuntimeError(
+                "[SECURITY FAIL-CLOSED] WORKER_AND_RUNTIME_DB_PRINCIPALS_MUST_DIFFER: "
+                "WORKER_DATABASE_URL login principal must be distinct from runtime DATABASE_URL / POSTGRES_USER."
+            )
+        assert_disposable_postgres_target(dsn=worker_database_url, allow_if_unconfigured=False)
+        return psycopg2.connect(worker_database_url)
+
+    host = settings.WORKER_POSTGRES_HOST or os.getenv("WORKER_POSTGRES_HOST")
+    port = settings.WORKER_POSTGRES_PORT or os.getenv("WORKER_POSTGRES_PORT") or "5432"
+    dbname = settings.WORKER_POSTGRES_DB or os.getenv("WORKER_POSTGRES_DB")
+    user = settings.WORKER_POSTGRES_USER or os.getenv("WORKER_POSTGRES_USER")
+    password = settings.WORKER_POSTGRES_PASSWORD or os.getenv("WORKER_POSTGRES_PASSWORD")
+
+    missing = []
+    if not host:
+        missing.append("WORKER_POSTGRES_HOST")
+    if not dbname:
+        missing.append("WORKER_POSTGRES_DB")
+    if not user:
+        missing.append("WORKER_POSTGRES_USER")
+    if not password:
+        missing.append("WORKER_POSTGRES_PASSWORD")
+
+    if missing:
+        raise RuntimeError(
+            "[SECURITY FAIL-CLOSED] WORKER_DATABASE_URL_REQUIRED: "
+            f"Dedicated worker database credentials are not configured: {', '.join(missing)}. "
+            "Elevated worker operations cannot fall back to DATABASE_URL."
+        )
+
+    worker_user = str(user).strip()
+    if runtime_user and worker_user.lower() == runtime_user.lower():
+        raise RuntimeError(
+            "[SECURITY FAIL-CLOSED] WORKER_AND_RUNTIME_DB_PRINCIPALS_MUST_DIFFER: "
+            "WORKER_POSTGRES_USER must be distinct from runtime DATABASE_URL / POSTGRES_USER."
+        )
+
+    assert_disposable_postgres_target(
+        host=host,
+        port=port,
+        dbname=dbname,
+        user=user,
+        allow_if_unconfigured=False,
+    )
+
+    return psycopg2.connect(
+        host=host,
+        port=port,
+        dbname=dbname,
+        user=user,
+        password=password,
     )
 
 
@@ -204,10 +305,12 @@ def tenant_transaction(arg1, arg2: Optional[str] = None):
 
     owns_connection = False
     if conn is None:
-        conn = get_db_connection()
+        conn = get_worker_elevated_db_connection()
         owns_connection = True
 
     try:
+        if getattr(conn, "autocommit", False):
+            conn.autocommit = False
         with conn.cursor() as cur:
             cur.execute("SET LOCAL ROLE bt_app_runtime;")
             cur.execute("SELECT set_config('app.current_tenant_id', %s, true);", (clean_tenant,))
@@ -238,7 +341,7 @@ def get_worker_db_connection(worker_name: str, elevated: bool = False, conn: Opt
     """
     owns_conn = conn is None
     if conn is None:
-        conn = get_db_connection()
+        conn = get_worker_elevated_db_connection() if elevated else get_db_connection()
     try:
         if getattr(conn, "autocommit", False):
             conn.autocommit = False
@@ -285,10 +388,12 @@ def worker_elevated_transaction(worker_name: str, conn: Optional[Any] = None):
     """
     owns_connection = False
     if conn is None:
-        conn = get_db_connection()
+        conn = get_worker_elevated_db_connection()
         owns_connection = True
 
     try:
+        if getattr(conn, "autocommit", False):
+            conn.autocommit = False
         with conn.cursor() as cur:
             cur.execute("SET LOCAL ROLE service_role;")
         yield conn
@@ -332,9 +437,11 @@ def open_elevated_db_connection(
     Returns `(conn, was_factory, is_elevated_managed)` so callers can close cleanly via
     `close_elevated_db_connection`. Preserves custom/mock test factories intact.
     """
-    if db_conn_factory is None:
-        return get_worker_db_connection(worker_name, elevated=True), True, True
-    if db_conn_factory is get_db_connection:
+    if (
+        db_conn_factory is None
+        or db_conn_factory is get_db_connection
+        or db_conn_factory is get_worker_elevated_db_connection
+    ):
         return get_worker_db_connection(worker_name, elevated=True), True, True
     if getattr(db_conn_factory, "_is_elevated_worker_factory", False):
         return db_conn_factory(), True, True
@@ -414,7 +521,11 @@ def managed_elevated_transaction(worker_name: str, connection_factory: Optional[
     for default `get_db_connection` OR any injected `psycopg2` connection factory, while
     preserving in-memory/mock `connection_factory` objects in unit tests.
     """
-    if connection_factory is None or connection_factory is get_db_connection:
+    if (
+        connection_factory is None
+        or connection_factory is get_db_connection
+        or connection_factory is get_worker_elevated_db_connection
+    ):
         with worker_elevated_transaction(worker_name) as conn:
             yield conn
         return

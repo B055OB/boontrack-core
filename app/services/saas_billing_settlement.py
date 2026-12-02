@@ -7,7 +7,7 @@ import json
 from collections.abc import Mapping
 from typing import Any, Callable
 
-from app.core.database import get_db_connection, managed_elevated_transaction
+from app.core.database import get_worker_elevated_db_connection, managed_elevated_transaction
 from app.services.saas_billing_catalog import add_calendar_months_jakarta_utc
 from app.services.saas_billing_commission import calculate_saas_commission
 
@@ -58,7 +58,7 @@ class SaaSBillingSettlementRepository:
     """Verifies a SaaS invoice callback and commits payment, ledger, and activation outbox atomically."""
 
     def __init__(self, connection_factory: Callable[[], Any] | None = None) -> None:
-        self._connection_factory = connection_factory or get_db_connection
+        self._connection_factory = connection_factory or get_worker_elevated_db_connection
 
     def settle_xendit_paid_event(
         self,

@@ -592,6 +592,10 @@ def validate_isolated_test_environment() -> None:
     if db_url:
         assert_disposable_postgres_target(dsn=db_url, allow_if_unconfigured=False)
 
+    worker_db_url = os.getenv("WORKER_DATABASE_URL", "").strip()
+    if worker_db_url:
+        assert_disposable_postgres_target(dsn=worker_db_url, allow_if_unconfigured=False)
+
     pg_host = os.getenv("POSTGRES_HOST", "").strip()
     pg_db = os.getenv("POSTGRES_DB", "").strip()
     pg_user = os.getenv("POSTGRES_USER", "").strip()
@@ -600,6 +604,17 @@ def validate_isolated_test_environment() -> None:
             host=pg_host,
             dbname=pg_db,
             user=pg_user,
+            allow_if_unconfigured=False,
+        )
+
+    w_pg_host = os.getenv("WORKER_POSTGRES_HOST", "").strip()
+    w_pg_db = os.getenv("WORKER_POSTGRES_DB", "").strip()
+    w_pg_user = os.getenv("WORKER_POSTGRES_USER", "").strip()
+    if w_pg_host or w_pg_db or w_pg_user:
+        assert_disposable_postgres_target(
+            host=w_pg_host,
+            dbname=w_pg_db,
+            user=w_pg_user,
             allow_if_unconfigured=False,
         )
 
@@ -933,6 +948,14 @@ def bootstrap_isolated_test_env(repo_root: Optional[Path] = None) -> None:
         "POSTGRES_DB",
         "POSTGRES_USER",
         "POSTGRES_PASSWORD",
+        "WORKER_DATABASE_URL",
+        "WORKER_POSTGRES_HOST",
+        "WORKER_POSTGRES_PORT",
+        "WORKER_POSTGRES_DB",
+        "WORKER_POSTGRES_USER",
+        "WORKER_POSTGRES_PASSWORD",
+        "BT_DB_RUNTIME_LOGIN_ROLE",
+        "BT_DB_WORKER_LOGIN_ROLE",
         "REDIS_URL",
         "REDIS_HOST",
         "REDIS_PORT",

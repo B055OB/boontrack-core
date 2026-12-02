@@ -37,6 +37,14 @@ jobs:
       POSTGRES_USER: test_user
       POSTGRES_PASSWORD: test_password
       DATABASE_URL: postgresql://test_user:test_password@127.0.0.1:5432/test_boontrack
+      WORKER_POSTGRES_HOST: 127.0.0.1
+      WORKER_POSTGRES_PORT: "5432"
+      WORKER_POSTGRES_DB: test_boontrack
+      WORKER_POSTGRES_USER: boontrack_worker_login
+      WORKER_POSTGRES_PASSWORD: WorkerLogin!2026
+      WORKER_DATABASE_URL: postgresql://boontrack_worker_login:WorkerLogin!2026@127.0.0.1:5432/test_boontrack
+      BT_DB_RUNTIME_LOGIN_ROLE: boontrack_runtime_login
+      BT_DB_WORKER_LOGIN_ROLE: boontrack_worker_login
       STAGE1_TEST_DISPOSABLE_PG_DSN: postgresql://test_user:test_password@127.0.0.1:5432/bt_stage1_disposable_test_stage1
       STAGE3_STEP0_DISPOSABLE_PG_DSN: postgresql://test_user:test_password@127.0.0.1:5432/bt_stage1_disposable_test_step0
       STAGE3_STEP1_DISPOSABLE_PG_DSN: postgresql://test_user:test_password@127.0.0.1:5432/bt_stage1_disposable_test_step1
@@ -110,6 +118,7 @@ jobs:
             -f migrations/040_issue36_security_rls_and_privilege_hardening.sql
           psql "$DATABASE_URL" -v ON_ERROR_STOP=1 \
             -c "SET app.bt_runtime_login_role = 'boontrack_runtime_login';" \
+            -c "SET app.bt_worker_login_role = 'boontrack_worker_login';" \
             -f migrations/041_issue36_bt_app_runtime_membership.sql
           python scripts/preflight_saas_billing_migration_038.py --verify-disposable
           redis-cli ping

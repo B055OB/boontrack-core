@@ -65,6 +65,8 @@ TENANT_B_SLUG = "issue36-tenant-beta"
 
 NOINHERIT_PROBE_USER = "bt_test_noinherit_probe"
 NOINHERIT_PROBE_PASS = "NoInheritProbe!2026"
+WORKER_PROBE_USER = "bt_test_worker_probe"
+WORKER_PROBE_PASS = "WorkerProbe!2026"
 UNPRIVILEGED_USER = "bt_test_unprivileged_probe"
 UNPRIVILEGED_PASS = "UnprivProbe!2026"
 ANON_PROBE_USER = "bt_test_anon_probe"
@@ -392,9 +394,12 @@ def test_migration_041_and_rollback_structure_and_guards():
         "Migration 041 must NEVER grant bt_app_runtime to CURRENT_USER blindly"
     )
     assert "app.bt_runtime_login_role" in fwd_exec
+    assert "app.bt_worker_login_role" in fwd_exec
     assert "ALTER ROLE %I NOINHERIT;" in fwd_exec
     assert "GRANT bt_app_runtime TO %I;" in fwd_exec
     assert "GRANT service_role TO %I;" in fwd_exec
+    assert "REVOKE service_role FROM %I;" in fwd_exec
+    assert "REVOKE bt_app_runtime FROM %I;" in fwd_exec
     for forbidden in (
         "postgres",
         "supabase_admin",
@@ -414,6 +419,7 @@ def test_migration_041_and_rollback_structure_and_guards():
 
     assert "EMERGENCY BREAK-GLASS ONLY" in rb
     assert "app.bt_runtime_login_role" in rb
+    assert "app.bt_worker_login_role" in rb
     assert "REVOKE bt_app_runtime FROM %I;" in rb
     assert "REVOKE service_role FROM %I;" in rb
     rb_upper = rb.upper()
@@ -481,6 +487,17 @@ def hardened_pg_env() -> Generator[dict[str, Any], None, None]:
                         ALTER ROLE {NOINHERIT_PROBE_USER} LOGIN PASSWORD '{NOINHERIT_PROBE_PASS}'
                             NOSUPERUSER NOBYPASSRLS NOCREATEDB NOCREATEROLE INHERIT;
                     END IF;
+                    IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = '{WORKER_PROBE_USER}') THEN
+                        CREATE ROLE {WORKER_PROBE_USER} LOGIN PASSWORD '{WORKER_PROBE_PASS}'
+                            NOSUPERUSER NOBYPASSRLS NOCREATEDB NOCREATEROLE INHERIT;
+                    ELSE
+                        ALTER ROLE {WORKER_PROBE_USER} LOGIN PASSWORD '{WORKER_PROBE_PASS}'
+                            NOSUPERUSER NOBYPASSRLS NOCREATEDB NOCREATEROLE INHERIT;
+                    END IF;
+                    -- Pre-contaminate cross-grants to prove Migration 041 actively revokes service_role
+                    -- from runtime login and revokes bt_app_runtime from worker login.
+                    GRANT service_role TO {NOINHERIT_PROBE_USER};
+                    GRANT bt_app_runtime TO {WORKER_PROBE_USER};
                     IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = '{UNPRIVILEGED_USER}') THEN
                         CREATE ROLE {UNPRIVILEGED_USER} LOGIN PASSWORD '{UNPRIVILEGED_PASS}'
                             NOSUPERUSER NOBYPASSRLS NOCREATEDB NOCREATEROLE NOINHERIT;
@@ -506,7 +523,8 @@ def hardened_pg_env() -> Generator[dict[str, Any], None, None]:
                 """
             )
 
-            # Migration 041 MUST fail closed when app.bt_runtime_login_role is unset, missing, non-login, superuser, or forbidden
+            # Migration 041 MUST fail closed when app.bt_runtime_login_role or app.bt_worker_login_role
+            # is unset, missing, non-login, superuser, forbidden, or identical (runtime == worker)
             mig041_sql = MIGRATION_041_PATH.read_text(encoding="utf-8")
             neg_conn = psycopg2.connect(target_dsn, connect_timeout=5)
             neg_conn.autocommit = False
@@ -524,15 +542,32 @@ def hardened_pg_env() -> Generator[dict[str, Any], None, None]:
                         "bt_replay_cleanup",
                     ):
                         neg_cur.execute("SELECT set_config('app.bt_runtime_login_role', %s, false);", (invalid_role,))
+                        neg_cur.execute("SELECT set_config('app.bt_worker_login_role', %s, false);", (WORKER_PROBE_USER,))
                         neg_conn.commit()
                         with pytest.raises(psycopg2.Error):
                             neg_cur.execute(mig041_sql)
                         neg_conn.rollback()
+
+                        neg_cur.execute("SELECT set_config('app.bt_runtime_login_role', %s, false);", (NOINHERIT_PROBE_USER,))
+                        neg_cur.execute("SELECT set_config('app.bt_worker_login_role', %s, false);", (invalid_role,))
+                        neg_conn.commit()
+                        with pytest.raises(psycopg2.Error):
+                            neg_cur.execute(mig041_sql)
+                        neg_conn.rollback()
+
+                    # Identical runtime & worker principals MUST fail closed
+                    neg_cur.execute("SELECT set_config('app.bt_runtime_login_role', %s, false);", (NOINHERIT_PROBE_USER,))
+                    neg_cur.execute("SELECT set_config('app.bt_worker_login_role', %s, false);", (NOINHERIT_PROBE_USER,))
+                    neg_conn.commit()
+                    with pytest.raises(psycopg2.Error):
+                        neg_cur.execute(mig041_sql)
+                    neg_conn.rollback()
             finally:
                 neg_conn.close()
 
-            # Execute Migration 041 explicitly targeting NOINHERIT_PROBE_USER
+            # Execute Migration 041 explicitly targeting NOINHERIT_PROBE_USER (runtime) & WORKER_PROBE_USER (worker)
             cur.execute("SELECT set_config('app.bt_runtime_login_role', %s, false);", (NOINHERIT_PROBE_USER,))
+            cur.execute("SELECT set_config('app.bt_worker_login_role', %s, false);", (WORKER_PROBE_USER,))
             cur.execute(mig041_sql)
 
             # Ensure bt_replay_cleanup & service_role can be assumed in admin test harness
@@ -651,6 +686,7 @@ def hardened_pg_env() -> Generator[dict[str, Any], None, None]:
         yield {
             "dsn": target_dsn,
             "noinherit_dsn": _with_credentials(target_dsn, NOINHERIT_PROBE_USER, NOINHERIT_PROBE_PASS),
+            "worker_dsn": _with_credentials(target_dsn, WORKER_PROBE_USER, WORKER_PROBE_PASS),
             "unpriv_dsn": _with_credentials(target_dsn, UNPRIVILEGED_USER, UNPRIVILEGED_PASS),
             "anon_dsn": _with_credentials(target_dsn, ANON_PROBE_USER, ANON_PROBE_PASS),
             "auth_dsn": _with_credentials(target_dsn, AUTH_PROBE_USER, AUTH_PROBE_PASS),
@@ -928,6 +964,13 @@ def test_ccc_3_permitted_tenant_ops_append_only_and_noinherit_runtime_integratio
             assert post_user == NOINHERIT_PROBE_USER
             assert post_guc in (None, "")
 
+        # Runtime login principal MUST be denied SET ROLE service_role (42501)
+        with pytest.raises(psycopg2.Error) as exc_rt_svc:
+            with shared_conn.cursor() as cur:
+                cur.execute("SET LOCAL ROLE service_role;")
+        assert exc_rt_svc.value.pgcode == "42501", "Runtime login must NOT escalate to service_role"
+        shared_conn.rollback()
+
         # Append-only UPDATE/DELETE/TRUNCATE on financial_ledger & saas_billing_ledger_entries denied (42501)
         for stmt in (
             "UPDATE public.financial_ledger SET gross_amount = 1;",
@@ -968,15 +1011,35 @@ def test_ccc_3_permitted_tenant_ops_append_only_and_noinherit_runtime_integratio
 
 
 def test_ccc_4_service_role_mandate_enforcement(hardened_pg_env: dict[str, Any], monkeypatch: pytest.MonkeyPatch) -> None:
-    """Invariant 4: service_role accesses cross-tenant data and replay nonces,
-    while UPDATE/DELETE/TRUNCATE on financial_ledger & saas_billing_ledger_entries remain denied.
+    """Invariant 4: Dedicated WORKER_DATABASE_URL principal executes under service_role for
+    cross-tenant billing/ledger/replay operations, CANNOT assume bt_app_runtime (42501),
+    cannot query without SET LOCAL ROLE (NOINHERIT), and leaves UPDATE/DELETE/TRUNCATE
+    on financial_ledger & saas_billing_ledger_entries denied.
     """
     monkeypatch.setenv("DATABASE_URL", hardened_pg_env["noinherit_dsn"])
+    monkeypatch.setenv("WORKER_DATABASE_URL", hardened_pg_env["worker_dsn"])
+
+    # Worker login principal MUST NOT implicitly inherit service_role and MUST be denied bt_app_runtime
+    wk_probe = psycopg2.connect(hardened_pg_env["worker_dsn"])
+    try:
+        with pytest.raises(psycopg2.Error) as exc_wk_noinh:
+            with wk_probe.cursor() as cur:
+                cur.execute("SELECT COUNT(*) FROM public.financial_ledger;")
+        assert exc_wk_noinh.value.pgcode == "42501", "Worker NOINHERIT must block un-elevated queries"
+        wk_probe.rollback()
+
+        with pytest.raises(psycopg2.Error) as exc_wk_rt:
+            with wk_probe.cursor() as cur:
+                cur.execute("SET LOCAL ROLE bt_app_runtime;")
+        assert exc_wk_rt.value.pgcode == "42501", "Worker login must NOT assume bt_app_runtime"
+        wk_probe.rollback()
+    finally:
+        wk_probe.close()
 
     with worker_elevated_transaction("ccc_service_role_check") as conn:
         with conn.cursor() as cur:
-            cur.execute("SELECT current_user;")
-            assert cur.fetchone()[0] == "service_role"
+            cur.execute("SELECT session_user, current_user;")
+            assert cur.fetchone() == (WORKER_PROBE_USER, "service_role")
 
             # Cross-tenant read across Tenant A and Tenant B
             cur.execute("SELECT COUNT(DISTINCT tenant_id) FROM public.financial_ledger;")
@@ -1179,7 +1242,9 @@ def test_ccc_6_no_unauthorized_role_escalation_and_catalog_audit(hardened_pg_env
             )
             assert cur.fetchone() == (False, False, False, False, False)
 
-            # Verify NOINHERIT_PROBE_USER has NOINHERIT + bt_app_runtime + service_role membership,
+            # Verify dual-principal catalog separation in pg_roles & pg_auth_members:
+            # - NOINHERIT_PROBE_USER has NOINHERIT + ONLY bt_app_runtime (0 service_role, 0 bt_replay_cleanup)
+            # - WORKER_PROBE_USER has NOINHERIT + ONLY service_role (0 bt_app_runtime, 0 bt_replay_cleanup)
             # while CURRENT_USER (migration principal) kept its inheritance untouched by Migration 041.
             cur.execute(
                 """
@@ -1195,16 +1260,53 @@ def test_ccc_6_no_unauthorized_role_escalation_and_catalog_audit(hardened_pg_env
                            FROM pg_auth_members am
                            JOIN pg_roles target ON target.oid = am.roleid
                            WHERE am.member = r.oid AND target.rolname = 'service_role'
+                       ),
+                       EXISTS (
+                           SELECT 1
+                           FROM pg_auth_members am
+                           JOIN pg_roles target ON target.oid = am.roleid
+                           WHERE am.member = r.oid AND target.rolname = 'bt_replay_cleanup'
                        )
                 FROM pg_roles r
                 WHERE r.rolname = %s;
                 """,
                 (NOINHERIT_PROBE_USER,),
             )
-            rolinherit, is_bt_member, is_svc_member = cur.fetchone()
-            assert rolinherit is False, "Validated runtime login role must have NOINHERIT after Migration 041"
-            assert is_bt_member is True, "Validated runtime login role must be granted bt_app_runtime by Migration 041"
-            assert is_svc_member is True, "Validated runtime login role must be granted service_role by Migration 041"
+            rt_noinh_res = cur.fetchone()
+            assert rt_noinh_res == (False, True, False, False), (
+                f"Expected runtime principal (NOINHERIT, bt_app_runtime=True, service_role=False, bt_replay_cleanup=False), got {rt_noinh_res}"
+            )
+
+            cur.execute(
+                """
+                SELECT r.rolinherit,
+                       EXISTS (
+                           SELECT 1
+                           FROM pg_auth_members am
+                           JOIN pg_roles target ON target.oid = am.roleid
+                           WHERE am.member = r.oid AND target.rolname = 'bt_app_runtime'
+                       ),
+                       EXISTS (
+                           SELECT 1
+                           FROM pg_auth_members am
+                           JOIN pg_roles target ON target.oid = am.roleid
+                           WHERE am.member = r.oid AND target.rolname = 'service_role'
+                       ),
+                       EXISTS (
+                           SELECT 1
+                           FROM pg_auth_members am
+                           JOIN pg_roles target ON target.oid = am.roleid
+                           WHERE am.member = r.oid AND target.rolname = 'bt_replay_cleanup'
+                       )
+                FROM pg_roles r
+                WHERE r.rolname = %s;
+                """,
+                (WORKER_PROBE_USER,),
+            )
+            wk_res = cur.fetchone()
+            assert wk_res == (False, False, True, False), (
+                f"Expected worker principal (NOINHERIT, bt_app_runtime=False, service_role=True, bt_replay_cleanup=False), got {wk_res}"
+            )
 
             cur.execute("SELECT rolinherit FROM pg_roles WHERE rolname = CURRENT_USER;")
             assert cur.fetchone()[0] is True, "Migration 041 must NOT alter CURRENT_USER inheritance"

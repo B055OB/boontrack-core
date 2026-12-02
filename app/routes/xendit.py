@@ -27,7 +27,14 @@ from typing import Dict, Any, Optional, Tuple
 from fastapi import APIRouter, Request, Header, HTTPException, status
 from aiohttp import web
 
-from app.core.database import get_db_connection, normalize_db_row, worker_elevated_transaction
+from app.core.database import (
+    get_db_connection,
+    get_worker_elevated_db_connection,
+    normalize_db_row,
+    worker_elevated_transaction,
+)
+
+_core_get_db_connection = get_db_connection
 from app.services.xendit_service import xendit_service
 from app.services.payment.gateway_xendit import XenditAdapter
 from app.services.meta_capi_service import send_meta_capi_purchase
@@ -320,8 +327,9 @@ def _lookup_persisted_order_sync(external_id: str) -> Optional[Dict[str, Any]]:
     conn = None
     cur = None
     try:
-        conn = get_db_connection()
-        with worker_elevated_transaction("xendit_webhook_lookup", conn) as elevated_conn:
+        injected_conn = get_db_connection() if get_db_connection is not _core_get_db_connection else None
+        conn = injected_conn
+        with worker_elevated_transaction("xendit_webhook_lookup", injected_conn) as elevated_conn:
             cur = elevated_conn.cursor()
             cur.execute(
                 """
@@ -736,12 +744,17 @@ async def process_xendit_webhook_core(
         }
 
     try:
+        effective_conn_factory = (
+            get_worker_elevated_db_connection
+            if get_db_connection is _core_get_db_connection
+            else get_db_connection
+        )
         commit_res = commit_verified_settlement_transaction(
             capability=capability,
             signer=signer,
             verifier=verifier,
             raw_webhook_payload=payload,
-            db_conn_factory=get_db_connection,
+            db_conn_factory=effective_conn_factory,
         )
     except SettlementProvenanceError as prov_err:
         logger.error(f"[Xendit Settlement Error] {prov_err}")

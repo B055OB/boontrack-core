@@ -2,26 +2,28 @@
 -- REVIEW-ONLY ARTIFACT: Migration 041 — Security Issue #36 Role Membership & NOINHERIT Hardening
 -- DO NOT EXECUTE ON STAGING OR PRODUCTION WITHOUT EXPLICIT CCC AUTHORIZATION.
 --
--- Purpose (Mandat B — Explicit Application Login Role Membership & NOINHERIT):
+-- Purpose (Mandat 2 — Dual-Principal Separation, Explicit Role Membership & NOINHERIT):
 --   1. Ensure `bt_app_runtime` is strictly `NOLOGIN NOSUPERUSER NOBYPASSRLS NOCREATEDB NOCREATEROLE`.
 --   2. Fail closed if executed under `anon` or `authenticated`.
 --   3. NEVER blindly alter `CURRENT_USER` (which is often a shared administrative or
 --      migration principal such as `postgres` or `bt_migration_owner`).
---   4. Require explicit session parameter `app.bt_runtime_login_role` pointing to the
---      dedicated non-superuser runtime login role (`BT_DB_RUNTIME_LOGIN_ROLE`):
---        - Fail closed if empty/NULL or missing from `pg_roles`
---        - Fail closed if `rolcanlogin = false`, `rolsuper = true`, or `rolbypassrls = true`
---        - Fail closed if the target matches any forbidden administrative/platform/internal role:
+--   4. Require TWO distinct explicit session parameters:
+--        - `app.bt_runtime_login_role` (dedicated tenant-scoped API login role)
+--        - `app.bt_worker_login_role`  (dedicated elevated worker login role)
+--      For BOTH roles, fail closed if:
+--        - empty/NULL or missing from `pg_roles`
+--        - `rolcanlogin = false`, `rolsuper = true`, or `rolbypassrls = true`
+--        - matches any forbidden administrative/platform/internal role:
 --          `postgres`, `postgres.*`, `supabase_admin`, `supabase_auth_admin`, `anon`,
 --          `authenticated`, `service_role`, `bt_app_runtime`, `bt_replay_cleanup`,
---          `bt_migration_owner`.
---   5. Execute `ALTER ROLE <validated_app_login_role> NOINHERIT`,
---      `GRANT bt_app_runtime TO <validated_app_login_role>`, and
---      `GRANT service_role TO <validated_app_login_role>` (for audited
---      `worker_elevated_transaction()` / `SET LOCAL ROLE service_role;` paths only).
+--          `bt_migration_owner`
+--        - both parameters resolve to the same role (`runtime = worker`)
+--   5. Enforce strict privilege separation via NOINHERIT + mutually exclusive grants:
+--        - Runtime principal: `NOINHERIT`, `GRANT bt_app_runtime`, `REVOKE service_role`, `REVOKE bt_replay_cleanup`
+--        - Worker principal:  `NOINHERIT`, `GRANT service_role`,   `REVOKE bt_app_runtime`, `REVOKE bt_replay_cleanup`
 --   6. Guarantee `USAGE ON SCHEMA public` and helper function `EXECUTE` for
---      `bt_app_runtime`, and revoke privileged/runtime role membership from
---      `anon` and `authenticated`.
+--      `bt_app_runtime` (and `USAGE` for `service_role`), and revoke privileged/runtime
+--      role membership from `anon` and `authenticated`.
 -- =============================================================================
 
 BEGIN;
@@ -45,62 +47,99 @@ END
 $$;
 
 -- -----------------------------------------------------------------------------
--- 2. Validate explicit app.bt_runtime_login_role and apply NOINHERIT + grants fail-closed
+-- 2. Validate explicit app.bt_runtime_login_role and app.bt_worker_login_role
+--    and enforce strict dual-principal NOINHERIT + exclusive memberships fail-closed
 -- -----------------------------------------------------------------------------
 DO $$
 DECLARE
-    v_login_role TEXT;
+    v_runtime_login_role TEXT;
+    v_worker_login_role TEXT;
+    v_target_label TEXT;
+    v_target_role TEXT;
     v_role_rec RECORD;
+    v_idx INT;
+    v_labels TEXT[] := ARRAY['app.bt_runtime_login_role', 'app.bt_worker_login_role'];
+    v_roles TEXT[];
 BEGIN
-    v_login_role := NULLIF(btrim(current_setting('app.bt_runtime_login_role', true)), '');
-    IF v_login_role IS NULL THEN
-        RAISE EXCEPTION 'MIGRATION_041_MISSING_LOGIN_ROLE: Session setting app.bt_runtime_login_role must be set explicitly before applying Migration 041.'
+    v_runtime_login_role := NULLIF(btrim(current_setting('app.bt_runtime_login_role', true)), '');
+    IF v_runtime_login_role IS NULL THEN
+        RAISE EXCEPTION 'MIGRATION_041_MISSING_RUNTIME_LOGIN_ROLE: Session setting app.bt_runtime_login_role must be set explicitly before applying Migration 041.'
             USING ERRCODE = '22023';
     END IF;
 
-    IF v_login_role IN (
-        'postgres',
-        'supabase_admin',
-        'supabase_auth_admin',
-        'anon',
-        'authenticated',
-        'service_role',
-        'bt_app_runtime',
-        'bt_replay_cleanup',
-        'bt_migration_owner'
-    ) OR v_login_role LIKE 'postgres.%' THEN
-        RAISE EXCEPTION 'MIGRATION_041_FORBIDDEN_TARGET_ROLE: Refusing to alter/grant runtime membership to administrative or internal role %.', v_login_role
-            USING ERRCODE = '42501';
+    v_worker_login_role := NULLIF(btrim(current_setting('app.bt_worker_login_role', true)), '');
+    IF v_worker_login_role IS NULL THEN
+        RAISE EXCEPTION 'MIGRATION_041_MISSING_WORKER_LOGIN_ROLE: Session setting app.bt_worker_login_role must be set explicitly before applying Migration 041.'
+            USING ERRCODE = '22023';
     END IF;
 
-    SELECT rolname, rolcanlogin, rolsuper, rolbypassrls
-      INTO v_role_rec
-      FROM pg_roles
-     WHERE rolname = v_login_role;
-
-    IF NOT FOUND THEN
-        RAISE EXCEPTION 'MIGRATION_041_ROLE_NOT_FOUND: Target runtime login role % does not exist in pg_roles.', v_login_role
-            USING ERRCODE = '42704';
+    IF lower(v_runtime_login_role) = lower(v_worker_login_role) THEN
+        RAISE EXCEPTION 'MIGRATION_041_IDENTICAL_PRINCIPALS_FORBIDDEN: app.bt_runtime_login_role and app.bt_worker_login_role must resolve to distinct login principals (got %).', v_runtime_login_role
+            USING ERRCODE = '22023';
     END IF;
 
-    IF NOT v_role_rec.rolcanlogin THEN
-        RAISE EXCEPTION 'MIGRATION_041_NOT_LOGIN_ROLE: Target role % must have LOGIN privilege (rolcanlogin = true).', v_login_role
-            USING ERRCODE = '42501';
-    END IF;
+    v_roles := ARRAY[v_runtime_login_role, v_worker_login_role];
 
-    IF v_role_rec.rolsuper OR v_role_rec.rolbypassrls THEN
-        RAISE EXCEPTION 'MIGRATION_041_PRIVILEGED_ROLE_FORBIDDEN: Target role % cannot be SUPERUSER or BYPASSRLS.', v_login_role
-            USING ERRCODE = '42501';
-    END IF;
+    FOR v_idx IN 1..2 LOOP
+        v_target_label := v_labels[v_idx];
+        v_target_role := v_roles[v_idx];
+
+        IF v_target_role IN (
+            'postgres',
+            'supabase_admin',
+            'supabase_auth_admin',
+            'anon',
+            'authenticated',
+            'service_role',
+            'bt_app_runtime',
+            'bt_replay_cleanup',
+            'bt_migration_owner'
+        ) OR v_target_role LIKE 'postgres.%' THEN
+            RAISE EXCEPTION 'MIGRATION_041_FORBIDDEN_TARGET_ROLE: Refusing to alter/grant membership for % pointing to administrative or internal role %.', v_target_label, v_target_role
+                USING ERRCODE = '42501';
+        END IF;
+
+        SELECT rolname, rolcanlogin, rolsuper, rolbypassrls
+          INTO v_role_rec
+          FROM pg_roles
+         WHERE rolname = v_target_role;
+
+        IF NOT FOUND THEN
+            RAISE EXCEPTION 'MIGRATION_041_ROLE_NOT_FOUND: Target login role % (%) does not exist in pg_roles.', v_target_role, v_target_label
+                USING ERRCODE = '42704';
+        END IF;
+
+        IF NOT v_role_rec.rolcanlogin THEN
+            RAISE EXCEPTION 'MIGRATION_041_NOT_LOGIN_ROLE: Target role % (%) must have LOGIN privilege (rolcanlogin = true).', v_target_role, v_target_label
+                USING ERRCODE = '42501';
+        END IF;
+
+        IF v_role_rec.rolsuper OR v_role_rec.rolbypassrls THEN
+            RAISE EXCEPTION 'MIGRATION_041_PRIVILEGED_ROLE_FORBIDDEN: Target role % (%) cannot be SUPERUSER or BYPASSRLS.', v_target_role, v_target_label
+                USING ERRCODE = '42501';
+        END IF;
+    END LOOP;
 
     IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'service_role') THEN
-        RAISE EXCEPTION 'MIGRATION_041_MISSING_SERVICE_ROLE: Role service_role must exist before granting audited elevated membership.'
+        RAISE EXCEPTION 'MIGRATION_041_MISSING_SERVICE_ROLE: Role service_role must exist before granting audited elevated worker membership.'
             USING ERRCODE = '42704';
     END IF;
 
-    EXECUTE format('ALTER ROLE %I NOINHERIT;', v_login_role);
-    EXECUTE format('GRANT bt_app_runtime TO %I;', v_login_role);
-    EXECUTE format('GRANT service_role TO %I;', v_login_role);
+    -- Runtime principal: ONLY bt_app_runtime, NEVER service_role or bt_replay_cleanup
+    EXECUTE format('ALTER ROLE %I NOINHERIT;', v_runtime_login_role);
+    EXECUTE format('GRANT bt_app_runtime TO %I;', v_runtime_login_role);
+    EXECUTE format('REVOKE service_role FROM %I;', v_runtime_login_role);
+    IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'bt_replay_cleanup') THEN
+        EXECUTE format('REVOKE bt_replay_cleanup FROM %I;', v_runtime_login_role);
+    END IF;
+
+    -- Worker principal: ONLY service_role, NEVER bt_app_runtime or bt_replay_cleanup
+    EXECUTE format('ALTER ROLE %I NOINHERIT;', v_worker_login_role);
+    EXECUTE format('GRANT service_role TO %I;', v_worker_login_role);
+    EXECUTE format('REVOKE bt_app_runtime FROM %I;', v_worker_login_role);
+    IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'bt_replay_cleanup') THEN
+        EXECUTE format('REVOKE bt_replay_cleanup FROM %I;', v_worker_login_role);
+    END IF;
 END
 $$;
 
@@ -133,6 +172,9 @@ GRANT USAGE ON SCHEMA public TO bt_app_runtime;
 
 DO $$
 BEGIN
+    IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'service_role') THEN
+        EXECUTE 'GRANT USAGE ON SCHEMA public TO service_role;';
+    END IF;
     IF to_regprocedure('public.current_app_tenant_uuid()') IS NOT NULL THEN
         GRANT EXECUTE ON FUNCTION public.current_app_tenant_uuid() TO bt_app_runtime;
     END IF;

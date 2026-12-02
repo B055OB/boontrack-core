@@ -17,7 +17,14 @@ from aiohttp import web
 from fastapi import APIRouter, Form, HTTPException, Request, Response, status
 from fastapi.responses import PlainTextResponse
 
-from app.core.database import get_db_connection, normalize_db_row, worker_elevated_transaction
+from app.core.database import (
+    get_db_connection,
+    get_worker_elevated_db_connection,
+    normalize_db_row,
+    worker_elevated_transaction,
+)
+
+_core_get_db_connection = get_db_connection
 from app.core.security.payment_auth_guard import (
     CredentialProfileMapper,
     PaymentAuthorizationError,
@@ -104,8 +111,9 @@ def _lookup_duitku_persisted_order_sync(order_id: str) -> Optional[Dict[str, Any
     conn = None
     cur = None
     try:
-        conn = get_db_connection()
-        with worker_elevated_transaction("duitku_webhook_lookup", conn) as elevated_conn:
+        injected_conn = get_db_connection() if get_db_connection is not _core_get_db_connection else None
+        conn = injected_conn
+        with worker_elevated_transaction("duitku_webhook_lookup", injected_conn) as elevated_conn:
             cur = elevated_conn.cursor()
             cur.execute(
                 """
@@ -446,7 +454,11 @@ async def process_duitku_callback_core(
             verified_at_utc=datetime.now(timezone.utc).isoformat(),
             rail_type="NATIVE_PG",
             duitku_s2s_verifier=effective_s2s,
-            db_conn_factory=get_db_connection,
+            db_conn_factory=(
+                get_worker_elevated_db_connection
+                if get_db_connection is _core_get_db_connection
+                else get_db_connection
+            ),
         )
     except SettlementProvenanceError as prov_err:
         logger.warning(f"[Duitku Capability Minting Error] {prov_err}")
@@ -471,7 +483,11 @@ async def process_duitku_callback_core(
             signer=signer,
             verifier=verifier,
             raw_webhook_payload=payload,
-            db_conn_factory=get_db_connection,
+            db_conn_factory=(
+                get_worker_elevated_db_connection
+                if get_db_connection is _core_get_db_connection
+                else get_db_connection
+            ),
         )
     except SettlementProvenanceError as prov_err:
         logger.error(f"[Duitku Settlement Persistence Error] {prov_err}")

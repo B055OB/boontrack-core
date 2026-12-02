@@ -7,30 +7,44 @@
 
 ---
 
-## (a) Verifikasi Pra-Migrasi Principal DB Staging (`BT_DB_RUNTIME_LOGIN_ROLE` vs Migration Owner)
+## (a) Verifikasi Pra-Migrasi Dual-Principal DB Staging (`BT_DB_RUNTIME_LOGIN_ROLE`, `BT_DB_WORKER_LOGIN_ROLE` vs Migration Owner)
 
-### Audit Read-Only Konfigurasi Repo Saat Ini
-Hasil audit read-only pada `app/core/config.py`, `app/core/database.py`, `.env.example`, `.github/workflows/cto-security-audit.yml`, dan `.github/workflows/saas-billing-p0.yml`:
-1. Runtime aplikasi membaca `DATABASE_URL` atau variabel diskret `POSTGRES_HOST`, `POSTGRES_PORT`, `POSTGRES_DB`, `POSTGRES_USER`, `POSTGRES_PASSWORD`.
-2. Konfigurasi pooler Supabase saat ini masih memakai format user administratif proyek (`postgres.<project_ref>` pada template `.env.example`), bukan dedicated least-privilege runtime login role.
-3. Oleh karena itu, **Migration `041` melarang keras `ALTER ROLE CURRENT_USER NOINHERIT`** dan mewajibkan variabel eksplisit `BT_DB_RUNTIME_LOGIN_ROLE` (diteruskan via `app.bt_runtime_login_role`) yang terpisah dari principal migrasi (`BT_DB_MIGRATION_PRINCIPAL`, mis. `postgres` / `bt_migration_owner`).
+### Audit Read-Only Konfigurasi Dual-Principal
+Berdasarkan arsitektur pemisahan principal pada `app/core/config.py`, `app/core/database.py`, `.env.example`, `.github/workflows/cto-security-audit.yml`, dan `.github/workflows/saas-billing-p0.yml`:
+1. **Runtime Tenant Principal (`DATABASE_URL` / `POSTGRES_*` -> `BT_DB_RUNTIME_LOGIN_ROLE`):** Digunakan secara eksklusif oleh jalur tenant-scoped (`get_tenant_db_connection()`, `tenant_transaction()`, `managed_tenant_transaction()`, `get_worker_db_connection(..., elevated=False)`) yang mengeksekusi `SET LOCAL ROLE bt_app_runtime;`. **Tidak boleh** memiliki membership `service_role` maupun `bt_replay_cleanup`.
+2. **Dedicated Worker Elevated Principal (`WORKER_DATABASE_URL` / `WORKER_POSTGRES_*` -> `BT_DB_WORKER_LOGIN_ROLE`):** Digunakan secara eksklusif oleh jalur lintas-tenant (`get_worker_elevated_db_connection()`, `worker_elevated_transaction()`, `managed_elevated_transaction()`, `get_worker_db_connection(..., elevated=True)`, `get_elevated_db_connection_factory()`, `open_elevated_db_connection()`) yang mengeksekusi `SET LOCAL ROLE service_role;`. **Dilarang** fallback ke `DATABASE_URL`, dan fail-closed jika `WORKER_DATABASE_URL` kosong (`WORKER_DATABASE_URL_REQUIRED`) atau memakai username identik dengan `DATABASE_URL` (`WORKER_AND_RUNTIME_DB_PRINCIPALS_MUST_DIFFER`).
+3. **Migration Principal (`STAGING_MIGRATION_DATABASE_URL` -> `BT_DB_MIGRATION_PRINCIPAL`, mis. `postgres` / `bt_migration_owner`):** **Migration `041` melarang keras `ALTER ROLE CURRENT_USER NOINHERIT`** dan mewajibkan dua parameter sesi terpisah yang berbeda satu sama lain: `app.bt_runtime_login_role` dan `app.bt_worker_login_role`.
 
-### Checklist Pra-Migrasi (Read-Only Queries)
+### Checklist Env & Pra-Migrasi (Read-Only Queries)
+Pastikan seluruh env Deployment/Staging terkonfigurasi terpisah sebelum eksekusi:
+- `BT_DB_RUNTIME_LOGIN_ROLE` (`DATABASE_URL` / `POSTGRES_USER`) != `BT_DB_WORKER_LOGIN_ROLE` (`WORKER_DATABASE_URL` / `WORKER_POSTGRES_USER`)
+- Keduanya != `BT_DB_MIGRATION_PRINCIPAL` (`postgres`, `postgres.*`, `supabase_admin`, `bt_migration_owner`)
+
 ```sql
--- 1. Pastikan dedicated runtime login role ada dan bersifat non-superuser, NOBYPASSRLS, LOGIN
+-- 1. Pastikan dedicated runtime & worker login roles ada dan bersifat LOGIN, NOSUPERUSER, NOBYPASSRLS
 SELECT rolname, rolcanlogin, rolsuper, rolbypassrls, rolcreatedb, rolcreaterole, rolinherit
 FROM pg_roles
-WHERE rolname IN ('<BT_DB_RUNTIME_LOGIN_ROLE>', 'postgres', 'bt_migration_owner', 'bt_app_runtime', 'service_role', 'bt_replay_cleanup', 'anon', 'authenticated')
+WHERE rolname IN (
+  '<BT_DB_RUNTIME_LOGIN_ROLE>',
+  '<BT_DB_WORKER_LOGIN_ROLE>',
+  'postgres',
+  'bt_migration_owner',
+  'bt_app_runtime',
+  'service_role',
+  'bt_replay_cleanup',
+  'anon',
+  'authenticated'
+)
 ORDER BY rolname;
 
--- 2. Pastikan principal runtime bukan bagian dari role terlarang
--- Wajib: rolcanlogin = true, rolsuper = false, rolbypassrls = false untuk <BT_DB_RUNTIME_LOGIN_ROLE>
--- Wajib: anon dan authenticated TIDAK terdaftar pada pg_auth_members untuk bt_app_runtime/service_role/bt_replay_cleanup
+-- 2. Pastikan principal runtime/worker BUKAN superuser/forbidden dan audit membership awal pg_auth_members
 SELECT r.rolname AS granted_role, m.rolname AS member_role
 FROM pg_auth_members am
 JOIN pg_roles r ON r.oid = am.roleid
 JOIN pg_roles m ON m.oid = am.member
-WHERE r.rolname IN ('bt_app_runtime', 'service_role', 'bt_replay_cleanup');
+WHERE r.rolname IN ('bt_app_runtime', 'service_role', 'bt_replay_cleanup')
+   OR m.rolname IN ('<BT_DB_RUNTIME_LOGIN_ROLE>', '<BT_DB_WORKER_LOGIN_ROLE>', 'anon', 'authenticated')
+ORDER BY r.rolname, m.rolname;
 ```
 
 ### Snapshot Pra-Migrasi (Studio `tenant_entitlements` & Legacy Tenants)
@@ -94,23 +108,26 @@ psql "${STAGING_MIGRATION_DATABASE_URL}" -v ON_ERROR_STOP=1 \
 
 psql "${STAGING_MIGRATION_DATABASE_URL}" -v ON_ERROR_STOP=1 \
   -c "SET app.bt_runtime_login_role = '${BT_DB_RUNTIME_LOGIN_ROLE}';" \
+  -c "SET app.bt_worker_login_role = '${BT_DB_WORKER_LOGIN_ROLE}';" \
   -f migrations/041_issue36_bt_app_runtime_membership.sql
 ```
 
 ### Kriteria Abort (Fail-Closed — Hentikan Segera & Jalankan Rollback)
 1. Salah satu file (`038`, `039`, `040`, `041`) keluar dengan non-zero exit code / `ON_ERROR_STOP`.
-2. `041` menolak `app.bt_runtime_login_role` (kosong, tidak ada, `rolcanlogin = false`, `rolsuper = true`, `rolbypassrls = true`, atau masuk daftar terlarang).
+2. `041` menolak `app.bt_runtime_login_role` atau `app.bt_worker_login_role` (kosong, tidak ada, `rolcanlogin = false`, `rolsuper = true`, `rolbypassrls = true`, identik satu sama lain, atau masuk daftar terlarang).
 3. Verifikasi pasca-migrasi mendeteksi perubahan apa pun pada `public.tenant_entitlements` atau tenant legacy (`shabu-ajhi`, `littlebitefeeding`, `buzzerukm`).
 4. Principal administratif/migrasi ikut berubah menjadi `NOINHERIT`.
-5. Smoke query dengan `BT_DB_RUNTIME_LOGIN_ROLE` gagal melakukan `SET LOCAL ROLE bt_app_runtime;` atau `SET LOCAL ROLE service_role;`.
+5. `BT_DB_RUNTIME_LOGIN_ROLE` masih dapat mengeksekusi `SET LOCAL ROLE service_role;` (kebocoran elevasi) atau gagal `SET LOCAL ROLE bt_app_runtime;`.
+6. `BT_DB_WORKER_LOGIN_ROLE` dapat mengeksekusi `SET LOCAL ROLE bt_app_runtime;` atau gagal `SET LOCAL ROLE service_role;`.
 
 ### Prosedur Rollback Terurut (Urutan Terbalik `041 -> 040 -> 039 -> 038`)
 Setiap script rollback bersifat non-destruktif terhadap data eksisting (kecuali restore full dump bila terjadi kerusakan infrastruktur di luar transaksi DDL):
 
 ```bash
-# 1. Rollback 041 (mencabut membership bt_app_runtime & service_role dari BT_DB_RUNTIME_LOGIN_ROLE)
+# 1. Rollback 041 (mencabut membership bt_app_runtime, service_role, & bt_replay_cleanup dari kedua login principal)
 psql "${STAGING_MIGRATION_DATABASE_URL}" -v ON_ERROR_STOP=1 \
   -c "SET app.bt_runtime_login_role = '${BT_DB_RUNTIME_LOGIN_ROLE}';" \
+  -c "SET app.bt_worker_login_role = '${BT_DB_WORKER_LOGIN_ROLE}';" \
   -f migrations/041_issue36_bt_app_runtime_membership_rollback.sql
 
 # 2. Rollback 040
@@ -146,23 +163,37 @@ FROM public.tenants
 WHERE slug IN ('shabu-ajhi', 'littlebitefeeding', 'buzzerukm')
 ORDER BY slug;
 
--- 2. Pastikan role runtime NOINHERIT, membership valid, dan principal migrasi TIDAK berubah menjadi NOINHERIT
+-- 2. Pastikan kedua login role NOINHERIT, membership mutually exclusive, dan principal migrasi TIDAK berubah menjadi NOINHERIT
 SELECT r.rolname,
        r.rolinherit,
        r.rolsuper,
        r.rolbypassrls,
        r.rolcanlogin
 FROM pg_roles r
-WHERE r.rolname IN ('<BT_DB_RUNTIME_LOGIN_ROLE>', 'postgres', 'bt_migration_owner', 'bt_app_runtime', 'service_role', 'bt_replay_cleanup', 'anon', 'authenticated')
+WHERE r.rolname IN (
+  '<BT_DB_RUNTIME_LOGIN_ROLE>',
+  '<BT_DB_WORKER_LOGIN_ROLE>',
+  'postgres',
+  'bt_migration_owner',
+  'bt_app_runtime',
+  'service_role',
+  'bt_replay_cleanup',
+  'anon',
+  'authenticated'
+)
 ORDER BY r.rolname;
 
--- 3. Pastikan anon & authenticated memiliki 0 membership di role runtime/privilese
-SELECT r.rolname AS target_role, m.rolname AS member_role
+-- 3. Verifikasi pg_auth_members dual-principal (WAJIB:
+--    - runtime ONLY punya bt_app_runtime, 0 service_role, 0 bt_replay_cleanup
+--    - worker ONLY punya service_role, 0 bt_app_runtime, 0 bt_replay_cleanup
+--    - anon & authenticated punya 0 baris di ketiga role target)
+SELECT m.rolname AS member_role, r.rolname AS granted_role
 FROM pg_auth_members am
 JOIN pg_roles r ON r.oid = am.roleid
 JOIN pg_roles m ON m.oid = am.member
-WHERE r.rolname IN ('bt_app_runtime', 'service_role', 'bt_replay_cleanup')
-  AND m.rolname IN ('anon', 'authenticated');
+WHERE m.rolname IN ('<BT_DB_RUNTIME_LOGIN_ROLE>', '<BT_DB_WORKER_LOGIN_ROLE>', 'anon', 'authenticated')
+   OR r.rolname IN ('bt_app_runtime', 'service_role', 'bt_replay_cleanup')
+ORDER BY m.rolname, r.rolname;
 
 -- 4. Pastikan ENABLE + FORCE RLS aktif di semua tabel saas_billing_*, financial_ledger, replay, payment_intents, payment_outbox_events
 SELECT c.relname, c.relrowsecurity, c.relforcerowsecurity

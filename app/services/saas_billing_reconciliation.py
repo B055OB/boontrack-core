@@ -3,7 +3,7 @@ from __future__ import annotations
 
 from typing import Any, Callable
 
-from app.core.database import get_db_connection, managed_elevated_transaction
+from app.core.database import get_worker_elevated_db_connection, managed_elevated_transaction
 from app.services.saas_billing_settlement import (
     SaaSBillingSettlementRepository,
     SaaSSettlementError,
@@ -18,7 +18,7 @@ class SaaSBillingReconciliationService:
         provider_factory: Callable[[], Any] | None = None,
         settlement_repository: SaaSBillingSettlementRepository | None = None,
     ) -> None:
-        self._connection_factory = connection_factory or get_db_connection
+        self._connection_factory = connection_factory or get_worker_elevated_db_connection
         self._provider_factory = provider_factory or SaaSXenditProvider
         self._settlement = settlement_repository or SaaSBillingSettlementRepository(
             connection_factory=self._connection_factory

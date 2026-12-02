@@ -13,7 +13,7 @@ import logging
 from typing import Any, Callable
 from uuid import uuid4
 
-from app.core.database import get_db_connection, managed_elevated_transaction
+from app.core.database import get_worker_elevated_db_connection, managed_elevated_transaction
 from app.services.saas_billing_catalog import add_calendar_months_jakarta_utc
 from app.services.saas_billing_xendit import SaaSXenditProvider, redact_qr_string
 
@@ -27,7 +27,7 @@ class SaaSOutboxConsumer:
         provider_factory: Callable[[], Any] | None = None,
         worker_id: str | None = None,
     ) -> None:
-        self._connection_factory = connection_factory or get_db_connection
+        self._connection_factory = connection_factory or get_worker_elevated_db_connection
         self._provider_factory = provider_factory or SaaSXenditProvider
         self._worker_id = worker_id or f"saas-outbox-{uuid4().hex[:12]}"
 

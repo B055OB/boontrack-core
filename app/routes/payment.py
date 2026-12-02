@@ -13,7 +13,15 @@ from datetime import datetime, timezone
 from fastapi import APIRouter, HTTPException, Path, Body, status, Request, BackgroundTasks
 from fastapi.responses import StreamingResponse
 
-from app.core.database import get_db_connection, normalize_db_row, track_event, worker_elevated_transaction
+from app.core.database import (
+    get_db_connection,
+    get_worker_elevated_db_connection,
+    normalize_db_row,
+    track_event,
+    worker_elevated_transaction,
+)
+
+_core_get_db_connection = get_db_connection
 from app.services.whatsapp_service import send_whatsapp_text, send_ereceipt_whatsapp, get_supabase
 from app.services.cv_state_engine import GLOBAL_USER_STATES
 from app.services.reconciliation_service import PAYMENT_INTENTS
@@ -487,8 +495,9 @@ def _lookup_midtrans_persisted_order_sync(order_id: str) -> Optional[Dict[str, A
     conn = None
     cur = None
     try:
-        conn = get_db_connection()
-        with worker_elevated_transaction("midtrans_webhook_lookup", conn) as elevated_conn:
+        injected_conn = get_db_connection() if get_db_connection is not _core_get_db_connection else None
+        conn = injected_conn
+        with worker_elevated_transaction("midtrans_webhook_lookup", injected_conn) as elevated_conn:
             cur = elevated_conn.cursor()
             cur.execute(
                 """
@@ -825,12 +834,17 @@ async def handle_midtrans_notification_logic(payload: Dict[str, Any]) -> tuple[D
     # Step 7: Atomic Settlement Persistence
     signer, verifier = _get_provenance_signer_and_verifier()
     try:
+        effective_conn_factory = (
+            get_worker_elevated_db_connection
+            if get_db_connection is _core_get_db_connection
+            else get_db_connection
+        )
         commit_res = commit_verified_settlement_transaction(
             capability=capability,
             signer=signer,
             verifier=verifier,
             raw_webhook_payload=payload,
-            db_conn_factory=get_db_connection,
+            db_conn_factory=effective_conn_factory,
         )
     except SettlementProvenanceError as prov_err:
         logger.error(f"[Midtrans Settlement Persistence Error] {prov_err}")

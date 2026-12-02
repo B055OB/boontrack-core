@@ -66,6 +66,8 @@ LEGACY_BUZZER_UUID = "ccccccc3-3333-4333-8333-333333333333"
 
 RUNTIME_LOGIN_USER = "bt_gate_d_runtime_login"
 RUNTIME_LOGIN_PASS = "GateDRuntime!2026"
+WORKER_LOGIN_USER = "bt_gate_d_worker_login"
+WORKER_LOGIN_PASS = "GateDWorker!2026"
 ANON_LOGIN_USER = "bt_gate_d_anon_login"
 ANON_LOGIN_PASS = "GateDAnon!2026"
 AUTH_LOGIN_USER = "bt_gate_d_auth_login"
@@ -177,6 +179,13 @@ def gate_d_pg_env() -> Generator[dict[str, Any], None, None]:
                         ALTER ROLE {RUNTIME_LOGIN_USER} LOGIN PASSWORD '{RUNTIME_LOGIN_PASS}'
                             NOSUPERUSER NOBYPASSRLS NOCREATEDB NOCREATEROLE INHERIT;
                     END IF;
+                    IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = '{WORKER_LOGIN_USER}') THEN
+                        CREATE ROLE {WORKER_LOGIN_USER} LOGIN PASSWORD '{WORKER_LOGIN_PASS}'
+                            NOSUPERUSER NOBYPASSRLS NOCREATEDB NOCREATEROLE INHERIT;
+                    ELSE
+                        ALTER ROLE {WORKER_LOGIN_USER} LOGIN PASSWORD '{WORKER_LOGIN_PASS}'
+                            NOSUPERUSER NOBYPASSRLS NOCREATEDB NOCREATEROLE INHERIT;
+                    END IF;
                     IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = '{ANON_LOGIN_USER}') THEN
                         CREATE ROLE {ANON_LOGIN_USER} LOGIN PASSWORD '{ANON_LOGIN_PASS}'
                             NOSUPERUSER NOBYPASSRLS NOCREATEDB NOCREATEROLE NOINHERIT;
@@ -192,8 +201,9 @@ def gate_d_pg_env() -> Generator[dict[str, Any], None, None]:
                 """
             )
 
-            # Execute Migration 041 explicitly targeting RUNTIME_LOGIN_USER
+            # Execute Migration 041 explicitly targeting separate RUNTIME_LOGIN_USER & WORKER_LOGIN_USER
             cur.execute("SELECT set_config('app.bt_runtime_login_role', %s, false);", (RUNTIME_LOGIN_USER,))
+            cur.execute("SELECT set_config('app.bt_worker_login_role', %s, false);", (WORKER_LOGIN_USER,))
             cur.execute(MIGRATION_041_PATH.read_text(encoding="utf-8"))
 
             # Seed Tenant A, Tenant B, legacy tenants, and baseline Studio tenant_entitlements row
@@ -229,6 +239,7 @@ def gate_d_pg_env() -> Generator[dict[str, Any], None, None]:
         yield {
             "admin_dsn": target_dsn,
             "runtime_dsn": _with_credentials(target_dsn, RUNTIME_LOGIN_USER, RUNTIME_LOGIN_PASS),
+            "worker_dsn": _with_credentials(target_dsn, WORKER_LOGIN_USER, WORKER_LOGIN_PASS),
             "anon_dsn": _with_credentials(target_dsn, ANON_LOGIN_USER, ANON_LOGIN_PASS),
             "auth_dsn": _with_credentials(target_dsn, AUTH_LOGIN_USER, AUTH_LOGIN_PASS),
         }
@@ -441,13 +452,42 @@ def test_gate_d_2_cross_tenant_isolation_and_empty_guc_fail_closed(gate_d_pg_env
 
 def test_gate_d_3_settlement_and_outbox_activation_under_service_role_without_studio_mutation(
     gate_d_pg_env: dict[str, Any],
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Requirement 3: Settlement + outbox consumer execute under SET LOCAL ROLE service_role;
-    creates ledger + PENDING_HOLD commission + shop_subscriptions projection + ACTIVATED
-    entitlements with ZERO changes to Studio public.tenant_entitlements or legacy tenants.
+    """Requirement 3: Dual-principal runtime/worker separation under Gate D:
+    - Runtime login (`DATABASE_URL` / bt_gate_d_runtime_login) runs tenant-scoped repo ops
+      under `bt_app_runtime` and is DENIED `SET ROLE service_role;` (42501).
+    - Worker login (`WORKER_DATABASE_URL` / bt_gate_d_worker_login) runs settlement + outbox
+      under `SET LOCAL ROLE service_role;`, is DENIED `SET ROLE bt_app_runtime;` (42501),
+      and makes ZERO changes to Studio `public.tenant_entitlements` or legacy tenants.
     """
     runtime_dsn = gate_d_pg_env["runtime_dsn"]
+    worker_dsn = gate_d_pg_env["worker_dsn"]
     admin_dsn = gate_d_pg_env["admin_dsn"]
+
+    monkeypatch.setenv("DATABASE_URL", runtime_dsn)
+    monkeypatch.setenv("WORKER_DATABASE_URL", worker_dsn)
+
+    # Dual-principal exclusion proof: runtime cannot escalate to service_role; worker cannot assume bt_app_runtime
+    rt_probe = psycopg2.connect(runtime_dsn)
+    try:
+        with pytest.raises(psycopg2.Error) as exc_rt_esc:
+            with rt_probe.cursor() as cur:
+                cur.execute("SET LOCAL ROLE service_role;")
+        assert exc_rt_esc.value.pgcode == "42501"
+        rt_probe.rollback()
+    finally:
+        rt_probe.close()
+
+    wk_probe = psycopg2.connect(worker_dsn)
+    try:
+        with pytest.raises(psycopg2.Error) as exc_wk_rt:
+            with wk_probe.cursor() as cur:
+                cur.execute("SET LOCAL ROLE bt_app_runtime;")
+        assert exc_wk_rt.value.pgcode == "42501"
+        wk_probe.rollback()
+    finally:
+        wk_probe.close()
 
     # Snapshot Studio tenant_entitlements & legacy tenants before execution
     admin_conn = psycopg2.connect(admin_dsn)
@@ -518,7 +558,7 @@ def test_gate_d_3_settlement_and_outbox_activation_under_service_role_without_st
     finally:
         admin_conn.close()
 
-    settlement_repo = SaaSBillingSettlementRepository(connection_factory=factory)
+    settlement_repo = SaaSBillingSettlementRepository()
     settlement_res = settlement_repo.settle_xendit_paid_event(
         {
             "id": invoice_id,
@@ -539,7 +579,7 @@ def test_gate_d_3_settlement_and_outbox_activation_under_service_role_without_st
     assert settlement_res["ledger_entries"] >= 1
     assert settlement_res["entitlement_events"] >= 1
 
-    consumer = SaaSOutboxConsumer(connection_factory=factory, worker_id="gate-d-worker")
+    consumer = SaaSOutboxConsumer(worker_id="gate-d-worker")
     outbox_res = asyncio.run(consumer.process_one())
     assert outbox_res["processed"] is True
     assert outbox_res["event_type"] == "SAAS_ENTITLEMENTS_ACTIVATE_REQUESTED"
@@ -619,15 +659,19 @@ def test_gate_d_4_anon_and_authenticated_denied_42501_across_billing_ledger_repl
 def test_gate_d_5_all_saas_billing_callers_reconciled_from_raw_get_db_connection() -> None:
     """Requirement 5 / Mandat C: Verify every saas_billing_* module wraps live DB execution
     via managed_tenant_transaction / managed_elevated_transaction / get_elevated_db_connection_factory
-    rather than executing queries on raw get_db_connection() without explicit SET LOCAL ROLE.
+    rather than executing queries on raw get_db_connection() without explicit SET LOCAL ROLE,
+    and worker/settlement/reconciliation services default to get_worker_elevated_db_connection.
     """
     expected_helpers = {
         "app/services/saas_billing_repository.py": ("managed_tenant_transaction", "managed_elevated_transaction"),
-        "app/services/saas_billing_settlement.py": ("managed_elevated_transaction",),
-        "app/workers/saas_billing_outbox_consumer.py": ("managed_elevated_transaction",),
-        "app/services/saas_billing_reconciliation.py": ("managed_elevated_transaction",),
+        "app/services/saas_billing_settlement.py": ("managed_elevated_transaction", "get_worker_elevated_db_connection"),
+        "app/workers/saas_billing_outbox_consumer.py": ("managed_elevated_transaction", "get_worker_elevated_db_connection"),
+        "app/services/saas_billing_reconciliation.py": ("managed_elevated_transaction", "get_worker_elevated_db_connection"),
         "app/services/saas_billing_auth.py": ("get_elevated_db_connection_factory",),
         "app/routes/saas_billing_routes.py": ("canonical_tenant_id=tenant_id",),
+        "app/routes/xendit.py": ("get_worker_elevated_db_connection", "worker_elevated_transaction"),
+        "app/routes/payment.py": ("get_worker_elevated_db_connection", "worker_elevated_transaction"),
+        "app/routes/duitku_routes.py": ("get_worker_elevated_db_connection", "worker_elevated_transaction"),
     }
     for rel_path, tokens in expected_helpers.items():
         text = (REPO_ROOT / rel_path).read_text(encoding="utf-8")
