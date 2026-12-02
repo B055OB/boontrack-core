@@ -67,7 +67,10 @@ def verify_internal_saas_billing_request(
     # the deterministic subtotal in that case; payment-intent callers enforce the
     # hard TAX_POLICY_PENDING gate after authentication.
     signed_amount = quote.total_idr if quote.total_idr is not None else quote.subtotal_idr
-    if isinstance(signed_amount, bool) or not isinstance(signed_amount, int) or signed_amount <= 0:
+    is_free_quote = quote.quote_status == "FREE_ENTITLEMENT"
+    if isinstance(signed_amount, bool) or not isinstance(signed_amount, int) or (
+        signed_amount < 0 if is_free_quote else signed_amount <= 0
+    ):
         raise CatalogError("BILLING_QUOTE_AMOUNT_INVALID")
 
     normalized_headers = {str(k).strip().lower(): str(v).strip() for k, v in headers.items()}
@@ -113,6 +116,67 @@ def verify_internal_saas_billing_request(
     allowed = _trusted_principals(quote_request.product, env)
     principal = str(getattr(auth_context, "verified_actor_principal", "")).strip()
     if not principal or principal not in allowed:
+        raise SaaSBillingAuthorizationError("BILLING_PRODUCT_PRINCIPAL_FORBIDDEN", 403)
+
+    return auth_context
+
+
+def verify_internal_saas_billing_read_request(
+    *,
+    headers: Mapping[str, Any],
+    canonical_path: str,
+    intent_id: str,
+    db_connection_factory: Any = None,
+    environ: Mapping[str, str] | None = None,
+) -> Any:
+    """Verify an authenticated product-server read (GET payment-intents/{intent_id})."""
+    env = environ if environ is not None else os.environ
+    normalized_headers = {str(k).strip().lower(): str(v).strip() for k, v in headers.items()}
+    tenant_hint = normalized_headers.get("x-tenant-id", "")
+    if not tenant_hint:
+        raise SaaSBillingAuthorizationError("BILLING_TENANT_CONTEXT_REQUIRED", 401)
+    clean_intent = str(intent_id or "").strip()
+    if not clean_intent:
+        raise SaaSBillingAuthorizationError("BILLING_PAYMENT_INTENT_ID_REQUIRED", 422)
+
+    if db_connection_factory is None:
+        from app.core.database import get_db_connection
+        db_connection_factory = get_db_connection
+
+    from app.core.security.payment_auth_guard import (
+        PaymentAuthorizationError,
+        verify_stage2_payment_initiation_request,
+    )
+
+    try:
+        auth_context = verify_stage2_payment_initiation_request(
+            headers=headers,
+            http_method="GET",
+            canonical_path=canonical_path,
+            order_id=clean_intent,
+            tenant_id_or_slug=tenant_hint,
+            derived_amount=0,
+            sku_id="SAAS_PAYMENT_INTENT_READ",
+            raw_body=b"",
+            db_connection_factory=db_connection_factory,
+            environ=env,
+        )
+    except PaymentAuthorizationError as exc:
+        raise SaaSBillingAuthorizationError(
+            getattr(exc, "error_code", "BILLING_AUTH_REQUIRED"),
+            getattr(exc, "http_status", 403),
+        ) from exc
+
+    all_principals: set[str] = set()
+    for prod in (SaaSProduct.SHOP, SaaSProduct.STUDIO):
+        try:
+            all_principals.update(_trusted_principals(prod, env))
+        except SaaSBillingAuthorizationError:
+            pass
+    if not all_principals:
+        raise SaaSBillingAuthorizationError("BILLING_PRODUCT_PRINCIPALS_NOT_CONFIGURED", 503)
+    principal = str(getattr(auth_context, "verified_actor_principal", "")).strip()
+    if not principal or principal not in all_principals:
         raise SaaSBillingAuthorizationError("BILLING_PRODUCT_PRINCIPAL_FORBIDDEN", 403)
 
     return auth_context

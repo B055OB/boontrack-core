@@ -40,6 +40,9 @@ GENERIC_TOKEN_REGEX = re.compile(r"\b(tok_|sbp_|whsec_)[a-zA-Z0-9_-]{8,}\b")
 # NIK: 16 digits
 NIK_REGEX = re.compile(r"\b\d{16}\b")
 
+# EMVCo QRIS payload string (starts with 000201010211 or 000201010212 and >= 24 chars)
+EMVCO_QR_REGEX = re.compile(r"\b00020101021[12][A-Za-z0-9.=:/_+\- ]{12,}")
+
 
 def mask_phone(match: re.Match) -> str:
     val = match.group(0)
@@ -99,6 +102,8 @@ def mask_pii_string(text: str) -> str:
     text = PHONE_REGEX.sub(mask_phone, text)
     # 6. Mask emails
     text = EMAIL_REGEX.sub(mask_email, text)
+    # 7. Mask EMVCo QRIS strings
+    text = EMVCO_QR_REGEX.sub("[REDACTED_QR_STRING]", text)
 
     return text
 
@@ -113,6 +118,8 @@ def sanitize_pii_recursive(data: Any) -> Any:
             k_lower = k_str.lower()
             if any(s in k_lower for s in ("secret", "token", "password", "api_key", "authorization", "credential")):
                 sanitized[k_str] = "[REDACTED_SECRET]"
+            elif k_lower in ("qr_string", "qris_string"):
+                sanitized[k_str] = "[REDACTED_QR_STRING]"
             elif any(s in k_lower for s in ("nik", "ktp")):
                 sanitized[k_str] = "[REDACTED_PII]"
             else:

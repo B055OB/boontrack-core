@@ -128,6 +128,8 @@ class XenditAdapter(PaymentAdapter):
                 "amount": int(request.amount),
                 "callback_url": resolved_callback,
             }
+            if meta.get("expires_at"):
+                payload["expires_at"] = str(meta["expires_at"])
 
             logger.info(f"[XENDIT_ADAPTER] Creating Dynamic QRIS for order '{request.order_id}' amount={request.amount}")
             async with httpx.AsyncClient(timeout=30.0) as client:

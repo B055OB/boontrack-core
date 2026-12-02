@@ -6,13 +6,28 @@ write ledger entries, activate entitlements, or fulfill products.
 """
 from __future__ import annotations
 
+from datetime import datetime, timedelta, timezone
+import hashlib
 import hmac
+import logging
 import os
 from dataclasses import dataclass
 from typing import Any, Mapping
 
 from app.services.payment.base import TransactionRequest
 from app.services.payment.gateway_xendit import XenditAdapter
+
+logger = logging.getLogger("SAAS_BILLING_XENDIT")
+DEFAULT_QRIS_EXPIRY_SECONDS = 900
+
+
+def redact_qr_string(qr_string: str | None) -> str:
+    """Redact raw EMVCo qr_string for safe logging; never log plaintext QR payload."""
+    clean = str(qr_string or "").strip()
+    if not clean:
+        return "[EMPTY]"
+    digest = hashlib.sha256(clean.encode("utf-8")).hexdigest()[:12]
+    return f"[REDACTED_QR:sha256={digest}:len={len(clean)}]"
 
 
 class SaaSXenditProfileError(RuntimeError):
@@ -129,33 +144,68 @@ class SaaSXenditProvider:
             "status": result.status,
         }
 
-    async def create_dynamic_qris(self, *, purchase_reference: str, amount_idr: int, description: str) -> dict[str, Any]:
+    async def create_dynamic_qris(
+        self,
+        *,
+        purchase_reference: str,
+        amount_idr: int,
+        description: str,
+        expires_at: str | None = None,
+    ) -> dict[str, Any]:
         if not purchase_reference.strip() or isinstance(amount_idr, bool) or amount_idr <= 0:
             raise ValueError("BILLING_PROVIDER_REQUEST_INVALID")
+        resolved_expires_at = (
+            str(expires_at).strip()
+            if expires_at is not None and str(expires_at).strip()
+            else (datetime.now(timezone.utc) + timedelta(seconds=DEFAULT_QRIS_EXPIRY_SECONDS)).isoformat()
+        )
         result = await self.adapter.create_transaction(
             TransactionRequest(
-                order_id=purchase_reference, amount=amount_idr,
-                customer_name="BoonTrack SaaS", customer_phone="", customer_email=None,
-                description=description, payment_method="DYNAMIC_QRIS",
+                order_id=purchase_reference,
+                amount=amount_idr,
+                customer_name="BoonTrack SaaS",
+                customer_phone="",
+                customer_email=None,
+                description=description,
+                payment_method="DYNAMIC_QRIS",
                 metadata={
                     "billing_domain": "BOONTRACK_SAAS",
                     "credential_profile_id": self.profile.profile_id,
                     "provider_business_id": self.profile.business_id,
                     "callback_url": self.profile.webhook_url,
+                    "expires_at": resolved_expires_at,
                 },
             )
         )
         raw = result.raw_response or {}
         provider_reference = str(raw.get("external_id") or raw.get("reference_id") or "").strip()
         currency = str(raw.get("currency") or "IDR").strip().upper()
-        if (result.amount != amount_idr or not result.transaction_id or not result.qr_string
-                or provider_reference != purchase_reference or currency != "IDR"):
+        if (
+            result.amount != amount_idr
+            or not result.transaction_id
+            or not result.qr_string
+            or provider_reference != purchase_reference
+            or currency != "IDR"
+        ):
             raise SaaSXenditProfileError("BILLING_PROVIDER_RESPONSE_MISMATCH")
+        provider_expires_at = str(raw.get("expires_at") or raw.get("expired_at") or resolved_expires_at).strip()
+        logger.info(
+            "[SAAS_XENDIT] Dynamic QRIS issued purchase=%s amount=%s qr=%s expires_at=%s",
+            purchase_reference,
+            result.amount,
+            redact_qr_string(result.qr_string),
+            provider_expires_at,
+        )
+        # qr_string is display-only and must never be treated as settlement proof.
         return {
-            "provider": "XENDIT", "environment": "sandbox",
-            "profile_id": self.profile.profile_id, "provider_qr_id": result.transaction_id,
-            "qr_string": result.qr_string, "qr_image_url": result.qr_image_url,
-            "amount_idr": result.amount, "status": result.status,
+            "provider": "XENDIT",
+            "environment": "sandbox",
+            "profile_id": self.profile.profile_id,
+            "provider_qr_id": result.transaction_id,
+            "qr_string": result.qr_string,
+            "expires_at": provider_expires_at,
+            "amount_idr": result.amount,
+            "status": result.status,
         }
     def verify_callback_token(self, supplied_token: str) -> bool:
         token = str(supplied_token or "").strip()
