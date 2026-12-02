@@ -857,7 +857,7 @@ class TrustedSettlementVerificationBoundary:
                 db_conn_factory,
                 "duitku_s2s_lease_claim",
             )
-            if hasattr(conn, "autocommit"):
+            if getattr(conn, "autocommit", False):
                 conn.autocommit = False
             cur = conn.cursor()
             cur.execute(
@@ -1052,7 +1052,7 @@ class TrustedSettlementVerificationBoundary:
                     db_conn_factory,
                     "duitku_s2s_lease_error",
                 )
-                if hasattr(err_conn, "autocommit"):
+                if getattr(err_conn, "autocommit", False):
                     err_conn.autocommit = False
                 err_cur = err_conn.cursor()
                 err_cur.execute(
@@ -1099,7 +1099,7 @@ class TrustedSettlementVerificationBoundary:
                 db_conn_factory,
                 "duitku_s2s_lease_finalize",
             )
-            if hasattr(fin_conn, "autocommit"):
+            if getattr(fin_conn, "autocommit", False):
                 fin_conn.autocommit = False
             fin_cur = fin_conn.cursor()
             finish_utc = datetime.now(timezone.utc)
@@ -1891,7 +1891,7 @@ def commit_verified_settlement_transaction(
         )
         if conn is None:
             raise RuntimeError("db_conn_factory returned None")
-        if hasattr(conn, "autocommit"):
+        if getattr(conn, "autocommit", False):
             conn.autocommit = False
     except SettlementProvenanceError:
         raise

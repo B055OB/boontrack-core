@@ -164,6 +164,8 @@ def get_tenant_db_connection(tenant_id: str):
     clean_tenant = str(tenant_id).strip()
     conn = get_db_connection()
     try:
+        if getattr(conn, "autocommit", False):
+            conn.autocommit = False
         with conn.cursor() as cur:
             cur.execute("SET LOCAL ROLE bt_app_runtime;")
             cur.execute("SELECT set_config('app.current_tenant_id', %s, true);", (clean_tenant,))
@@ -236,6 +238,8 @@ def get_worker_db_connection(worker_name: str, elevated: bool = False):
     """
     conn = get_db_connection()
     try:
+        if getattr(conn, "autocommit", False):
+            conn.autocommit = False
         with conn.cursor() as cur:
             if elevated:
                 cur.execute("SET LOCAL ROLE service_role;")
