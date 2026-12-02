@@ -501,14 +501,18 @@ def test_gate_d_3_settlement_and_outbox_activation_under_service_role_without_st
         canonical_tenant_id=TENANT_A_UUID,
     )
 
-    # Mark any prior SAAS_PAYMENT_INTENT_CREATE_REQUESTED outbox row from create_purchase as delivered
-    # (just as bind_dynamic_qris_result / outbox step does in live route/worker flow)
+    # Mark prior SAAS_PAYMENT_INTENT_CREATE_REQUESTED outbox rows (from GD1/GD2/GD3) as delivered
+    # before asserting SAAS_ENTITLEMENTS_ACTIVATE_REQUESTED outbox processing in GD3.
     admin_conn = psycopg2.connect(admin_dsn)
     try:
         with admin_conn.cursor() as cur:
             cur.execute(
-                "UPDATE public.payment_outbox_events SET status='DELIVERED', delivery_status='DELIVERED' WHERE event_id = %s;",
-                (f"saas-payment-intent:{purchase_id}",),
+                """
+                UPDATE public.payment_outbox_events
+                SET status = 'DELIVERED', delivery_status = 'DELIVERED'
+                WHERE event_type = 'SAAS_PAYMENT_INTENT_CREATE_REQUESTED'
+                  AND delivery_status = 'PENDING';
+                """
             )
         admin_conn.commit()
     finally:
