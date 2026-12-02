@@ -436,168 +436,167 @@ class SaaSBillingRepository:
                     raise SaaSBillingRepositoryError("BILLING_DATABASE_UNAVAILABLE", 503)
                 with conn.cursor() as cur:
                     cur.execute("SELECT pg_advisory_xact_lock(hashtext(%s));", (idem,))
-                cur.execute(
-                    """
-                    SELECT p.id, p.canonical_tenant_id, p.product, p.request_reference,
-                           p.request_fingerprint, p.payment_intent_id, p.payment_status,
-                           p.provider_invoice_id, p.expires_at, p.total_idr, p.currency,
-                           pi.qr_string, pi.status
-                    FROM public.saas_billing_purchases p
-                    LEFT JOIN public.payment_intents pi ON pi.id = p.payment_intent_id
-                    WHERE p.idempotency_key = %s
-                    FOR UPDATE OF p;
-                    """,
-                    (idem,),
-                )
-                existing = self._row_dict(
-                    cur.fetchone(),
-                    (
-                        "id",
-                        "canonical_tenant_id",
-                        "product",
-                        "request_reference",
-                        "request_fingerprint",
-                        "payment_intent_id",
-                        "payment_status",
-                        "provider_invoice_id",
-                        "expires_at",
-                        "total_idr",
-                        "currency",
-                        "qr_string",
-                        "intent_status",
-                    ),
-                )
-                if existing:
-                    if (
-                        str(existing["canonical_tenant_id"]) != tenant_id
-                        or existing["product"] != product.value
-                        or existing["request_reference"] != reference
-                        or existing["request_fingerprint"] != fingerprint
-                    ):
-                        raise SaaSBillingIdempotencyConflict("BILLING_IDEMPOTENCY_CONFLICT")
-                    conn.commit()
-                    return {**existing, "reused": True}
+                    cur.execute(
+                        """
+                        SELECT p.id, p.canonical_tenant_id, p.product, p.request_reference,
+                               p.request_fingerprint, p.payment_intent_id, p.payment_status,
+                               p.provider_invoice_id, p.expires_at, p.total_idr, p.currency,
+                               pi.qr_string, pi.status
+                        FROM public.saas_billing_purchases p
+                        LEFT JOIN public.payment_intents pi ON pi.id = p.payment_intent_id
+                        WHERE p.idempotency_key = %s
+                        FOR UPDATE OF p;
+                        """,
+                        (idem,),
+                    )
+                    existing = self._row_dict(
+                        cur.fetchone(),
+                        (
+                            "id",
+                            "canonical_tenant_id",
+                            "product",
+                            "request_reference",
+                            "request_fingerprint",
+                            "payment_intent_id",
+                            "payment_status",
+                            "provider_invoice_id",
+                            "expires_at",
+                            "total_idr",
+                            "currency",
+                            "qr_string",
+                            "intent_status",
+                        ),
+                    )
+                    if existing:
+                        if (
+                            str(existing["canonical_tenant_id"]) != tenant_id
+                            or existing["product"] != product.value
+                            or existing["request_reference"] != reference
+                            or existing["request_fingerprint"] != fingerprint
+                        ):
+                            raise SaaSBillingIdempotencyConflict("BILLING_IDEMPOTENCY_CONFLICT")
+                        return {**existing, "reused": True}
 
-                cur.execute(
-                    "SELECT id FROM public.tenants WHERE id = %s FOR SHARE;",
-                    (tenant_id,),
-                )
-                if not cur.fetchone():
-                    raise SaaSBillingRepositoryError("BILLING_CANONICAL_TENANT_NOT_FOUND", 404)
+                    cur.execute(
+                        "SELECT id FROM public.tenants WHERE id = %s FOR SHARE;",
+                        (tenant_id,),
+                    )
+                    if not cur.fetchone():
+                        raise SaaSBillingRepositoryError("BILLING_CANONICAL_TENANT_NOT_FOUND", 404)
 
-                # Enforce max_per_account (e.g. SHOP-ADDON-RESELLER-50-M30 max 1/account)
-                for line in quote.lines:
-                    entry = get_catalog_entry(product, line.sku)
-                    if entry.max_per_account is not None:
-                        cur.execute(
-                            """
-                            SELECT COUNT(*)
-                            FROM public.saas_billing_entitlement_events
-                            WHERE canonical_tenant_id = %s
-                              AND product = %s
-                              AND sku = %s
-                              AND event_status = 'ACTIVATED'
-                              AND (valid_until IS NULL OR valid_until > NOW());
-                            """,
-                            (tenant_id, product.value, line.sku),
+                    # Enforce max_per_account (e.g. SHOP-ADDON-RESELLER-50-M30 max 1/account)
+                    for line in quote.lines:
+                        entry = get_catalog_entry(product, line.sku)
+                        if entry.max_per_account is not None:
+                            cur.execute(
+                                """
+                                SELECT COUNT(*)
+                                FROM public.saas_billing_entitlement_events
+                                WHERE canonical_tenant_id = %s
+                                  AND product = %s
+                                  AND sku = %s
+                                  AND event_status = 'ACTIVATED'
+                                  AND (valid_until IS NULL OR valid_until > NOW());
+                                """,
+                                (tenant_id, product.value, line.sku),
+                            )
+                            active_count = int((cur.fetchone() or [0])[0] or 0)
+                            if active_count >= entry.max_per_account:
+                                raise SaaSBillingRepositoryError("BILLING_SKU_MAX_PER_ACCOUNT_EXCEEDED", 409)
+
+                    cur.execute(
+                        """
+                        INSERT INTO public.payment_intents (
+                            tenant_id, order_id, amount, unique_code, total_amount,
+                            status, idempotency_key, request_fingerprint, initiation_state
+                        ) VALUES (%s, %s, %s, 0, %s, 'PENDING', %s, %s, 'INITIATING')
+                        RETURNING id;
+                        """,
+                        (tenant_id, reference, quote.subtotal_idr, quote.total_idr, idem, fingerprint),
+                    )
+                    payment_row = cur.fetchone()
+                    if not payment_row:
+                        raise SaaSBillingRepositoryError("BILLING_PAYMENT_INTENT_CREATE_FAILED", 503)
+                    payment_intent_id = str(payment_row[0])
+
+                    cur.execute(
+                        """
+                        INSERT INTO public.saas_billing_purchases (
+                            canonical_tenant_id, product, request_reference, quote_id,
+                            catalog_version, request_fingerprint, idempotency_key,
+                            line_items, subtotal_idr, tax_policy_id, tax_amount_idr,
+                            total_idr, payment_status, payment_intent_id, provider,
+                            provider_environment, credential_profile_id
+                        ) VALUES (
+                            %s, %s, %s, %s, %s, %s, %s, %s::jsonb, %s, %s, %s,
+                            %s, 'INITIATING', %s, 'XENDIT', 'sandbox', %s
                         )
-                        active_count = int((cur.fetchone() or [0])[0] or 0)
-                        if active_count >= entry.max_per_account:
-                            raise SaaSBillingRepositoryError("BILLING_SKU_MAX_PER_ACCOUNT_EXCEEDED", 409)
-
-                cur.execute(
-                    """
-                    INSERT INTO public.payment_intents (
-                        tenant_id, order_id, amount, unique_code, total_amount,
-                        status, idempotency_key, request_fingerprint, initiation_state
-                    ) VALUES (%s, %s, %s, 0, %s, 'PENDING', %s, %s, 'INITIATING')
-                    RETURNING id;
-                    """,
-                    (tenant_id, reference, quote.subtotal_idr, quote.total_idr, idem, fingerprint),
-                )
-                payment_row = cur.fetchone()
-                if not payment_row:
-                    raise SaaSBillingRepositoryError("BILLING_PAYMENT_INTENT_CREATE_FAILED", 503)
-                payment_intent_id = str(payment_row[0])
-
-                cur.execute(
-                    """
-                    INSERT INTO public.saas_billing_purchases (
-                        canonical_tenant_id, product, request_reference, quote_id,
-                        catalog_version, request_fingerprint, idempotency_key,
-                        line_items, subtotal_idr, tax_policy_id, tax_amount_idr,
-                        total_idr, payment_status, payment_intent_id, provider,
-                        provider_environment, credential_profile_id
-                    ) VALUES (
-                        %s, %s, %s, %s, %s, %s, %s, %s::jsonb, %s, %s, %s,
-                        %s, 'INITIATING', %s, 'XENDIT', 'sandbox', %s
+                        RETURNING id, payment_status, created_at;
+                        """,
+                        (
+                            tenant_id,
+                            product.value,
+                            reference,
+                            quote.quote_id,
+                            quote.catalog_version,
+                            fingerprint,
+                            idem,
+                            json.dumps(line_items, separators=(",", ":")),
+                            quote.subtotal_idr,
+                            policy_id,
+                            int(quote.tax_amount_idr or 0),
+                            int(quote.total_idr),
+                            payment_intent_id,
+                            profile_id,
+                        ),
                     )
-                    RETURNING id, payment_status, created_at;
-                    """,
-                    (
-                        tenant_id,
-                        product.value,
-                        reference,
-                        quote.quote_id,
-                        quote.catalog_version,
-                        fingerprint,
-                        idem,
-                        json.dumps(line_items, separators=(",", ":")),
-                        quote.subtotal_idr,
-                        policy_id,
-                        int(quote.tax_amount_idr or 0),
-                        int(quote.total_idr),
-                        payment_intent_id,
-                        profile_id,
-                    ),
-                )
-                purchase = cur.fetchone()
-                if not purchase:
-                    raise SaaSBillingRepositoryError("BILLING_PURCHASE_CREATE_FAILED", 503)
-                purchase_id = str(purchase[0])
-                outbox_payload = {
-                    "purchase_id": purchase_id,
-                    "payment_intent_id": payment_intent_id,
-                    "product": product.value,
-                    "credential_profile_id": profile_id,
-                    "provider_environment": "sandbox",
-                    "payment_method": "DYNAMIC_QRIS",
-                }
-                cur.execute(
-                    """
-                    INSERT INTO public.payment_outbox_events (
-                        event_id, aggregate_id, event_type, payload,
-                        canonical_tenant_id, order_id, payment_intent_id,
-                        provider, idempotency_key, status, delivery_status
-                    ) VALUES (
-                        %s, %s, 'SAAS_PAYMENT_INTENT_CREATE_REQUESTED', %s::jsonb,
-                        %s, %s, %s, 'XENDIT', %s, 'PENDING', 'PENDING'
+                    purchase = cur.fetchone()
+                    if not purchase:
+                        raise SaaSBillingRepositoryError("BILLING_PURCHASE_CREATE_FAILED", 503)
+                    purchase_id = str(purchase[0])
+                    outbox_payload = {
+                        "purchase_id": purchase_id,
+                        "payment_intent_id": payment_intent_id,
+                        "product": product.value,
+                        "credential_profile_id": profile_id,
+                        "provider_environment": "sandbox",
+                        "payment_method": "DYNAMIC_QRIS",
+                    }
+                    cur.execute(
+                        """
+                        INSERT INTO public.payment_outbox_events (
+                            event_id, aggregate_id, event_type, payload,
+                            canonical_tenant_id, order_id, payment_intent_id,
+                            provider, idempotency_key, status, delivery_status
+                        ) VALUES (
+                            %s, %s, 'SAAS_PAYMENT_INTENT_CREATE_REQUESTED', %s::jsonb,
+                            %s, %s, %s, 'XENDIT', %s, 'PENDING', 'PENDING'
+                        )
+                        ON CONFLICT (idempotency_key) DO NOTHING;
+                        """,
+                        (
+                            "saas-payment-intent:" + purchase_id,
+                            purchase_id,
+                            json.dumps(outbox_payload, separators=(",", ":")),
+                            tenant_id,
+                            reference,
+                            payment_intent_id,
+                            "saas-intent:" + idem,
+                        ),
                     )
-                    ON CONFLICT (idempotency_key) DO NOTHING;
-                    """,
-                    (
-                        "saas-payment-intent:" + purchase_id,
-                        purchase_id,
-                        json.dumps(outbox_payload, separators=(",", ":")),
-                        tenant_id,
-                        reference,
-                        payment_intent_id,
-                        "saas-intent:" + idem,
-                    ),
-                )
-                return {
-                    "id": purchase_id,
-                    "purchase_id": purchase_id,
-                    "canonical_tenant_id": tenant_id,
-                    "product": product.value,
-                    "request_reference": reference,
-                    "payment_intent_id": payment_intent_id,
-                    "payment_status": purchase[1],
-                    "total_idr": int(quote.total_idr),
-                    "currency": quote.currency,
-                    "created_at": purchase[2],
-                    "reused": False,
-                }
+                    return {
+                        "id": purchase_id,
+                        "purchase_id": purchase_id,
+                        "canonical_tenant_id": tenant_id,
+                        "product": product.value,
+                        "request_reference": reference,
+                        "payment_intent_id": payment_intent_id,
+                        "payment_status": purchase[1],
+                        "total_idr": int(quote.total_idr),
+                        "currency": quote.currency,
+                        "created_at": purchase[2],
+                        "reused": False,
+                    }
         except SaaSBillingRepositoryError:
             raise
         except Exception as exc:

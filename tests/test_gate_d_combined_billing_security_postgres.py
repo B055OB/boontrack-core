@@ -206,7 +206,7 @@ def gate_d_pg_env() -> Generator[dict[str, Any], None, None]:
                     (%s::uuid, 'Shabu Ajhi Legacy', 'shabu-ajhi', true),
                     (%s::uuid, 'Little Bite Feeding', 'littlebitefeeding', true),
                     (%s::uuid, 'Buzzer UKM Legacy', 'buzzerukm', true)
-                ON CONFLICT (id) DO NOTHING;
+                ON CONFLICT DO NOTHING;
                 """,
                 (
                     TENANT_A_UUID, TENANT_A_SLUG,
@@ -214,6 +214,9 @@ def gate_d_pg_env() -> Generator[dict[str, Any], None, None]:
                     LEGACY_SHABU_UUID, LEGACY_LITTLE_UUID, LEGACY_BUZZER_UUID,
                 ),
             )
+            cur.execute("SELECT id::text FROM public.tenants WHERE slug = 'shabu-ajhi' LIMIT 1;")
+            shabu_row = cur.fetchone()
+            assert shabu_row is not None
             cur.execute(
                 """
                 INSERT INTO public.tenant_entitlements (tenant_id, credits_balance, plan_tier, updated_at)
