@@ -67,6 +67,10 @@ NOINHERIT_PROBE_USER = "bt_test_noinherit_probe"
 NOINHERIT_PROBE_PASS = "NoInheritProbe!2026"
 UNPRIVILEGED_USER = "bt_test_unprivileged_probe"
 UNPRIVILEGED_PASS = "UnprivProbe!2026"
+ANON_PROBE_USER = "bt_test_anon_probe"
+ANON_PROBE_PASS = "AnonProbe!2026"
+AUTH_PROBE_USER = "bt_test_auth_probe"
+AUTH_PROBE_PASS = "AuthProbe!2026"
 
 # 038 + 039 compatible SaaS billing DDL applied before 040 + 041 in disposable PG
 SAAS_BILLING_038_039_COMPAT_DDL = """
@@ -465,9 +469,25 @@ def hardened_pg_env() -> Generator[dict[str, Any], None, None]:
                         CREATE ROLE {UNPRIVILEGED_USER} LOGIN PASSWORD '{UNPRIVILEGED_PASS}'
                             NOSUPERUSER NOBYPASSRLS NOCREATEDB NOCREATEROLE NOINHERIT;
                     END IF;
+                    IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = '{ANON_PROBE_USER}') THEN
+                        CREATE ROLE {ANON_PROBE_USER} LOGIN PASSWORD '{ANON_PROBE_PASS}'
+                            NOSUPERUSER NOBYPASSRLS NOCREATEDB NOCREATEROLE NOINHERIT;
+                    ELSE
+                        ALTER ROLE {ANON_PROBE_USER} LOGIN PASSWORD '{ANON_PROBE_PASS}'
+                            NOSUPERUSER NOBYPASSRLS NOCREATEDB NOCREATEROLE NOINHERIT;
+                    END IF;
+                    IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = '{AUTH_PROBE_USER}') THEN
+                        CREATE ROLE {AUTH_PROBE_USER} LOGIN PASSWORD '{AUTH_PROBE_PASS}'
+                            NOSUPERUSER NOBYPASSRLS NOCREATEDB NOCREATEROLE NOINHERIT;
+                    ELSE
+                        ALTER ROLE {AUTH_PROBE_USER} LOGIN PASSWORD '{AUTH_PROBE_PASS}'
+                            NOSUPERUSER NOBYPASSRLS NOCREATEDB NOCREATEROLE NOINHERIT;
+                    END IF;
                 END
                 $$;
                 GRANT bt_app_runtime TO {NOINHERIT_PROBE_USER};
+                GRANT anon TO {ANON_PROBE_USER};
+                GRANT authenticated TO {AUTH_PROBE_USER};
                 """
             )
 
@@ -583,6 +603,8 @@ def hardened_pg_env() -> Generator[dict[str, Any], None, None]:
             "dsn": target_dsn,
             "noinherit_dsn": _with_credentials(target_dsn, NOINHERIT_PROBE_USER, NOINHERIT_PROBE_PASS),
             "unpriv_dsn": _with_credentials(target_dsn, UNPRIVILEGED_USER, UNPRIVILEGED_PASS),
+            "anon_dsn": _with_credentials(target_dsn, ANON_PROBE_USER, ANON_PROBE_PASS),
+            "auth_dsn": _with_credentials(target_dsn, AUTH_PROBE_USER, AUTH_PROBE_PASS),
             "pi_a": pi_a,
             "pi_b": pi_b,
             "pur_a": pur_a,
@@ -1003,13 +1025,15 @@ def test_ccc_5_bt_replay_cleanup_least_privilege(hardened_pg_env: dict[str, Any]
             )
         conn.commit()
 
-        # Cannot delete fresh row
-        with pytest.raises(psycopg2.Error) as exc_fresh:
-            with conn.cursor() as cur:
-                cur.execute("SET LOCAL ROLE bt_replay_cleanup;")
-                cur.execute("DELETE FROM public.payment_hmac_replay_nonces WHERE nonce = 'nonce-fresh';")
-        assert exc_fresh.value.pgcode == "42501"
-        conn.rollback()
+        # Cannot delete fresh row: RLS policy USING (expires_at < NOW() - INTERVAL '90 days')
+        # excludes fresh rows, so 0 rows are affected and nonce-fresh remains intact.
+        with conn.cursor() as cur:
+            cur.execute("SET LOCAL ROLE bt_replay_cleanup;")
+            cur.execute("DELETE FROM public.payment_hmac_replay_nonces WHERE nonce = 'nonce-fresh';")
+            assert cur.rowcount == 0
+            cur.execute("SELECT COUNT(*) FROM public.payment_hmac_replay_nonces WHERE nonce = 'nonce-fresh';")
+            assert cur.fetchone()[0] == 1
+        conn.commit()
 
         # Can purge >90d row via purge_expired_payment_replay_nonces and write audit log
         with conn.cursor() as cur:
@@ -1062,17 +1086,25 @@ def test_ccc_6_no_unauthorized_role_escalation_and_catalog_audit(hardened_pg_env
     finally:
         unpriv_conn.close()
 
-    # 6b. anon & authenticated cannot escalate & have zero membership in privileged roles
-    admin_conn = psycopg2.connect(hardened_pg_env["dsn"])
-    try:
-        for low_role in ("anon", "authenticated"):
+    # 6b. anon & authenticated (non-superuser sessions) cannot escalate & have zero membership in privileged roles
+    for low_role, low_dsn in (
+        ("anon", hardened_pg_env["anon_dsn"]),
+        ("authenticated", hardened_pg_env["auth_dsn"]),
+    ):
+        low_conn = psycopg2.connect(low_dsn)
+        try:
             for target_role in ("bt_app_runtime", "service_role", "bt_replay_cleanup"):
                 with pytest.raises(psycopg2.Error) as exc_low:
-                    with admin_conn.cursor() as cur:
+                    with low_conn.cursor() as cur:
                         cur.execute(f"SET LOCAL ROLE {low_role};")
                         cur.execute(f"SET LOCAL ROLE {target_role};")
                 assert exc_low.value.pgcode == "42501"
-                admin_conn.rollback()
+                low_conn.rollback()
+        finally:
+            low_conn.close()
+
+    admin_conn = psycopg2.connect(hardened_pg_env["dsn"])
+    try:
 
         with admin_conn.cursor() as cur:
             # Verify zero membership of anon / authenticated in bt_app_runtime, service_role, bt_replay_cleanup
