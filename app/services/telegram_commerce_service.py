@@ -760,6 +760,15 @@ async def handle_telegram_update(
 # NODE 3 & 4 HELPER FUNCTIONS (CTWA BATCH 1)
 # =============================================================================
 
+def _apply_tenant_guc(cur: Any, tenant_id: str) -> str:
+    """Validate and bind transaction-local tenant GUC using parameterized set_config."""
+    clean_tenant = str(tenant_id or "").strip()
+    if not clean_tenant:
+        raise ValueError("tenant_id is mandatory for tenant GUC configuration.")
+    cur.execute("SELECT set_config('app.current_tenant_id', %s, true);", (clean_tenant,))
+    return clean_tenant
+
+
 async def handle_chat_member_joined(
     joined_link: Optional[str],
     user_id: Union[int, str],
@@ -776,59 +785,63 @@ async def handle_chat_member_joined(
     updated = False
     try:
         from app.core.database import get_db_connection
-        conn = get_db_connection()
-        with conn.cursor() as cur:
-            cur.execute(f"SET LOCAL app.current_tenant_id = '{tenant_id}';")
-            if joined_link:
+        conn = None
+        try:
+            conn = get_db_connection()
+            with conn.cursor() as cur:
+                clean_tenant = _apply_tenant_guc(cur, tenant_id)
+                if joined_link:
+                    cur.execute(
+                        """
+                        UPDATE public.telegram_single_use_tokens
+                        SET claimed = TRUE, claimed_at = NOW(), claimed_by = %s
+                        WHERE (invite_link = %s OR token = %s) AND claimed = FALSE;
+                        """,
+                        (str(user_id), joined_link, joined_link)
+                    )
+                    if cur.rowcount > 0:
+                        updated = True
+
+                # Catat audit trail ke public.audit_logs
                 cur.execute(
                     """
-                    UPDATE public.telegram_single_use_tokens
-                    SET claimed = TRUE, claimed_at = NOW(), claimed_by = %s
-                    WHERE (invite_link = %s OR token = %s) AND claimed = FALSE;
+                    INSERT INTO public.audit_logs (
+                        tenant_id, actor_id, action, resource_type, resource_id, metadata
+                    ) VALUES (
+                        %s, %s, 'TELEGRAM_INVITE_CLAIMED', 'telegram_invite', %s, %s::jsonb
+                    );
                     """,
-                    (str(user_id), joined_link, joined_link)
-                )
-                if cur.rowcount > 0:
-                    updated = True
-
-            # Catat audit trail ke public.audit_logs
-            cur.execute(
-                """
-                INSERT INTO public.audit_logs (
-                    tenant_id, actor_id, action, resource_type, resource_id, metadata
-                ) VALUES (
-                    %s, %s, 'TELEGRAM_INVITE_CLAIMED', 'telegram_invite', %s, %s::jsonb
-                );
-                """,
-                (
-                    tenant_id,
-                    str(user_id),
-                    str(joined_link),
-                    json.dumps({
-                        "invite_link": joined_link,
-                        "chat_id": str(chat_id),
-                        "user_name": user_name,
-                    })
-                )
-            )
-            conn.commit()
-
-            # Greeting via @onlineboostbot ke Supergroup jika tiket single-use terverifikasi
-            target_chat = chat_id or "-1004371114362"
-            if updated and target_chat and str(user_id) != "9988776655" and os.getenv("TESTING") != "1":
-                try:
-                    from app.core.channels.telegram import send_onlineboost_message
-                    welcome_text = (
-                        f"👋 *Selamat Datang di Supergroup Praktikum OnlineBoost Batch 1!*\n\n"
-                        f"Halo Kak {user_name}! Tiket akses single-use Anda telah terverifikasi secara resmi ✅.\n\n"
-                        f"Silakan perkenalkan diri dan pantau pengumuman kelas di grup ini ya Kak. Selamat bertumbuh bersama OnlineBoost! 🚀"
+                    (
+                        clean_tenant,
+                        str(user_id),
+                        str(joined_link),
+                        json.dumps({
+                            "invite_link": joined_link,
+                            "chat_id": str(chat_id),
+                            "user_name": user_name,
+                        })
                     )
-                    import asyncio
-                    asyncio.create_task(send_onlineboost_message(chat_id=target_chat, text=welcome_text))
-                    logger.info(f"[ChatMemberListener] Greeting scheduled for {user_name} in {target_chat} via @onlineboostbot")
-                except Exception as _greet_err:
-                    logger.debug(f"[ChatMemberListener] Greeting dispatch note: {_greet_err}")
-        conn.close()
+                )
+                conn.commit()
+        finally:
+            if conn is not None:
+                conn.close()
+
+        # Greeting via @onlineboostbot ke Supergroup jika tiket single-use terverifikasi
+        target_chat = chat_id or "-1004371114362"
+        if updated and target_chat and str(user_id) != "9988776655" and os.getenv("TESTING") != "1":
+            try:
+                from app.core.channels.telegram import send_onlineboost_message
+                welcome_text = (
+                    f"👋 *Selamat Datang di Supergroup Praktikum OnlineBoost Batch 1!*\n\n"
+                    f"Halo Kak {user_name}! Tiket akses single-use Anda telah terverifikasi secara resmi ✅.\n\n"
+                    f"Silakan perkenalkan diri dan pantau pengumuman kelas di grup ini ya Kak. Selamat bertumbuh bersama OnlineBoost! 🚀"
+                )
+                import asyncio
+                asyncio.create_task(send_onlineboost_message(chat_id=target_chat, text=welcome_text))
+                logger.info(f"[ChatMemberListener] Greeting scheduled for {user_name} in {target_chat} via @onlineboostbot")
+            except Exception as _greet_err:
+                logger.debug(f"[ChatMemberListener] Greeting dispatch note: {_greet_err}")
     except Exception as e:
         logger.warning(f"[ChatMemberListener] Error updating token / audit log: {e}")
 
@@ -858,20 +871,24 @@ async def handle_telegram_link_baru(
     token_row = None
     try:
         from app.core.database import get_db_connection
-        conn = get_db_connection()
-        with conn.cursor() as cur:
-            cur.execute(f"SET LOCAL app.current_tenant_id = '{tenant_id}';")
-            cur.execute(
-                """
-                SELECT token, order_id, invite_link, claimed, expires_at
-                FROM public.telegram_single_use_tokens
-                WHERE tenant_id = %s AND (claimed_by = %s OR token LIKE %s)
-                ORDER BY created_at DESC LIMIT 1;
-                """,
-                (tenant_id, str(user_id), f"%{user_id}%")
-            )
-            token_row = cur.fetchone()
-        conn.close()
+        conn = None
+        try:
+            conn = get_db_connection()
+            with conn.cursor() as cur:
+                clean_tenant = _apply_tenant_guc(cur, tenant_id)
+                cur.execute(
+                    """
+                    SELECT token, order_id, invite_link, claimed, expires_at
+                    FROM public.telegram_single_use_tokens
+                    WHERE tenant_id = %s AND (claimed_by = %s OR token LIKE %s)
+                    ORDER BY created_at DESC LIMIT 1;
+                    """,
+                    (clean_tenant, str(user_id), f"%{user_id}%")
+                )
+                token_row = cur.fetchone()
+        finally:
+            if conn is not None:
+                conn.close()
     except Exception as e:
         logger.debug(f"[LinkBaruFallback] DB query note: {e}")
 
@@ -888,23 +905,27 @@ async def handle_telegram_link_baru(
     # Catat ke database telegram_single_use_tokens
     try:
         from app.core.database import get_db_connection
-        conn = get_db_connection()
-        with conn.cursor() as cur:
-            cur.execute(f"SET LOCAL app.current_tenant_id = '{tenant_id}';")
-            cur.execute(
-                """
-                INSERT INTO public.telegram_single_use_tokens (
-                    token, order_id, invite_link, claimed, expires_at, created_at, tenant_id
-                ) VALUES (%s, %s, %s, FALSE, NOW() + INTERVAL '24 hours', NOW(), %s)
-                ON CONFLICT (token) DO UPDATE SET
-                    invite_link = EXCLUDED.invite_link,
-                    claimed = FALSE,
-                    expires_at = EXCLUDED.expires_at;
-                """,
-                (f"tok_{order_id}", order_id, new_link, tenant_id)
-            )
-            conn.commit()
-        conn.close()
+        conn = None
+        try:
+            conn = get_db_connection()
+            with conn.cursor() as cur:
+                clean_tenant = _apply_tenant_guc(cur, tenant_id)
+                cur.execute(
+                    """
+                    INSERT INTO public.telegram_single_use_tokens (
+                        token, order_id, invite_link, claimed, expires_at, created_at, tenant_id
+                    ) VALUES (%s, %s, %s, FALSE, NOW() + INTERVAL '24 hours', NOW(), %s)
+                    ON CONFLICT (token) DO UPDATE SET
+                        invite_link = EXCLUDED.invite_link,
+                        claimed = FALSE,
+                        expires_at = EXCLUDED.expires_at;
+                    """,
+                    (f"tok_{order_id}", order_id, new_link, clean_tenant)
+                )
+                conn.commit()
+        finally:
+            if conn is not None:
+                conn.close()
     except Exception as e:
         logger.debug(f"[LinkBaruFallback] DB save note: {e}")
 
