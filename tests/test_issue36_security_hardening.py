@@ -7,7 +7,8 @@ Covers:
    `telegram_commerce_service.py` use parameterized
    `SELECT set_config('app.current_tenant_id', %s, true);`, resist SQLi payloads,
    fail closed on empty `tenant_id`, and close DB connections cleanly.
-3. Structural verification of forward-only Migration 040 and its rollback script
+3. Structural & fail-closed static guard verification of forward-only
+   Migration 040 and its Emergency Break-Glass rollback script
    (REVIEW ONLY — NOT EXECUTED).
 """
 
@@ -54,6 +55,10 @@ def _is_dynamic_guc_sql(node: ast.AST) -> bool:
             return False
     combined = _extract_constant_str_parts(node).lower()
     return "set local" in combined and "app.current_tenant_id" in combined
+
+
+def _strip_sql_line_comments(sql: str) -> str:
+    return "\n".join(line for line in sql.splitlines() if not line.lstrip().startswith("--"))
 
 
 # =============================================================================
@@ -215,7 +220,7 @@ async def test_telegram_link_baru_parameterizes_tenant_guc_on_both_queries():
 
 
 # =============================================================================
-# 3. Migration 040 & Rollback Structural Verification (Review Only)
+# 3. Migration 040 Fail-Closed & Emergency Break-Glass Rollback Guards
 # =============================================================================
 
 def test_migration_040_and_rollback_structure_and_guards():
@@ -224,6 +229,7 @@ def test_migration_040_and_rollback_structure_and_guards():
 
     fwd = MIGRATION_040_PATH.read_text(encoding="utf-8")
     rb = MIGRATION_040_ROLLBACK_PATH.read_text(encoding="utf-8")
+    fwd_exec = _strip_sql_line_comments(fwd)
 
     # Review-only boundary markers and transaction wrappers
     for sql in (fwd, rb):
@@ -238,14 +244,14 @@ def test_migration_040_and_rollback_structure_and_guards():
         "payment_hmac_replay_nonces",
         "payment_hmac_replay_cleanup_audit_log",
     ):
-        assert tbl in fwd
-    assert "ENABLE ROW LEVEL SECURITY" in fwd
-    assert "FORCE ROW LEVEL SECURITY" in fwd
-    assert "REVOKE ALL PRIVILEGES ON TABLE public.%I FROM PUBLIC" in fwd
-    assert "REVOKE ALL PRIVILEGES ON TABLE public.%I FROM anon" in fwd
-    assert "REVOKE ALL PRIVILEGES ON TABLE public.%I FROM authenticated" in fwd
+        assert tbl in fwd_exec
+    assert "ENABLE ROW LEVEL SECURITY" in fwd_exec
+    assert "FORCE ROW LEVEL SECURITY" in fwd_exec
+    assert "REVOKE ALL PRIVILEGES ON TABLE public.%I FROM PUBLIC" in fwd_exec
+    assert "REVOKE ALL PRIVILEGES ON TABLE public.%I FROM anon" in fwd_exec
+    assert "REVOKE ALL PRIVILEGES ON TABLE public.%I FROM authenticated" in fwd_exec
 
-    # 2. All 6 saas_billing_* tables covered, authenticated/anon/PUBLIC revoked, GUC policies dropped, bt_app_runtime granted & policied
+    # 2. All 6 saas_billing_* tables covered & authenticated/anon/PUBLIC revoked
     for sb_tbl in (
         "saas_billing_purchases",
         "saas_billing_webhook_events",
@@ -254,26 +260,82 @@ def test_migration_040_and_rollback_structure_and_guards():
         "saas_billing_quotes",
         "saas_billing_commissions",
     ):
-        assert sb_tbl in fwd
+        assert sb_tbl in fwd_exec
         assert sb_tbl in rb
 
-    assert "REVOKE SELECT, INSERT, UPDATE, DELETE, TRUNCATE ON TABLE public.%I FROM authenticated" in fwd
-    assert "REVOKE SELECT, INSERT, UPDATE, DELETE, TRUNCATE ON TABLE public.%I FROM anon" in fwd
-    assert "REVOKE SELECT, INSERT, UPDATE, DELETE, TRUNCATE ON TABLE public.%I FROM PUBLIC" in fwd
-    assert "app.current_tenant_id" in fwd
-    assert "bt_app_runtime" in fwd
-    assert "service_role" in fwd
-    assert "bt_app_runtime_select_saas_billing_ledger_entries" in fwd
-    assert "bt_app_runtime_insert_saas_billing_ledger_entries" in fwd
+    assert "REVOKE SELECT, INSERT, UPDATE, DELETE, TRUNCATE ON TABLE public.%I FROM authenticated" in fwd_exec
+    assert "REVOKE SELECT, INSERT, UPDATE, DELETE, TRUNCATE ON TABLE public.%I FROM anon" in fwd_exec
+    assert "REVOKE SELECT, INSERT, UPDATE, DELETE, TRUNCATE ON TABLE public.%I FROM PUBLIC" in fwd_exec
 
     # 3. Helper function EXECUTE locks
-    assert "REVOKE EXECUTE ON FUNCTION public.current_app_tenant_uuid() FROM anon" in fwd
-    assert "REVOKE EXECUTE ON FUNCTION public.current_app_tenant_uuid() FROM authenticated" in fwd
-    assert "REVOKE EXECUTE ON FUNCTION public.try_cast_uuid(text) FROM anon" in fwd
-    assert "REVOKE EXECUTE ON FUNCTION public.try_cast_uuid(text) FROM authenticated" in fwd
+    assert "REVOKE EXECUTE ON FUNCTION public.current_app_tenant_uuid() FROM anon" in fwd_exec
+    assert "REVOKE EXECUTE ON FUNCTION public.current_app_tenant_uuid() FROM authenticated" in fwd_exec
+    assert "REVOKE EXECUTE ON FUNCTION public.try_cast_uuid(text) FROM anon" in fwd_exec
+    assert "REVOKE EXECUTE ON FUNCTION public.try_cast_uuid(text) FROM authenticated" in fwd_exec
 
-    # 4. Rollback safety: never drops tables or mutates data
+    # 4. Schema compatibility reconciliation (038 + 039 + 040)
+    assert "HOLD_CLEARED" in fwd_exec
+    assert "ALTER COLUMN holding_period_days SET DEFAULT 14" in fwd_exec
+    assert "ALTER COLUMN final_am_attribution_locked SET DEFAULT TRUE" in fwd_exec
+
+    # 5. Emergency Break-Glass rollback warning & non-destructive guarantees
+    assert "EMERGENCY BREAK-GLASS ONLY" in rb
+    assert "Core Security" in rb
+    assert "CCC" in rb
     rb_upper = rb.upper()
     assert "DROP TABLE" not in rb_upper
     assert "TRUNCATE " not in rb_upper
     assert "DELETE FROM" not in rb_upper
+
+
+def test_migration_040_no_empty_guc_bypass_or_blanket_bt_app_runtime_policies():
+    """CCC Review Guard: Migration 040 must NEVER allow empty-GUC IS NULL or USING(true)/WITH CHECK(true) for bt_app_runtime."""
+    fwd = MIGRATION_040_PATH.read_text(encoding="utf-8")
+    fwd_exec = _strip_sql_line_comments(fwd)
+    fwd_norm = re.sub(r"\s+", " ", fwd_exec)
+
+    # Zero empty-GUC bypass anywhere in Migration 040
+    empty_guc_pattern = re.compile(
+        r"NULLIF\s*\(\s*current_setting\s*\(\s*'+app\.current_tenant_id'+\s*,\s*true\s*\)\s*,\s*'+'\s*\)\s+IS\s+NULL",
+        re.IGNORECASE,
+    )
+    assert not empty_guc_pattern.search(fwd_norm), (
+        "Migration 040 must NOT contain permissive `NULLIF(current_setting('app.current_tenant_id', true), '') IS NULL`"
+    )
+
+    # Zero blanket USING (true) or WITH CHECK (true) on any bt_app_runtime policy
+    bt_app_policies = re.findall(
+        r"CREATE\s+POLICY\s+\S+\s+ON\s+public\.\S+[^;]*?TO\s+bt_app_runtime[^;]*?;",
+        fwd_norm,
+        flags=re.IGNORECASE,
+    )
+    assert bt_app_policies, "Expected fail-closed bt_app_runtime policies in Migration 040"
+    for pol_stmt in bt_app_policies:
+        assert not re.search(r"USING\s*\(\s*true\s*\)", pol_stmt, flags=re.IGNORECASE), (
+            f"Forbidden USING (true) in bt_app_runtime policy: {pol_stmt}"
+        )
+        assert not re.search(r"WITH\s+CHECK\s*\(\s*true\s*\)", pol_stmt, flags=re.IGNORECASE), (
+            f"Forbidden WITH CHECK (true) in bt_app_runtime policy: {pol_stmt}"
+        )
+        assert "IS NOT NULL" in pol_stmt.upper(), (
+            f"bt_app_runtime policy must enforce non-empty GUC IS NOT NULL: {pol_stmt}"
+        )
+
+    # financial_ledger bt_app_runtime policies enforce strict non-empty tenant_id::text match
+    assert (
+        "NULLIF(current_setting(''app.current_tenant_id'', true), '''') IS NOT NULL "
+        "AND tenant_id::text = NULLIF(current_setting(''app.current_tenant_id'', true), '''')"
+    ) in fwd_norm
+
+    # payment_hmac_replay_nonces & audit log revoke bt_app_runtime completely & create NO bt_app_runtime policy
+    assert "REVOKE ALL PRIVILEGES ON TABLE public.payment_hmac_replay_nonces FROM bt_app_runtime;" in fwd_norm
+    assert "REVOKE ALL PRIVILEGES ON TABLE public.payment_hmac_replay_cleanup_audit_log FROM bt_app_runtime;" in fwd_norm
+    assert not any("payment_hmac_replay" in p for p in bt_app_policies), (
+        "bt_app_runtime must NOT hold any RLS policy on payment_hmac_replay_nonces or audit log"
+    )
+
+    # saas_billing_* bt_app_runtime policies require non-empty GUC + current_app_tenant_uuid()
+    assert "bt_app_runtime_select_saas_billing_ledger_entries" in fwd_norm
+    assert "bt_app_runtime_insert_saas_billing_ledger_entries" in fwd_norm
+    assert "bt_app_runtime_tenant_saas_billing_webhook_events" in fwd_norm
+    assert "purchase_id IN (SELECT id FROM public.saas_billing_purchases WHERE canonical_tenant_id = public.current_app_tenant_uuid())" in fwd_norm

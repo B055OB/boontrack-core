@@ -1,9 +1,24 @@
 -- =============================================================================
--- Rollback Migration 040: Security Issue #36 RLS & Privilege Hardening
--- REVIEW-ONLY ARTIFACT — DO NOT EXECUTE ON STAGING OR PRODUCTION WITHOUT EXPLICIT CCC AUTHORIZATION.
+-- EMERGENCY BREAK-GLASS ONLY — NOT A SAFE AUTOMATIC ROLLBACK PROCEDURE
+-- =============================================================================
+-- WARNING / RISK CLASSIFICATION:
+--   Executing this script REVERTS Security Issue #36 hardening and RE-EXPOSES
+--   the legacy security posture by:
+--     1. Disabling RLS / FORCE RLS on `public.financial_ledger`,
+--        `public.payment_hmac_replay_nonces`, and
+--        `public.payment_hmac_replay_cleanup_audit_log`.
+--     2. Re-granting direct DML (`SELECT, INSERT, UPDATE, DELETE`) and
+--        `app.current_tenant_id` GUC-based RLS policies to `authenticated` on
+--        `saas_billing_*` tables.
+--     3. Re-granting `EXECUTE` on `public.current_app_tenant_uuid()` and
+--        `public.try_cast_uuid(text)` to `anon` and `authenticated`.
 --
--- Reverses Migration 040 policy and privilege changes without dropping tables
--- or mutating any financial, replay, or tenant data.
+-- AUTHORIZATION MANDATE:
+--   - REVIEW-ONLY ARTIFACT — DO NOT EXECUTE ON STAGING OR PRODUCTION.
+--   - NOT a safe automatic rollback. May ONLY be executed during a declared
+--     incident with SEPARATE WRITTEN AUTHORIZATION from BOTH Core Security
+--     and CCC, bound to an active incident ticket.
+--   - Never drops tables or mutates existing financial, replay, or tenant data.
 -- =============================================================================
 
 BEGIN;
@@ -26,6 +41,7 @@ BEGIN
     LOOP
         IF to_regclass(format('public.%I', tbl)) IS NOT NULL THEN
             EXECUTE format('DROP POLICY IF EXISTS %I ON public.%I;', 'bt_app_runtime_all_' || tbl, tbl);
+            EXECUTE format('DROP POLICY IF EXISTS %I ON public.%I;', 'bt_app_runtime_tenant_' || tbl, tbl);
             EXECUTE format('DROP POLICY IF EXISTS %I ON public.%I;', 'bt_app_runtime_select_' || tbl, tbl);
             EXECUTE format('DROP POLICY IF EXISTS %I ON public.%I;', 'bt_app_runtime_insert_' || tbl, tbl);
             EXECUTE format('DROP POLICY IF EXISTS %I ON public.%I;', 'service_role_select_' || tbl, tbl);
@@ -44,7 +60,7 @@ BEGIN
                 );
             END IF;
 
-            -- Restore pre-040 `authenticated` policies/grants only if `current_app_tenant_uuid()` exists
+            -- EMERGENCY BREAK-GLASS ONLY: restores pre-040 `authenticated` policies/grants
             IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'authenticated')
                AND to_regprocedure('public.current_app_tenant_uuid()') IS NOT NULL THEN
                 IF tbl = 'saas_billing_ledger_entries' THEN
