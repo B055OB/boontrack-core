@@ -305,7 +305,7 @@ def tenant_transaction(arg1, arg2: Optional[str] = None):
 
     owns_connection = False
     if conn is None:
-        conn = get_worker_elevated_db_connection()
+        conn = get_db_connection()
         owns_connection = True
 
     try:
