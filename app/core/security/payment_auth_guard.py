@@ -308,8 +308,15 @@ class CanonicalTenantResolver:
 
         conn = None
         cur = None
+        was_factory = True
+        is_elevated_managed = False
         try:
-            conn = self._db_conn_factory()
+            from app.core.database import close_elevated_db_connection, open_elevated_db_connection
+
+            conn, was_factory, is_elevated_managed = open_elevated_db_connection(
+                self._db_conn_factory,
+                "canonical_tenant_resolver",
+            )
             cur = conn.cursor()
             cur.execute(self.AUTHORITATIVE_JOIN_SQL, (clean_order_id,))
             joined_row = cur.fetchone()
@@ -356,7 +363,12 @@ class CanonicalTenantResolver:
                     pass
             if conn is not None:
                 try:
-                    conn.close()
+                    close_elevated_db_connection(
+                        conn,
+                        was_factory=was_factory,
+                        is_elevated_managed=is_elevated_managed,
+                        worker_name="canonical_tenant_resolver",
+                    )
                 except Exception:
                     pass
 
@@ -491,8 +503,15 @@ class CanonicalTenantResolver:
             )
         conn = None
         cur = None
+        was_factory = True
+        is_elevated_managed = False
         try:
-            conn = self._db_conn_factory()
+            from app.core.database import close_elevated_db_connection, open_elevated_db_connection
+
+            conn, was_factory, is_elevated_managed = open_elevated_db_connection(
+                self._db_conn_factory,
+                "canonical_tenant_resolver",
+            )
             cur = conn.cursor()
             cur.execute(self.AUTHORITATIVE_TENANT_LOOKUP_SQL, (clean, clean))
             row = cur.fetchone()
@@ -526,7 +545,12 @@ class CanonicalTenantResolver:
                     pass
             if conn is not None:
                 try:
-                    conn.close()
+                    close_elevated_db_connection(
+                        conn,
+                        was_factory=was_factory,
+                        is_elevated_managed=is_elevated_managed,
+                        worker_name="canonical_tenant_resolver",
+                    )
                 except Exception:
                     pass
 
@@ -629,8 +653,15 @@ class PostgresAuthoritativeReplayStore:
 
         conn = None
         cur = None
+        was_factory = True
+        is_elevated_managed = False
         try:
-            conn = self._db_conn_factory()
+            from app.core.database import close_elevated_db_connection, open_elevated_db_connection
+
+            conn, was_factory, is_elevated_managed = open_elevated_db_connection(
+                self._db_conn_factory,
+                "payment_hmac_replay_store",
+            )
             cur = conn.cursor()
             cur.execute(
                 self.ATOMIC_CLAIM_SQL,
@@ -669,7 +700,12 @@ class PostgresAuthoritativeReplayStore:
                     pass
             if conn is not None:
                 try:
-                    conn.close()
+                    close_elevated_db_connection(
+                        conn,
+                        was_factory=was_factory,
+                        is_elevated_managed=is_elevated_managed,
+                        worker_name="payment_hmac_replay_store",
+                    )
                 except Exception:
                     pass
 
@@ -1381,8 +1417,8 @@ def verify_stage2_internal_mutation_request(
         ) from cfg_err
 
     if effective_db_factory is None:
-        from app.core.database import get_db_connection
-        effective_db_factory = get_db_connection
+        from app.core.database import get_elevated_db_connection_factory
+        effective_db_factory = get_elevated_db_connection_factory("payment_auth_guard")
 
     tenant_resolver = CanonicalTenantResolver(effective_db_factory)
     replay_store = PostgresAuthoritativeReplayStore(
@@ -1489,8 +1525,8 @@ def verify_stage2_payment_initiation_request(
         ) from cfg_err
 
     if effective_db_factory is None:
-        from app.core.database import get_db_connection
-        effective_db_factory = get_db_connection
+        from app.core.database import get_elevated_db_connection_factory
+        effective_db_factory = get_elevated_db_connection_factory("payment_auth_guard")
 
     tenant_resolver = CanonicalTenantResolver(effective_db_factory)
     replay_store = PostgresAuthoritativeReplayStore(

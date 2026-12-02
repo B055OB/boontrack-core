@@ -27,7 +27,7 @@ from typing import Dict, Any, Optional, Tuple
 from fastapi import APIRouter, Request, Header, HTTPException, status
 from aiohttp import web
 
-from app.core.database import get_db_connection, normalize_db_row
+from app.core.database import get_db_connection, normalize_db_row, worker_elevated_transaction
 from app.services.xendit_service import xendit_service
 from app.services.payment.gateway_xendit import XenditAdapter
 from app.services.meta_capi_service import send_meta_capi_purchase
@@ -321,76 +321,77 @@ def _lookup_persisted_order_sync(external_id: str) -> Optional[Dict[str, Any]]:
     cur = None
     try:
         conn = get_db_connection()
-        cur = conn.cursor()
-        cur.execute(
-            """
-            SELECT
-                o.id,
-                o.tenant_id,
-                t.id::text AS canonical_tenant_id,
-                t.metadata AS tenant_metadata,
-                COALESCE(o.gross_amount, 0) AS gross_amount,
-                COALESCE(NULLIF(TRIM(o.product_id), ''), 'prod_digital') AS sku_id,
-                COALESCE(UPPER(TRIM(o.status)), '') AS status,
-                COALESCE(UPPER(TRIM(o.payment_status)), '') AS payment_status,
-                o.metadata AS order_metadata,
-                o.customer_name,
-                o.customer_phone,
-                o.customer_email,
-                o.product_title,
-                t.slug AS tenant_slug
-            FROM orders o
-            INNER JOIN tenants t ON o.tenant_id::text = t.id::text
-            WHERE o.id = %s
-            LIMIT 1;
-            """,
-            (str(external_id),)
-        )
-        row = normalize_db_row(
-            cur.fetchone(),
-            (
-                "id",
-                "tenant_id",
-                "canonical_tenant_id",
-                "tenant_metadata",
-                "gross_amount",
-                "sku_id",
-                "status",
-                "payment_status",
-                "order_metadata",
-                "customer_name",
-                "customer_phone",
-                "customer_email",
-                "product_title",
-                "tenant_slug",
-            ),
-        )
-        if row:
-            raw_meta = row.get("order_metadata")
-            t_meta = row.get("tenant_metadata")
-            raw_amt = row.get("gross_amount")
-            parsed_amt = 0
-            if raw_amt is not None and not isinstance(raw_amt, bool):
-                try:
-                    parsed_amt = int(Decimal(str(raw_amt)))
-                except Exception:
-                    parsed_amt = 0
-            return {
-                "id": str(row.get("id")),
-                "tenant_id": str(row.get("tenant_id")) if row.get("tenant_id") else None,
-                "canonical_tenant_id": str(row.get("canonical_tenant_id")) if row.get("canonical_tenant_id") else None,
-                "tenant_metadata": t_meta if isinstance(t_meta, dict) else {},
-                "gross_amount": parsed_amt,
-                "sku_id": str(row.get("sku_id") or "prod_digital"),
-                "status": row.get("status"),
-                "payment_status": row.get("payment_status"),
-                "order_metadata": raw_meta if isinstance(raw_meta, dict) else {},
-                "customer_name": row.get("customer_name"),
-                "customer_phone": row.get("customer_phone"),
-                "customer_email": row.get("customer_email"),
-                "product_title": row.get("product_title"),
-                "tenant_slug": str(row.get("tenant_slug")) if row.get("tenant_slug") else None,
-            }
+        with worker_elevated_transaction("xendit_webhook_lookup", conn) as elevated_conn:
+            cur = elevated_conn.cursor()
+            cur.execute(
+                """
+                SELECT
+                    o.id,
+                    o.tenant_id,
+                    t.id::text AS canonical_tenant_id,
+                    t.metadata AS tenant_metadata,
+                    COALESCE(o.gross_amount, 0) AS gross_amount,
+                    COALESCE(NULLIF(TRIM(o.product_id), ''), 'prod_digital') AS sku_id,
+                    COALESCE(UPPER(TRIM(o.status)), '') AS status,
+                    COALESCE(UPPER(TRIM(o.payment_status)), '') AS payment_status,
+                    o.metadata AS order_metadata,
+                    o.customer_name,
+                    o.customer_phone,
+                    o.customer_email,
+                    o.product_title,
+                    t.slug AS tenant_slug
+                FROM orders o
+                INNER JOIN tenants t ON o.tenant_id::text = t.id::text
+                WHERE o.id = %s
+                LIMIT 1;
+                """,
+                (str(external_id),)
+            )
+            row = normalize_db_row(
+                cur.fetchone(),
+                (
+                    "id",
+                    "tenant_id",
+                    "canonical_tenant_id",
+                    "tenant_metadata",
+                    "gross_amount",
+                    "sku_id",
+                    "status",
+                    "payment_status",
+                    "order_metadata",
+                    "customer_name",
+                    "customer_phone",
+                    "customer_email",
+                    "product_title",
+                    "tenant_slug",
+                ),
+            )
+            if row:
+                raw_meta = row.get("order_metadata")
+                t_meta = row.get("tenant_metadata")
+                raw_amt = row.get("gross_amount")
+                parsed_amt = 0
+                if raw_amt is not None and not isinstance(raw_amt, bool):
+                    try:
+                        parsed_amt = int(Decimal(str(raw_amt)))
+                    except Exception:
+                        parsed_amt = 0
+                return {
+                    "id": str(row.get("id")),
+                    "tenant_id": str(row.get("tenant_id")) if row.get("tenant_id") else None,
+                    "canonical_tenant_id": str(row.get("canonical_tenant_id")) if row.get("canonical_tenant_id") else None,
+                    "tenant_metadata": t_meta if isinstance(t_meta, dict) else {},
+                    "gross_amount": parsed_amt,
+                    "sku_id": str(row.get("sku_id") or "prod_digital"),
+                    "status": row.get("status"),
+                    "payment_status": row.get("payment_status"),
+                    "order_metadata": raw_meta if isinstance(raw_meta, dict) else {},
+                    "customer_name": row.get("customer_name"),
+                    "customer_phone": row.get("customer_phone"),
+                    "customer_email": row.get("customer_email"),
+                    "product_title": row.get("product_title"),
+                    "tenant_slug": str(row.get("tenant_slug")) if row.get("tenant_slug") else None,
+                }
     except Exception as e:
         logger.error(f"[Xendit Webhook] Order lookup failed for '{external_id}': {e}", exc_info=True)
         raise RuntimeError(f"Database lookup failed for order '{external_id}': {e}") from e
