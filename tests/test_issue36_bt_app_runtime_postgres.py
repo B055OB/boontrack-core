@@ -508,22 +508,28 @@ def hardened_pg_env() -> Generator[dict[str, Any], None, None]:
 
             # Migration 041 MUST fail closed when app.bt_runtime_login_role is unset, missing, non-login, superuser, or forbidden
             mig041_sql = MIGRATION_041_PATH.read_text(encoding="utf-8")
-            for invalid_role in (
-                "",
-                "nonexistent_bt_role_xyz",
-                "bt_app_runtime",
-                "bt_migration_owner",
-                "postgres",
-                "anon",
-                "authenticated",
-                "service_role",
-                "bt_replay_cleanup",
-            ):
-                cur.execute("SELECT set_config('app.bt_runtime_login_role', %s, false);", (invalid_role,))
-                with pytest.raises(psycopg2.Error):
-                    cur.execute(mig041_sql)
-                conn.rollback()
-                conn.autocommit = True
+            neg_conn = psycopg2.connect(target_dsn, connect_timeout=5)
+            neg_conn.autocommit = False
+            try:
+                with neg_conn.cursor() as neg_cur:
+                    for invalid_role in (
+                        "",
+                        "nonexistent_bt_role_xyz",
+                        "bt_app_runtime",
+                        "bt_migration_owner",
+                        "postgres",
+                        "anon",
+                        "authenticated",
+                        "service_role",
+                        "bt_replay_cleanup",
+                    ):
+                        neg_cur.execute("SELECT set_config('app.bt_runtime_login_role', %s, false);", (invalid_role,))
+                        neg_conn.commit()
+                        with pytest.raises(psycopg2.Error):
+                            neg_cur.execute(mig041_sql)
+                        neg_conn.rollback()
+            finally:
+                neg_conn.close()
 
             # Execute Migration 041 explicitly targeting NOINHERIT_PROBE_USER
             cur.execute("SELECT set_config('app.bt_runtime_login_role', %s, false);", (NOINHERIT_PROBE_USER,))

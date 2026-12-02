@@ -105,8 +105,30 @@ END
 $$;
 
 -- -----------------------------------------------------------------------------
--- 3. Schema USAGE & tenant helper EXECUTE grants for bt_app_runtime
+-- 3. Tenant helper functions & schema/function privileges for bt_app_runtime
 -- -----------------------------------------------------------------------------
+CREATE OR REPLACE FUNCTION public.current_app_tenant_slug()
+RETURNS text
+LANGUAGE plpgsql
+STABLE
+PARALLEL SAFE
+AS $$
+DECLARE
+    v_val text;
+BEGIN
+    v_val := NULLIF(current_setting('app.current_tenant_id', true), '');
+    IF v_val IS NULL THEN
+        RETURN NULL;
+    END IF;
+    IF v_val ~* '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$' THEN
+        RETURN (SELECT slug FROM public.tenants WHERE id = v_val::uuid LIMIT 1);
+    END IF;
+    RETURN (SELECT slug FROM public.tenants WHERE slug = v_val LIMIT 1);
+EXCEPTION WHEN others THEN
+    RETURN NULL;
+END;
+$$;
+
 GRANT USAGE ON SCHEMA public TO bt_app_runtime;
 
 DO $$

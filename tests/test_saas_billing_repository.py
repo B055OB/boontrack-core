@@ -86,6 +86,13 @@ class TestSaaSBillingRepositoryPostgresIntegration(unittest.TestCase):
                         current_period_end TIMESTAMPTZ,
                         created_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP
                     );
+                    DO $$
+                    BEGIN
+                        IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'bt_app_runtime') THEN
+                            EXECUTE 'GRANT SELECT ON TABLE public.shop_subscriptions TO bt_app_runtime;';
+                        END IF;
+                    END
+                    $$;
                     """
                 )
             conn.commit()
