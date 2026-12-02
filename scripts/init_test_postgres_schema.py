@@ -100,6 +100,24 @@ def init_test_schema():
       IF NOT EXISTS (SELECT FROM pg_roles WHERE rolname = 'service_role') THEN
         CREATE ROLE service_role BYPASSRLS NOCREATEDB NOCREATEROLE NOLOGIN;
       END IF;
+      IF NOT EXISTS (SELECT FROM pg_roles WHERE rolname = 'bt_migration_owner') THEN
+        CREATE ROLE bt_migration_owner NOSUPERUSER NOBYPASSRLS NOCREATEDB NOCREATEROLE NOLOGIN;
+      END IF;
+      IF NOT EXISTS (SELECT FROM pg_roles WHERE rolname = 'bt_app_runtime') THEN
+        CREATE ROLE bt_app_runtime NOSUPERUSER NOBYPASSRLS NOCREATEDB NOCREATEROLE NOLOGIN;
+      END IF;
+      IF NOT EXISTS (SELECT FROM pg_roles WHERE rolname = 'bt_replay_cleanup') THEN
+        CREATE ROLE bt_replay_cleanup NOSUPERUSER NOBYPASSRLS NOCREATEDB NOCREATEROLE NOLOGIN;
+      END IF;
+      GRANT bt_app_runtime TO CURRENT_USER;
+      GRANT service_role TO CURRENT_USER;
+      IF NOT EXISTS (SELECT FROM pg_roles WHERE rolname = 'boontrack_runtime_login') THEN
+        CREATE ROLE boontrack_runtime_login WITH LOGIN PASSWORD 'RuntimeLogin!2026' NOSUPERUSER NOBYPASSRLS NOCREATEDB NOCREATEROLE NOINHERIT;
+      ELSE
+        ALTER ROLE boontrack_runtime_login WITH LOGIN PASSWORD 'RuntimeLogin!2026' NOSUPERUSER NOBYPASSRLS NOCREATEDB NOCREATEROLE NOINHERIT;
+      END IF;
+      GRANT bt_app_runtime TO boontrack_runtime_login;
+      GRANT service_role TO boontrack_runtime_login;
       IF NOT EXISTS (SELECT FROM pg_roles WHERE rolname = 'boontrack_test_app_user') THEN
         CREATE ROLE boontrack_test_app_user WITH LOGIN PASSWORD 'TestAppUserPassword!123' NOSUPERUSER NOBYPASSRLS NOCREATEDB NOCREATEROLE;
       END IF;
@@ -190,9 +208,9 @@ def init_test_schema():
     END;
     $$;
 
-    GRANT EXECUTE ON FUNCTION public.try_cast_uuid(text) TO authenticated, anon, service_role;
-    GRANT EXECUTE ON FUNCTION public.current_app_tenant_uuid() TO authenticated, anon, service_role;
-    GRANT EXECUTE ON FUNCTION public.current_app_tenant_slug() TO authenticated, anon, service_role;
+    GRANT EXECUTE ON FUNCTION public.try_cast_uuid(text) TO authenticated, anon, service_role, bt_app_runtime;
+    GRANT EXECUTE ON FUNCTION public.current_app_tenant_uuid() TO authenticated, anon, service_role, bt_app_runtime;
+    GRANT EXECUTE ON FUNCTION public.current_app_tenant_slug() TO authenticated, anon, service_role, bt_app_runtime;
 
     -- 3. CORE & TEST TABLES
     -- Table: tenants
@@ -206,7 +224,7 @@ def init_test_schema():
 
     DROP POLICY IF EXISTS auth_tenant_dml_tenants ON public.tenants;
     CREATE POLICY auth_tenant_dml_tenants ON public.tenants
-      AS PERMISSIVE FOR ALL TO authenticated
+      AS PERMISSIVE FOR ALL TO authenticated, bt_app_runtime
       USING (
         id = public.try_cast_uuid(current_setting('app.current_tenant_id', true))
         OR slug = NULLIF(current_setting('app.current_tenant_id', true), '')
@@ -263,7 +281,7 @@ def init_test_schema():
     ALTER TABLE public.merchants FORCE ROW LEVEL SECURITY;
     DROP POLICY IF EXISTS authenticated_select_own_merchant ON public.merchants;
     CREATE POLICY authenticated_select_own_merchant ON public.merchants
-      AS PERMISSIVE FOR SELECT TO authenticated
+      AS PERMISSIVE FOR SELECT TO authenticated, bt_app_runtime
       USING (
         NULLIF(current_setting('app.current_tenant_id', true), '') IS NOT NULL
         AND (
@@ -414,7 +432,7 @@ def init_test_schema():
     ALTER TABLE public.payment_events FORCE ROW LEVEL SECURITY;
     DROP POLICY IF EXISTS tenant_isolation_payment_events ON public.payment_events;
     CREATE POLICY tenant_isolation_payment_events ON public.payment_events
-      FOR ALL TO authenticated
+      FOR ALL TO authenticated, bt_app_runtime
       USING (
         tenant_id = current_setting('app.current_tenant_id', true)::text
       )
@@ -464,7 +482,7 @@ def init_test_schema():
     ALTER TABLE public.financial_ledger FORCE ROW LEVEL SECURITY;
     DROP POLICY IF EXISTS tenant_isolation_financial_ledger ON public.financial_ledger;
     CREATE POLICY tenant_isolation_financial_ledger ON public.financial_ledger
-      FOR ALL TO authenticated
+      FOR ALL TO authenticated, bt_app_runtime
       USING (
         tenant_id = current_setting('app.current_tenant_id', true)::text
       )
@@ -533,7 +551,7 @@ def init_test_schema():
     ALTER TABLE public.checkout_sessions FORCE ROW LEVEL SECURITY;
     DROP POLICY IF EXISTS p1_tenant_isolation_checkout_sessions ON public.checkout_sessions;
     CREATE POLICY p1_tenant_isolation_checkout_sessions ON public.checkout_sessions
-      AS PERMISSIVE FOR SELECT TO authenticated
+      AS PERMISSIVE FOR SELECT TO authenticated, bt_app_runtime
       USING (
         NULLIF(current_setting('app.current_tenant_id', true), '') IS NOT NULL
         AND (
@@ -600,7 +618,7 @@ def init_test_schema():
 
     DROP POLICY IF EXISTS p1_tenant_isolation_trial_quota ON public.trial_quota_reservations;
     CREATE POLICY p1_tenant_isolation_trial_quota ON public.trial_quota_reservations
-      AS PERMISSIVE FOR SELECT TO authenticated
+      AS PERMISSIVE FOR SELECT TO authenticated, bt_app_runtime
       USING (
         tenant_id = public.try_cast_uuid(current_setting('app.current_tenant_id', true))::text
         OR tenant_slug = NULLIF(current_setting('app.current_tenant_id', true), '')
@@ -687,7 +705,7 @@ def init_test_schema():
       );
     DROP POLICY IF EXISTS auth_tenant_dml_commerce_products ON public.commerce_products;
     CREATE POLICY auth_tenant_dml_commerce_products ON public.commerce_products
-      AS PERMISSIVE FOR ALL TO authenticated
+      AS PERMISSIVE FOR ALL TO authenticated, bt_app_runtime
       USING (
         tenant_id = public.current_app_tenant_slug()
         OR tenant_id = public.try_cast_uuid(current_setting('app.current_tenant_id', true))::text
@@ -825,7 +843,7 @@ def init_test_schema():
     ALTER TABLE public.attributions FORCE ROW LEVEL SECURITY;
     DROP POLICY IF EXISTS auth_tenant_attributions ON public.attributions;
     CREATE POLICY auth_tenant_attributions ON public.attributions
-      AS PERMISSIVE FOR ALL TO authenticated
+      AS PERMISSIVE FOR ALL TO authenticated, bt_app_runtime
       USING (
         tenant_id = public.current_app_tenant_slug()
         OR tenant_id = public.try_cast_uuid(current_setting('app.current_tenant_id', true))::text
@@ -894,7 +912,7 @@ def init_test_schema():
     ALTER TABLE public.affiliates FORCE ROW LEVEL SECURITY;
     DROP POLICY IF EXISTS auth_tenant_affiliates ON public.affiliates;
     CREATE POLICY auth_tenant_affiliates ON public.affiliates
-      AS PERMISSIVE FOR ALL TO authenticated
+      AS PERMISSIVE FOR ALL TO authenticated, bt_app_runtime
       USING (
         tenant_id = public.current_app_tenant_slug()
         OR tenant_id = public.try_cast_uuid(current_setting('app.current_tenant_id', true))::text
@@ -948,7 +966,7 @@ def init_test_schema():
     ALTER TABLE public.affiliate_commissions FORCE ROW LEVEL SECURITY;
     DROP POLICY IF EXISTS auth_tenant_commissions ON public.affiliate_commissions;
     CREATE POLICY auth_tenant_commissions ON public.affiliate_commissions
-      AS PERMISSIVE FOR ALL TO authenticated
+      AS PERMISSIVE FOR ALL TO authenticated, bt_app_runtime
       USING (
         tenant_id = public.current_app_tenant_slug()
         OR tenant_id = public.try_cast_uuid(current_setting('app.current_tenant_id', true))::text
@@ -1031,7 +1049,7 @@ def init_test_schema():
     ALTER TABLE public.phone_suppressions FORCE ROW LEVEL SECURITY;
     DROP POLICY IF EXISTS tenant_isolation_phone_suppressions ON public.phone_suppressions;
     CREATE POLICY tenant_isolation_phone_suppressions ON public.phone_suppressions
-      AS PERMISSIVE FOR ALL TO authenticated
+      AS PERMISSIVE FOR ALL TO authenticated, bt_app_runtime
       USING (
         tenant_id = public.current_app_tenant_slug()
         OR tenant_id = public.try_cast_uuid(current_setting('app.current_tenant_id', true))::text
@@ -1083,7 +1101,7 @@ def init_test_schema():
     ALTER TABLE public.payment_intents FORCE ROW LEVEL SECURITY;
     DROP POLICY IF EXISTS tenant_isolation_payment_intents ON public.payment_intents;
     CREATE POLICY tenant_isolation_payment_intents ON public.payment_intents
-      AS PERMISSIVE FOR ALL TO authenticated
+      AS PERMISSIVE FOR ALL TO authenticated, bt_app_runtime
       USING (
         tenant_id = public.current_app_tenant_slug()
         OR tenant_id = public.try_cast_uuid(current_setting('app.current_tenant_id', true))::text
@@ -1173,7 +1191,7 @@ def init_test_schema():
       WITH CHECK (true);
     DROP POLICY IF EXISTS tenant_isolation_payment_outbox_events ON public.payment_outbox_events;
     CREATE POLICY tenant_isolation_payment_outbox_events ON public.payment_outbox_events
-      AS PERMISSIVE FOR ALL TO authenticated
+      AS PERMISSIVE FOR ALL TO authenticated, bt_app_runtime
       USING (
         canonical_tenant_id = public.current_app_tenant_slug()
         OR canonical_tenant_id = public.try_cast_uuid(current_setting('app.current_tenant_id', true))::text
@@ -1217,19 +1235,21 @@ def init_test_schema():
     SELECT * FROM public.conversation_sessions;
 
     -- 5. GRANTS FOR ROLE SECURITY
-    GRANT USAGE ON SCHEMA public TO authenticated, anon, service_role, boontrack_test_app_user;
-    GRANT ALL ON ALL TABLES IN SCHEMA public TO authenticated, anon, service_role, boontrack_test_app_user;
-    GRANT USAGE, SELECT ON ALL SEQUENCES IN SCHEMA public TO authenticated, anon, service_role, boontrack_test_app_user;
+    GRANT USAGE ON SCHEMA public TO authenticated, anon, service_role, bt_app_runtime, boontrack_test_app_user;
+    GRANT ALL ON ALL TABLES IN SCHEMA public TO authenticated, anon, service_role, bt_app_runtime, boontrack_test_app_user;
+    GRANT USAGE, SELECT ON ALL SEQUENCES IN SCHEMA public TO authenticated, anon, service_role, bt_app_runtime, boontrack_test_app_user;
 
-    -- Strict least privilege for trial_quota_reservations & checkout_sessions: zero write privileges for anon or authenticated
+    -- Strict least privilege for trial_quota_reservations & checkout_sessions: zero write privileges for anon, authenticated, or bt_app_runtime
     REVOKE ALL ON public.trial_quota_reservations FROM anon;
     REVOKE ALL ON public.trial_quota_reservations FROM authenticated;
-    GRANT SELECT ON public.trial_quota_reservations TO authenticated;
+    REVOKE ALL ON public.trial_quota_reservations FROM bt_app_runtime;
+    GRANT SELECT ON public.trial_quota_reservations TO authenticated, bt_app_runtime;
 
     REVOKE ALL ON public.checkout_sessions FROM PUBLIC;
     REVOKE ALL ON public.checkout_sessions FROM anon;
     REVOKE ALL ON public.checkout_sessions FROM authenticated;
-    GRANT SELECT ON public.checkout_sessions TO authenticated;
+    REVOKE ALL ON public.checkout_sessions FROM bt_app_runtime;
+    GRANT SELECT ON public.checkout_sessions TO authenticated, bt_app_runtime;
     GRANT ALL ON public.checkout_sessions TO service_role;
     """)
 

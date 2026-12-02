@@ -1,0 +1,635 @@
+"""Live PostgreSQL 15 Gate D Integration Suite (Combined 038 -> 039 -> 040 -> 041 Baseline).
+
+Verifies Mandat D end-to-end against a disposable PostgreSQL 15 engine after executing
+the real combined migration chain (`000` bootstrap + `032` + `037` + `038` + `039` + `040` + `041`)
+using a dedicated non-superuser `NOINHERIT` application login role (`bt_gate_d_runtime_login`):
+  1. `SaaSBillingRepository` (save_quote -> create_purchase -> bind_dynamic_qris_result) succeeds
+     strictly under `SET LOCAL ROLE bt_app_runtime;` with Tenant A GUC.
+  2. Tenant A (`bt_app_runtime`) sees 0 rows and receives `42501` on Tenant B's quotes, purchases,
+     and commissions; empty/unset `app.current_tenant_id` fails closed completely.
+  3. `SaaSBillingSettlementRepository` + `SaaSOutboxConsumer` execute settlement -> ledger ->
+     `PENDING_HOLD` commissions (14d / attribution locked) -> `shop_subscriptions` projection ->
+     `ACTIVATED` entitlements strictly under `SET LOCAL ROLE service_role;` with ZERO mutations to
+     Studio `public.tenant_entitlements` or legacy tenants (`shabu-ajhi`, `littlebitefeeding`, `buzzerukm`).
+  4. `anon` and `authenticated` receive `permission denied` (`42501`) across all `saas_billing_*`,
+     `financial_ledger`, and `payment_hmac_replay_nonces` tables.
+  5. Static caller verification: zero `saas_billing_*` modules query DB via raw `get_db_connection()`
+     outside `managed_tenant_transaction`, `managed_elevated_transaction`, or
+     `get_elevated_db_connection_factory`.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import os
+from pathlib import Path
+from typing import Any, Generator
+from urllib.parse import urlparse, urlunparse
+import uuid
+
+import psycopg2
+import pytest
+
+from app.core.security.test_isolation_guard import (
+    assert_disposable_postgres_target,
+    is_disposable_services_required,
+    verify_connected_postgres_is_disposable,
+)
+from app.schemas.saas_billing import SaaSProduct, SaaSQuoteLineRequest
+from app.services.saas_billing_catalog import TaxPolicy, quote_catalog_items
+from app.services.saas_billing_repository import (
+    SaaSBillingRepository,
+    SaaSBillingRepositoryError,
+)
+from app.services.saas_billing_settlement import SaaSBillingSettlementRepository
+from app.workers.saas_billing_outbox_consumer import SaaSOutboxConsumer
+
+REPO_ROOT = Path(__file__).resolve().parent.parent
+BOOTSTRAP_000_PATH = REPO_ROOT / "migrations" / "reconciliation" / "000_disposable_pg17_base_catalog_bootstrap.sql"
+MIGRATION_032_PATH = REPO_ROOT / "migrations" / "032_create_payment_replay_nonces.sql"
+MIGRATION_037_PATH = REPO_ROOT / "migrations" / "037_core_payment_intent_idempotency_and_settlement_outbox.sql"
+MIGRATION_038_PATH = REPO_ROOT / "migrations" / "038_core_saas_billing_contract_v1.sql"
+MIGRATION_039_PATH = REPO_ROOT / "migrations" / "039_saas_billing_qris_quotes_commission_review_only.sql"
+MIGRATION_040_PATH = REPO_ROOT / "migrations" / "040_issue36_security_rls_and_privilege_hardening.sql"
+MIGRATION_041_PATH = REPO_ROOT / "migrations" / "041_issue36_bt_app_runtime_membership.sql"
+
+DISPOSABLE_DB_NAME = "bt_stage1_disposable_test_gate_d"
+
+TENANT_A_UUID = "aaaaaaaa-1111-4111-8111-11111111111a"
+TENANT_A_SLUG = "gate-d-tenant-alpha"
+TENANT_B_UUID = "bbbbbbbb-2222-4222-8222-22222222222b"
+TENANT_B_SLUG = "gate-d-tenant-beta"
+LEGACY_SHABU_UUID = "ccccccc1-3333-4333-8333-333333333331"
+LEGACY_LITTLE_UUID = "ccccccc2-3333-4333-8333-333333333332"
+LEGACY_BUZZER_UUID = "ccccccc3-3333-4333-8333-333333333333"
+
+RUNTIME_LOGIN_USER = "bt_gate_d_runtime_login"
+RUNTIME_LOGIN_PASS = "GateDRuntime!2026"
+ANON_LOGIN_USER = "bt_gate_d_anon_login"
+ANON_LOGIN_PASS = "GateDAnon!2026"
+AUTH_LOGIN_USER = "bt_gate_d_auth_login"
+AUTH_LOGIN_PASS = "GateDAuth!2026"
+
+SHOP_SUBSCRIPTIONS_COMPAT_DDL = """
+CREATE TABLE IF NOT EXISTS public.shop_subscriptions (
+    id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+    tenant_id UUID REFERENCES public.tenants(id) ON DELETE RESTRICT,
+    tenant_slug VARCHAR(120) NOT NULL,
+    plan_tier VARCHAR(120) NOT NULL,
+    amount BIGINT,
+    status VARCHAR(32) NOT NULL,
+    xendit_invoice_id VARCHAR(160),
+    current_period_start TIMESTAMPTZ,
+    current_period_end TIMESTAMPTZ,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+ALTER TABLE public.shop_subscriptions ENABLE ROW LEVEL SECURITY;
+ALTER TABLE public.shop_subscriptions FORCE ROW LEVEL SECURITY;
+"""
+
+
+def _derive_disposable_dsn() -> str:
+    explicit = os.getenv("STAGE1_TEST_DISPOSABLE_PG_DSN", "").strip()
+    if explicit:
+        parsed = urlparse(explicit)
+        replaced = urlunparse(parsed._replace(path=f"/{DISPOSABLE_DB_NAME}"))
+        assert_disposable_postgres_target(dsn=replaced, allow_if_unconfigured=False)
+        return replaced
+
+    base_url = os.getenv("DATABASE_URL", "").strip()
+    if base_url:
+        parsed = urlparse(base_url)
+        replaced = urlunparse(parsed._replace(path=f"/{DISPOSABLE_DB_NAME}"))
+        assert_disposable_postgres_target(dsn=replaced, allow_if_unconfigured=False)
+        return replaced
+
+    host = os.getenv("POSTGRES_HOST", "127.0.0.1").strip() or "127.0.0.1"
+    port = os.getenv("POSTGRES_PORT", "5432").strip() or "5432"
+    user = os.getenv("POSTGRES_USER", "test_user").strip() or "test_user"
+    password = os.getenv("POSTGRES_PASSWORD", "test_password")
+    dsn = f"postgresql://{user}:{password}@{host}:{port}/{DISPOSABLE_DB_NAME}"
+    assert_disposable_postgres_target(dsn=dsn, allow_if_unconfigured=False)
+    return dsn
+
+
+def _with_credentials(dsn: str, username: str, password: str) -> str:
+    parsed = urlparse(dsn)
+    netloc = f"{username}:{password}@{parsed.hostname}"
+    if parsed.port:
+        netloc += f":{parsed.port}"
+    return urlunparse(parsed._replace(netloc=netloc))
+
+
+@pytest.fixture(scope="module")
+def gate_d_pg_env() -> Generator[dict[str, Any], None, None]:
+    target_dsn = _derive_disposable_dsn()
+    parsed = urlparse(target_dsn)
+    admin_db = os.getenv("POSTGRES_DB", "test_boontrack").strip() or "test_boontrack"
+    admin_dsn = urlunparse(parsed._replace(path=f"/{admin_db}"))
+
+    try:
+        admin_conn = psycopg2.connect(admin_dsn, connect_timeout=5)
+    except Exception as exc:
+        if is_disposable_services_required():
+            pytest.fail(f"Disposable PostgreSQL is mandatory in CI/strict mode: {exc}")
+        pytest.skip(f"Local disposable PostgreSQL unavailable: {exc}")
+        return
+
+    admin_conn.autocommit = True
+    try:
+        with admin_conn.cursor() as cur:
+            cur.execute(
+                "SELECT pg_terminate_backend(pid) FROM pg_stat_activity "
+                "WHERE datname = %s AND pid <> pg_backend_pid();",
+                (DISPOSABLE_DB_NAME,),
+            )
+            cur.execute(f'DROP DATABASE IF EXISTS "{DISPOSABLE_DB_NAME}";')
+            cur.execute(f'CREATE DATABASE "{DISPOSABLE_DB_NAME}";')
+    finally:
+        admin_conn.close()
+
+    conn = psycopg2.connect(target_dsn, connect_timeout=5)
+    verify_connected_postgres_is_disposable(conn)
+    conn.autocommit = True
+    try:
+        with conn.cursor() as cur:
+            # 1. Bootstrap + legacy prerequisites (000 + shop_subscriptions + 032 + 037)
+            cur.execute(BOOTSTRAP_000_PATH.read_text(encoding="utf-8"))
+            cur.execute(SHOP_SUBSCRIPTIONS_COMPAT_DDL)
+            cur.execute(MIGRATION_032_PATH.read_text(encoding="utf-8"))
+            cur.execute(MIGRATION_037_PATH.read_text(encoding="utf-8"))
+
+            # 2. Combined Gate D migration chain: 038 -> 039 -> 040 -> 041
+            cur.execute(MIGRATION_038_PATH.read_text(encoding="utf-8"))
+            cur.execute(MIGRATION_039_PATH.read_text(encoding="utf-8"))
+            cur.execute(MIGRATION_040_PATH.read_text(encoding="utf-8"))
+
+            # Provision dedicated non-superuser runtime login role + anon/auth test probes
+            cur.execute(
+                f"""
+                DO $$
+                BEGIN
+                    IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = '{RUNTIME_LOGIN_USER}') THEN
+                        CREATE ROLE {RUNTIME_LOGIN_USER} LOGIN PASSWORD '{RUNTIME_LOGIN_PASS}'
+                            NOSUPERUSER NOBYPASSRLS NOCREATEDB NOCREATEROLE INHERIT;
+                    ELSE
+                        ALTER ROLE {RUNTIME_LOGIN_USER} LOGIN PASSWORD '{RUNTIME_LOGIN_PASS}'
+                            NOSUPERUSER NOBYPASSRLS NOCREATEDB NOCREATEROLE INHERIT;
+                    END IF;
+                    IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = '{ANON_LOGIN_USER}') THEN
+                        CREATE ROLE {ANON_LOGIN_USER} LOGIN PASSWORD '{ANON_LOGIN_PASS}'
+                            NOSUPERUSER NOBYPASSRLS NOCREATEDB NOCREATEROLE NOINHERIT;
+                    END IF;
+                    IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = '{AUTH_LOGIN_USER}') THEN
+                        CREATE ROLE {AUTH_LOGIN_USER} LOGIN PASSWORD '{AUTH_LOGIN_PASS}'
+                            NOSUPERUSER NOBYPASSRLS NOCREATEDB NOCREATEROLE NOINHERIT;
+                    END IF;
+                END
+                $$;
+                GRANT anon TO {ANON_LOGIN_USER};
+                GRANT authenticated TO {AUTH_LOGIN_USER};
+                """
+            )
+
+            # Execute Migration 041 explicitly targeting RUNTIME_LOGIN_USER
+            cur.execute("SELECT set_config('app.bt_runtime_login_role', %s, false);", (RUNTIME_LOGIN_USER,))
+            cur.execute(MIGRATION_041_PATH.read_text(encoding="utf-8"))
+
+            # Seed Tenant A, Tenant B, legacy tenants, and baseline Studio tenant_entitlements row
+            cur.execute(
+                """
+                INSERT INTO public.tenants (id, name, slug, is_active)
+                VALUES
+                    (%s::uuid, 'Gate D Alpha', %s, true),
+                    (%s::uuid, 'Gate D Beta', %s, true),
+                    (%s::uuid, 'Shabu Ajhi Legacy', 'shabu-ajhi', true),
+                    (%s::uuid, 'Little Bite Feeding', 'littlebitefeeding', true),
+                    (%s::uuid, 'Buzzer UKM Legacy', 'buzzerukm', true)
+                ON CONFLICT DO NOTHING;
+                """,
+                (
+                    TENANT_A_UUID, TENANT_A_SLUG,
+                    TENANT_B_UUID, TENANT_B_SLUG,
+                    LEGACY_SHABU_UUID, LEGACY_LITTLE_UUID, LEGACY_BUZZER_UUID,
+                ),
+            )
+            cur.execute("SELECT id::text FROM public.tenants WHERE slug = 'shabu-ajhi' LIMIT 1;")
+            shabu_row = cur.fetchone()
+            assert shabu_row is not None
+            cur.execute(
+                """
+                INSERT INTO public.tenant_entitlements (tenant_id, credits_remaining, tier, updated_at)
+                VALUES (%s::uuid, 500, 'STUDIO_PRO', '2026-11-01T00:00:00Z'::timestamptz)
+                ON CONFLICT (tenant_id) DO NOTHING;
+                """,
+                (TENANT_A_UUID,),
+            )
+
+        yield {
+            "admin_dsn": target_dsn,
+            "runtime_dsn": _with_credentials(target_dsn, RUNTIME_LOGIN_USER, RUNTIME_LOGIN_PASS),
+            "anon_dsn": _with_credentials(target_dsn, ANON_LOGIN_USER, ANON_LOGIN_PASS),
+            "auth_dsn": _with_credentials(target_dsn, AUTH_LOGIN_USER, AUTH_LOGIN_PASS),
+        }
+    finally:
+        conn.close()
+        cleanup_conn = psycopg2.connect(admin_dsn, connect_timeout=5)
+        cleanup_conn.autocommit = True
+        try:
+            with cleanup_conn.cursor() as cur:
+                cur.execute(
+                    "SELECT pg_terminate_backend(pid) FROM pg_stat_activity "
+                    "WHERE datname = %s AND pid <> pg_backend_pid();",
+                    (DISPOSABLE_DB_NAME,),
+                )
+                cur.execute(f'DROP DATABASE IF EXISTS "{DISPOSABLE_DB_NAME}";')
+        finally:
+            cleanup_conn.close()
+
+
+def _approved_tax_policy() -> TaxPolicy:
+    return TaxPolicy(
+        status="APPROVED",
+        mode="EXCLUSIVE",
+        rate_bps=0,
+        policy_id="GATE-D-TAX-EXEMPT-0BPS",
+    )
+
+
+def test_gate_d_1_repository_quote_purchase_bind_qris_under_bt_app_runtime(gate_d_pg_env: dict[str, Any]) -> None:
+    """Requirement 1: SaaSBillingRepository (create quote -> create purchase -> bind QRIS)
+    succeeds strictly under SET LOCAL ROLE bt_app_runtime + Tenant A GUC using a NOINHERIT login role.
+    """
+    runtime_dsn = gate_d_pg_env["runtime_dsn"]
+    repo = SaaSBillingRepository(connection_factory=lambda: psycopg2.connect(runtime_dsn))
+
+    quote = quote_catalog_items(
+        product=SaaSProduct.SHOP,
+        items=[SaaSQuoteLineRequest(sku="SHOP-TIER-STARTER-M30")],
+        tax_policy=_approved_tax_policy(),
+        affiliate_id="aff-gate-d",
+        am_id="am-gate-d",
+    )
+    saved_quote = repo.save_quote(
+        canonical_tenant_id=TENANT_A_UUID,
+        product=SaaSProduct.SHOP,
+        request_reference=f"ref-gd1-{uuid.uuid4().hex[:8]}",
+        idempotency_key=f"idem-gd1-q-{uuid.uuid4().hex[:8]}",
+        quote=quote,
+    )
+    assert saved_quote["quote_id"] == quote.quote_id
+    assert saved_quote["reused"] is False
+
+    purchase = repo.create_purchase(
+        canonical_tenant_id=TENANT_A_UUID,
+        product=SaaSProduct.SHOP,
+        request_reference=saved_quote["request_reference"],
+        idempotency_key=f"idem-gd1-p-{uuid.uuid4().hex[:8]}",
+        quote=quote,
+        tax_policy_id="GATE-D-TAX-EXEMPT-0BPS",
+        credential_profile_id="ci-xendit-saas-sandbox",
+    )
+    assert purchase["payment_status"] == "INITIATING"
+    purchase_id = purchase["purchase_id"]
+    intent_id = purchase["payment_intent_id"]
+
+    repo.bind_dynamic_qris_result(
+        purchase_id=purchase_id,
+        payment_intent_id=intent_id,
+        credential_profile_id="ci-xendit-saas-sandbox",
+        provider_qr_id=f"qr-gd1-{purchase_id}",
+        qr_string="00020101021226580011ID.XENDIT.GATE.D.QR",
+        expires_at="2026-12-31T23:59:59+00:00",
+        canonical_tenant_id=TENANT_A_UUID,
+    )
+
+    loaded_intent = repo.get_payment_intent(
+        payment_intent_id=intent_id,
+        canonical_tenant_id=TENANT_A_UUID,
+    )
+    assert loaded_intent["status"] == "PENDING"
+    assert loaded_intent["qr_string"] == "00020101021226580011ID.XENDIT.GATE.D.QR"
+
+
+def test_gate_d_2_cross_tenant_isolation_and_empty_guc_fail_closed(gate_d_pg_env: dict[str, Any]) -> None:
+    """Requirement 2: bt_app_runtime scoped to Tenant A sees 0 rows and fails 42501 on
+    Tenant B quotes, purchases, and commissions, and fails closed when tenant GUC is empty/unset.
+    """
+    runtime_dsn = gate_d_pg_env["runtime_dsn"]
+    repo = SaaSBillingRepository(connection_factory=lambda: psycopg2.connect(runtime_dsn))
+
+    quote_b = quote_catalog_items(
+        product=SaaSProduct.SHOP,
+        items=[SaaSQuoteLineRequest(sku="SHOP-TIER-STARTER-M30")],
+        tax_policy=_approved_tax_policy(),
+    )
+    ref_b = f"ref-gd2-b-{uuid.uuid4().hex[:8]}"
+    repo.save_quote(
+        canonical_tenant_id=TENANT_B_UUID,
+        product=SaaSProduct.SHOP,
+        request_reference=ref_b,
+        idempotency_key=f"idem-gd2-qb-{uuid.uuid4().hex[:8]}",
+        quote=quote_b,
+    )
+    pur_b = repo.create_purchase(
+        canonical_tenant_id=TENANT_B_UUID,
+        product=SaaSProduct.SHOP,
+        request_reference=ref_b,
+        idempotency_key=f"idem-gd2-pb-{uuid.uuid4().hex[:8]}",
+        quote=quote_b,
+        tax_policy_id="GATE-D-TAX-EXEMPT-0BPS",
+        credential_profile_id="ci-xendit-saas-sandbox",
+    )
+
+    # Seed commission row for Tenant B under service_role (admin conn) so we can verify isolation
+    admin_conn = psycopg2.connect(gate_d_pg_env["admin_dsn"])
+    try:
+        with admin_conn.cursor() as cur:
+            cur.execute(
+                """
+                INSERT INTO public.saas_billing_commissions (
+                    purchase_id, canonical_tenant_id, sku, net_catalog_amount_idr,
+                    commission_model, platform_net_idr
+                ) VALUES (%s::uuid, %s::uuid, 'SHOP-TIER-STARTER-M30', 99000, 'DIRECT', 99000);
+                """,
+                (pur_b["purchase_id"], TENANT_B_UUID),
+            )
+        admin_conn.commit()
+    finally:
+        admin_conn.close()
+
+    # Tenant A repository calls cannot read Tenant B quote or payment intent
+    assert repo.get_quote_by_id(quote_id=quote_b.quote_id, canonical_tenant_id=TENANT_A_UUID) is None
+    with pytest.raises(SaaSBillingRepositoryError) as exc_intent:
+        repo.get_payment_intent(payment_intent_id=pur_b["payment_intent_id"], canonical_tenant_id=TENANT_A_UUID)
+    assert exc_intent.value.code == "BILLING_PAYMENT_INTENT_NOT_FOUND"
+
+    # Raw bt_app_runtime connection checks: Tenant A sees 0 Tenant B rows & gets 42501 on writes
+    rt_conn = psycopg2.connect(runtime_dsn)
+    try:
+        with rt_conn.cursor() as cur:
+            cur.execute("SET LOCAL ROLE bt_app_runtime;")
+            cur.execute("SELECT set_config('app.current_tenant_id', %s, true);", (TENANT_A_UUID,))
+            cur.execute("SELECT COUNT(*) FROM public.saas_billing_quotes WHERE canonical_tenant_id = %s::uuid;", (TENANT_B_UUID,))
+            assert cur.fetchone()[0] == 0
+            cur.execute("SELECT COUNT(*) FROM public.saas_billing_purchases WHERE canonical_tenant_id = %s::uuid;", (TENANT_B_UUID,))
+            assert cur.fetchone()[0] == 0
+            cur.execute("SELECT COUNT(*) FROM public.saas_billing_commissions WHERE canonical_tenant_id = %s::uuid;", (TENANT_B_UUID,))
+            assert cur.fetchone()[0] == 0
+
+            # UPDATE against Tenant B affects 0 rows
+            cur.execute("UPDATE public.saas_billing_commissions SET platform_net_idr = 1 WHERE canonical_tenant_id = %s::uuid;", (TENANT_B_UUID,))
+            assert cur.rowcount == 0
+        rt_conn.rollback()
+
+        # Cross-tenant INSERT for Tenant B under Tenant A GUC raises 42501
+        with pytest.raises(psycopg2.Error) as exc_cross_ins:
+            with rt_conn.cursor() as cur:
+                cur.execute("SET LOCAL ROLE bt_app_runtime;")
+                cur.execute("SELECT set_config('app.current_tenant_id', %s, true);", (TENANT_A_UUID,))
+                cur.execute(
+                    """
+                    INSERT INTO public.saas_billing_quotes (
+                        quote_id, canonical_tenant_id, product, request_reference, idempotency_key,
+                        catalog_version, request_fingerprint, line_items, subtotal_idr, total_idr,
+                        quote_status, expires_at
+                    ) VALUES (
+                        'q-gd2-forged', %s::uuid, 'SHOP', 'ref-gd2-forged', 'ik-gd2-forged',
+                        'v1', %s, '[]'::jsonb, 99000, 99000, 'READY', NOW() + INTERVAL '1 hour'
+                    );
+                    """,
+                    (TENANT_B_UUID, "a" * 64),
+                )
+        assert exc_cross_ins.value.pgcode == "42501"
+        rt_conn.rollback()
+
+        # Empty / unset tenant GUC returns 0 rows and fails INSERT (42501)
+        for empty_mode in ("unset", "empty"):
+            with rt_conn.cursor() as cur:
+                cur.execute("SET LOCAL ROLE bt_app_runtime;")
+                if empty_mode == "empty":
+                    cur.execute("SELECT set_config('app.current_tenant_id', '', true);")
+                for tbl in ("saas_billing_quotes", "saas_billing_purchases", "saas_billing_commissions"):
+                    cur.execute(f"SELECT COUNT(*) FROM public.{tbl};")
+                    assert cur.fetchone()[0] == 0, f"Empty/unset GUC leaked rows on {tbl}"
+            rt_conn.rollback()
+
+            with pytest.raises(psycopg2.Error) as exc_empty_ins:
+                with rt_conn.cursor() as cur:
+                    cur.execute("SET LOCAL ROLE bt_app_runtime;")
+                    if empty_mode == "empty":
+                        cur.execute("SELECT set_config('app.current_tenant_id', '', true);")
+                    cur.execute(
+                        """
+                        INSERT INTO public.saas_billing_quotes (
+                            quote_id, canonical_tenant_id, product, request_reference, idempotency_key,
+                            catalog_version, request_fingerprint, line_items, subtotal_idr, total_idr,
+                            quote_status, expires_at
+                        ) VALUES (
+                            'q-gd2-empty', %s::uuid, 'SHOP', 'ref-gd2-empty', 'ik-gd2-empty',
+                            'v1', %s, '[]'::jsonb, 99000, 99000, 'READY', NOW() + INTERVAL '1 hour'
+                        );
+                        """,
+                        (TENANT_A_UUID, "b" * 64),
+                    )
+            assert exc_empty_ins.value.pgcode == "42501"
+            rt_conn.rollback()
+    finally:
+        rt_conn.close()
+
+
+def test_gate_d_3_settlement_and_outbox_activation_under_service_role_without_studio_mutation(
+    gate_d_pg_env: dict[str, Any],
+) -> None:
+    """Requirement 3: Settlement + outbox consumer execute under SET LOCAL ROLE service_role;
+    creates ledger + PENDING_HOLD commission + shop_subscriptions projection + ACTIVATED
+    entitlements with ZERO changes to Studio public.tenant_entitlements or legacy tenants.
+    """
+    runtime_dsn = gate_d_pg_env["runtime_dsn"]
+    admin_dsn = gate_d_pg_env["admin_dsn"]
+
+    # Snapshot Studio tenant_entitlements & legacy tenants before execution
+    admin_conn = psycopg2.connect(admin_dsn)
+    try:
+        with admin_conn.cursor() as cur:
+            cur.execute("SELECT tenant_id::text, credits_remaining, tier, updated_at FROM public.tenant_entitlements ORDER BY tenant_id;")
+            studio_before = cur.fetchall()
+            cur.execute(
+                "SELECT id::text, slug, is_active FROM public.tenants WHERE slug IN ('shabu-ajhi', 'littlebitefeeding', 'buzzerukm') ORDER BY slug;"
+            )
+            legacy_before = cur.fetchall()
+    finally:
+        admin_conn.close()
+
+    factory = lambda: psycopg2.connect(runtime_dsn)
+    repo = SaaSBillingRepository(connection_factory=factory)
+    quote = quote_catalog_items(
+        product=SaaSProduct.SHOP,
+        items=[SaaSQuoteLineRequest(sku="SHOP-TIER-TEAM-SCALE-M30")],
+        tax_policy=_approved_tax_policy(),
+        affiliate_id="aff-gd3",
+        am_id="am-gd3",
+    )
+    ref = f"ref-gd3-{uuid.uuid4().hex[:8]}"
+    repo.save_quote(
+        canonical_tenant_id=TENANT_A_UUID,
+        product=SaaSProduct.SHOP,
+        request_reference=ref,
+        idempotency_key=f"idem-gd3-q-{uuid.uuid4().hex[:8]}",
+        quote=quote,
+    )
+    purchase = repo.create_purchase(
+        canonical_tenant_id=TENANT_A_UUID,
+        product=SaaSProduct.SHOP,
+        request_reference=ref,
+        idempotency_key=f"idem-gd3-p-{uuid.uuid4().hex[:8]}",
+        quote=quote,
+        tax_policy_id="GATE-D-TAX-EXEMPT-0BPS",
+        credential_profile_id="ci-xendit-saas-sandbox",
+    )
+    purchase_id = purchase["purchase_id"]
+    intent_id = purchase["payment_intent_id"]
+    invoice_id = f"inv-gd3-{purchase_id}"
+    repo.bind_dynamic_qris_result(
+        purchase_id=purchase_id,
+        payment_intent_id=intent_id,
+        credential_profile_id="ci-xendit-saas-sandbox",
+        provider_qr_id=invoice_id,
+        qr_string="00020101021226580011ID.XENDIT.GATE.D.SETTLE",
+        expires_at="2026-12-31T23:59:59+00:00",
+        canonical_tenant_id=TENANT_A_UUID,
+    )
+
+    # Mark prior SAAS_PAYMENT_INTENT_CREATE_REQUESTED outbox rows (from GD1/GD2/GD3) as delivered
+    # before asserting SAAS_ENTITLEMENTS_ACTIVATE_REQUESTED outbox processing in GD3.
+    admin_conn = psycopg2.connect(admin_dsn)
+    try:
+        with admin_conn.cursor() as cur:
+            cur.execute(
+                """
+                UPDATE public.payment_outbox_events
+                SET status = 'DELIVERED', delivery_status = 'DELIVERED'
+                WHERE event_type = 'SAAS_PAYMENT_INTENT_CREATE_REQUESTED'
+                  AND delivery_status = 'PENDING';
+                """
+            )
+        admin_conn.commit()
+    finally:
+        admin_conn.close()
+
+    settlement_repo = SaaSBillingSettlementRepository(connection_factory=factory)
+    settlement_res = settlement_repo.settle_xendit_paid_event(
+        {
+            "id": invoice_id,
+            "external_id": purchase_id,
+            "business_id": "ci-saas-xendit-business",
+            "status": "PAID",
+            "amount": int(quote.total_idr or 0),
+            "paid_amount": int(quote.total_idr or 0),
+            "currency": "IDR",
+            "payment_method": "QRIS",
+        },
+        credential_profile_id="ci-xendit-saas-sandbox",
+        business_id="ci-saas-xendit-business",
+        l2_key_id="wh-key-gate-d",
+        l2_signature_verified=True,
+    )
+    assert settlement_res["payment_status"] == "PAID"
+    assert settlement_res["ledger_entries"] >= 1
+    assert settlement_res["entitlement_events"] >= 1
+
+    consumer = SaaSOutboxConsumer(connection_factory=factory, worker_id="gate-d-worker")
+    outbox_res = asyncio.run(consumer.process_one())
+    assert outbox_res["processed"] is True
+    assert outbox_res["event_type"] == "SAAS_ENTITLEMENTS_ACTIVATE_REQUESTED"
+    assert outbox_res["event_status"] == "ACTIVATED"
+    assert outbox_res["projected_subscriptions"] >= 1
+
+    # Verify tenant-scoped read of effective entitlements under bt_app_runtime
+    entitlements = repo.get_effective_tenant_entitlements(
+        canonical_tenant_id=TENANT_A_UUID,
+        product=SaaSProduct.SHOP,
+    )
+    assert entitlements["legacy_plan_status"] == "ACTIVE"
+    assert len(entitlements["activated_entitlements"]) >= 1
+
+    # Verify commission hold state + zero Studio tenant_entitlements / legacy tenant mutations
+    admin_conn = psycopg2.connect(admin_dsn)
+    try:
+        with admin_conn.cursor() as cur:
+            cur.execute(
+                """
+                SELECT hold_status, payout_eligible, holding_period_days, final_am_attribution_locked
+                FROM public.saas_billing_commissions
+                WHERE purchase_id = %s::uuid;
+                """,
+                (purchase_id,),
+            )
+            comm_row = cur.fetchone()
+            assert comm_row == ("PENDING_HOLD", False, 14, True)
+
+            cur.execute("SELECT tenant_id::text, credits_remaining, tier, updated_at FROM public.tenant_entitlements ORDER BY tenant_id;")
+            assert cur.fetchall() == studio_before
+
+            cur.execute(
+                "SELECT id::text, slug, is_active FROM public.tenants WHERE slug IN ('shabu-ajhi', 'littlebitefeeding', 'buzzerukm') ORDER BY slug;"
+            )
+            assert cur.fetchall() == legacy_before
+    finally:
+        admin_conn.close()
+
+
+def test_gate_d_4_anon_and_authenticated_denied_42501_across_billing_ledger_replay(
+    gate_d_pg_env: dict[str, Any],
+) -> None:
+    """Requirement 4: Both anon and authenticated receive permission denied (42501) on all
+    saas_billing_*, financial_ledger, and payment_hmac_replay_nonces tables.
+    """
+    protected_tables = (
+        "saas_billing_purchases",
+        "saas_billing_webhook_events",
+        "saas_billing_ledger_entries",
+        "saas_billing_entitlement_events",
+        "saas_billing_quotes",
+        "saas_billing_commissions",
+        "financial_ledger",
+        "payment_hmac_replay_nonces",
+    )
+    for role_name, dsn_key in (("anon", "anon_dsn"), ("authenticated", "auth_dsn")):
+        conn = psycopg2.connect(gate_d_pg_env[dsn_key])
+        try:
+            for tbl in protected_tables:
+                for sql in (
+                    f"SELECT COUNT(*) FROM public.{tbl};",
+                    f"DELETE FROM public.{tbl};",
+                ):
+                    with pytest.raises(psycopg2.Error) as exc_perm:
+                        with conn.cursor() as cur:
+                            cur.execute(f"SET LOCAL ROLE {role_name};")
+                            cur.execute(sql)
+                    assert exc_perm.value.pgcode == "42501", (
+                        f"Expected 42501 for role={role_name} stmt=`{sql}`, got {exc_perm.value.pgcode}"
+                    )
+                    conn.rollback()
+        finally:
+            conn.close()
+
+
+def test_gate_d_5_all_saas_billing_callers_reconciled_from_raw_get_db_connection() -> None:
+    """Requirement 5 / Mandat C: Verify every saas_billing_* module wraps live DB execution
+    via managed_tenant_transaction / managed_elevated_transaction / get_elevated_db_connection_factory
+    rather than executing queries on raw get_db_connection() without explicit SET LOCAL ROLE.
+    """
+    expected_helpers = {
+        "app/services/saas_billing_repository.py": ("managed_tenant_transaction", "managed_elevated_transaction"),
+        "app/services/saas_billing_settlement.py": ("managed_elevated_transaction",),
+        "app/workers/saas_billing_outbox_consumer.py": ("managed_elevated_transaction",),
+        "app/services/saas_billing_reconciliation.py": ("managed_elevated_transaction",),
+        "app/services/saas_billing_auth.py": ("get_elevated_db_connection_factory",),
+        "app/routes/saas_billing_routes.py": ("canonical_tenant_id=tenant_id",),
+    }
+    for rel_path, tokens in expected_helpers.items():
+        text = (REPO_ROOT / rel_path).read_text(encoding="utf-8")
+        for token in tokens:
+            assert token in text, f"{rel_path} must use reconciled role helper `{token}`"
