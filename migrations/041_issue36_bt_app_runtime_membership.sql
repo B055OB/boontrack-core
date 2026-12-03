@@ -41,7 +41,7 @@ BEGIN
             USING ERRCODE = '42501';
     END IF;
 
-    SELECT rolname, rolsuper, rolbypassrls
+    SELECT rolname, rolcanlogin, rolsuper, rolbypassrls, rolcreatedb, rolcreaterole
       INTO v_bt_rec
       FROM pg_roles
      WHERE rolname = 'bt_app_runtime';
@@ -52,7 +52,15 @@ BEGIN
         IF v_bt_rec.rolsuper OR v_bt_rec.rolbypassrls THEN
             RAISE EXCEPTION 'SECURITY_VIOLATION: bt_app_runtime must not have SUPERUSER or BYPASSRLS';
         END IF;
-        ALTER ROLE bt_app_runtime NOLOGIN NOCREATEDB NOCREATEROLE;
+        IF v_bt_rec.rolcanlogin THEN
+            ALTER ROLE bt_app_runtime NOLOGIN;
+        END IF;
+        IF v_bt_rec.rolcreatedb THEN
+            ALTER ROLE bt_app_runtime NOCREATEDB;
+        END IF;
+        IF v_bt_rec.rolcreaterole THEN
+            ALTER ROLE bt_app_runtime NOCREATEROLE;
+        END IF;
     END IF;
 END
 $$;

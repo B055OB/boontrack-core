@@ -390,7 +390,9 @@ def test_migration_041_and_rollback_structure_and_guards():
 
     assert "NOLOGIN NOSUPERUSER NOBYPASSRLS NOCREATEDB NOCREATEROLE" in fwd_exec
     assert "SECURITY_VIOLATION: bt_app_runtime must not have SUPERUSER or BYPASSRLS" in fwd_exec
-    assert "ALTER ROLE bt_app_runtime NOLOGIN NOCREATEDB NOCREATEROLE;" in fwd_exec
+    assert "ALTER ROLE bt_app_runtime NOLOGIN;" in fwd_exec
+    assert "ALTER ROLE bt_app_runtime NOCREATEDB;" in fwd_exec
+    assert "ALTER ROLE bt_app_runtime NOCREATEROLE;" in fwd_exec
     assert "ALTER ROLE bt_app_runtime NOLOGIN NOSUPERUSER" not in fwd_exec, (
         "Migration 041 must NOT issue ALTER ROLE ... NOSUPERUSER/NOBYPASSRLS (blocked for PG 16/17 non-superuser CREATEROLE)"
     )
