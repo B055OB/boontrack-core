@@ -19,6 +19,38 @@ from app.services.payment.gateway_xendit import XenditAdapter
 
 logger = logging.getLogger("SAAS_BILLING_XENDIT")
 DEFAULT_QRIS_EXPIRY_SECONDS = 900
+APPROVED_SHARED_SANDBOX_BUSINESS_ID = "6a927de9995fb713cea5018a"
+
+
+def _allows_shared_sandbox_verification_token(
+    *,
+    environment: str,
+    business_id: str,
+    secret_key: str,
+    callback_token: str,
+    env: Mapping[str, str],
+) -> bool:
+    """Allow shared Xendit Webhook Verification Token ONLY when all 6 strict invariants hold."""
+    if environment != "sandbox":
+        return False
+    if business_id != APPROVED_SHARED_SANDBOX_BUSINESS_ID:
+        return False
+    if not str(env.get("SAAS_XENDIT_SANDBOX_CALLBACK_TOKEN", "")).strip():
+        return False
+    if str(env.get("SAAS_BILLING_LIVE_ENABLED", "")).strip().lower() == "true":
+        return False
+    xendit_env = str(env.get("XENDIT_ENV", "sandbox")).strip().lower()
+    if xendit_env and xendit_env != "sandbox":
+        return False
+    if secret_key.lower().startswith("xnd_production_"):
+        return False
+    onlineboost_secret = str(env.get("XENDIT_SECRET_KEY", "")).strip()
+    if onlineboost_secret and hmac.compare_digest(secret_key, onlineboost_secret):
+        return False
+    live_token = str(env.get("XENDIT_LIVE_CALLBACK_TOKEN", "")).strip()
+    if live_token and hmac.compare_digest(callback_token, live_token):
+        return False
+    return True
 
 
 def redact_qr_string(qr_string: str | None) -> str:
@@ -50,6 +82,8 @@ class SaaSXenditSandboxProfile:
         environment = str(env.get("SAAS_XENDIT_ENV", "")).strip().lower()
         if environment != "sandbox":
             raise SaaSXenditProfileError("BILLING_XENDIT_SANDBOX_ONLY")
+        if str(env.get("SAAS_BILLING_LIVE_ENABLED", "")).strip().lower() == "true":
+            raise SaaSXenditProfileError("BILLING_XENDIT_SANDBOX_ONLY")
         if any(
             str(env.get(key, "")).strip().lower() in {"production", "prod", "live"}
             for key in ("APP_ENV", "ENV", "ENVIRONMENT", "BOONTRACK_ENV", "NODE_ENV", "RAILWAY_ENVIRONMENT")
@@ -66,9 +100,28 @@ class SaaSXenditSandboxProfile:
             raise SaaSXenditProfileError("BILLING_PROVIDER_PROFILE_UNAVAILABLE")
         if len(secret_key) < 16 or len(callback_token) < 16:
             raise SaaSXenditProfileError("BILLING_PROVIDER_PROFILE_INVALID")
-        if secret_key == str(env.get("XENDIT_SECRET_KEY", "")).strip():
+        if secret_key.lower().startswith("xnd_production_"):
+            raise SaaSXenditProfileError("BILLING_XENDIT_LIVE_CREDENTIAL_FORBIDDEN")
+        onlineboost_secret_key = str(env.get("XENDIT_SECRET_KEY", "")).strip()
+        live_secret_keys = {
+            str(env.get(k, "")).strip()
+            for k in ("XENDIT_LIVE_SECRET_KEY", "XENDIT_PRODUCTION_SECRET_KEY")
+            if str(env.get(k, "")).strip()
+        }
+        if (onlineboost_secret_key and secret_key == onlineboost_secret_key) or (secret_key in live_secret_keys):
             raise SaaSXenditProfileError("BILLING_ONLINEBOOST_CREDENTIAL_REUSE_FORBIDDEN")
-        if callback_token == str(env.get("XENDIT_CALLBACK_TOKEN", "")).strip():
+        onlineboost_callback_token = str(env.get("XENDIT_CALLBACK_TOKEN", "")).strip()
+        if onlineboost_callback_token and hmac.compare_digest(callback_token, onlineboost_callback_token):
+            if not _allows_shared_sandbox_verification_token(
+                environment=environment,
+                business_id=business_id,
+                secret_key=secret_key,
+                callback_token=callback_token,
+                env=env,
+            ):
+                raise SaaSXenditProfileError("BILLING_ONLINEBOOST_CALLBACK_REUSE_FORBIDDEN")
+        live_callback_token = str(env.get("XENDIT_LIVE_CALLBACK_TOKEN", "")).strip()
+        if live_callback_token and hmac.compare_digest(callback_token, live_callback_token):
             raise SaaSXenditProfileError("BILLING_ONLINEBOOST_CALLBACK_REUSE_FORBIDDEN")
         local_test = str(env.get("APP_ENV", "")).strip().lower() == "test"
         if not (api_url.startswith("https://") or (api_url.startswith("http://127.0.0.1") and local_test)):

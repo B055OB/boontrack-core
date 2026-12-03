@@ -97,11 +97,80 @@ class TestSaaSBillingRoutesFailClosed(unittest.IsolatedAsyncioTestCase):
             "SAAS_XENDIT_SANDBOX_SECRET_KEY": "onlineboost_secret_key_123456",
             "SAAS_XENDIT_SANDBOX_CALLBACK_TOKEN": "saas_sandbox_callback_token_123456",
             "SAAS_XENDIT_SANDBOX_BUSINESS_ID": "business_saas_staging",
+            "SAAS_XENDIT_SANDBOX_API_URL": "https://api.xendit.co",
             "SAAS_XENDIT_SANDBOX_WEBHOOK_URL": "https://api-staging.boontrack.com/api/v1/saas-billing/webhooks/xendit",
             "XENDIT_SECRET_KEY": "onlineboost_secret_key_123456",
         }
         with self.assertRaisesRegex(SaaSXenditProfileError, "BILLING_ONLINEBOOST_CREDENTIAL_REUSE_FORBIDDEN"):
             SaaSXenditSandboxProfile.from_env(env)
+
+    def test_shared_sandbox_verification_token_allowed_only_under_six_strict_conditions(self):
+        shared_sbx_token = "shared_sbx_verification_token_6a927de9"
+        base_env = {
+            "SAAS_XENDIT_ENV": "sandbox",
+            "SAAS_BILLING_LIVE_ENABLED": "false",
+            "SAAS_XENDIT_SANDBOX_PROFILE_ID": "boontrack-saas-staging-v1",
+            "SAAS_XENDIT_SANDBOX_SECRET_KEY": "xnd_development_saas_distinct_key_01",
+            "SAAS_XENDIT_SANDBOX_CALLBACK_TOKEN": shared_sbx_token,
+            "SAAS_XENDIT_SANDBOX_BUSINESS_ID": "6a927de9995fb713cea5018a",
+            "SAAS_XENDIT_SANDBOX_API_URL": "https://api.xendit.co",
+            "SAAS_XENDIT_SANDBOX_WEBHOOK_URL": "https://core-staging.boontrack.com/webhooks/xendit",
+            "XENDIT_ENV": "sandbox",
+            "XENDIT_SECRET_KEY": "xnd_development_onlineboost_other_key_02",
+            "XENDIT_CALLBACK_TOKEN": shared_sbx_token,
+        }
+
+        # Positive: approved sandbox business account + isolated secret key + explicit dedicated token
+        profile = SaaSXenditSandboxProfile.from_env(base_env)
+        self.assertEqual(profile.business_id, "6a927de9995fb713cea5018a")
+        self.assertEqual(profile.callback_token, shared_sbx_token)
+        self.assertNotEqual(profile.secret_key, base_env["XENDIT_SECRET_KEY"])
+
+        # Negative 1: live/production flags must fail closed
+        for bad_live in (
+            {"SAAS_XENDIT_ENV": "live"},
+            {"SAAS_BILLING_LIVE_ENABLED": "true"},
+            {"XENDIT_ENV": "production"},
+        ):
+            with self.assertRaises(SaaSXenditProfileError):
+                SaaSXenditSandboxProfile.from_env({**base_env, **bad_live})
+
+        # Negative 2: different business_id must reject shared callback token
+        with self.assertRaisesRegex(SaaSXenditProfileError, "BILLING_ONLINEBOOST_CALLBACK_REUSE_FORBIDDEN"):
+            SaaSXenditSandboxProfile.from_env(
+                {**base_env, "SAAS_XENDIT_SANDBOX_BUSINESS_ID": "other-sandbox-business-id"}
+            )
+
+        # Negative 3: missing dedicated SAAS_XENDIT_SANDBOX_CALLBACK_TOKEN never falls back to XENDIT_CALLBACK_TOKEN
+        no_dedicated_token = dict(base_env)
+        no_dedicated_token.pop("SAAS_XENDIT_SANDBOX_CALLBACK_TOKEN")
+        with self.assertRaisesRegex(SaaSXenditProfileError, "BILLING_PROVIDER_PROFILE_UNAVAILABLE"):
+            SaaSXenditSandboxProfile.from_env(no_dedicated_token)
+
+        # Negative 4 & 5: secret key collision with XENDIT_SECRET_KEY or live xnd_production_ key fails closed
+        with self.assertRaisesRegex(SaaSXenditProfileError, "BILLING_ONLINEBOOST_CREDENTIAL_REUSE_FORBIDDEN"):
+            SaaSXenditSandboxProfile.from_env(
+                {**base_env, "SAAS_XENDIT_SANDBOX_SECRET_KEY": base_env["XENDIT_SECRET_KEY"]}
+            )
+        with self.assertRaisesRegex(SaaSXenditProfileError, "BILLING_XENDIT_LIVE_CREDENTIAL_FORBIDDEN"):
+            SaaSXenditSandboxProfile.from_env(
+                {**base_env, "SAAS_XENDIT_SANDBOX_SECRET_KEY": "xnd_production_forbidden_live_key_01"}
+            )
+        with self.assertRaisesRegex(SaaSXenditProfileError, "BILLING_ONLINEBOOST_CALLBACK_REUSE_FORBIDDEN"):
+            SaaSXenditSandboxProfile.from_env(
+                {**base_env, "XENDIT_LIVE_CALLBACK_TOKEN": shared_sbx_token}
+            )
+
+        # Negative 6: SaaSXenditProvider never falls back to XENDIT_CALLBACK_TOKEN when profile token differs
+        from app.services.saas_billing_xendit import SaaSXenditProvider
+
+        distinct_provider = SaaSXenditProvider(
+            profile=SaaSXenditSandboxProfile.from_env(
+                {**base_env, "SAAS_XENDIT_SANDBOX_CALLBACK_TOKEN": "distinct_saas_token_123456"}
+            )
+        )
+        self.assertTrue(distinct_provider.verify_callback_token("distinct_saas_token_123456"))
+        self.assertFalse(distinct_provider.verify_callback_token(shared_sbx_token))
 
     async def test_saas_provider_forwards_expires_at_and_omits_checkout_url(self):
         env = {
