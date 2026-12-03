@@ -91,13 +91,58 @@ BEGIN
         END IF;
 
         IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'bt_app_runtime') THEN
-            EXECUTE format('REVOKE bt_app_runtime FROM %I;', v_target_role);
+            BEGIN
+                EXECUTE format('REVOKE bt_app_runtime FROM %I;', v_target_role);
+            EXCEPTION WHEN insufficient_privilege THEN
+                NULL;
+            END;
+            IF EXISTS (
+                SELECT 1
+                FROM pg_auth_members am
+                JOIN pg_roles r ON r.oid = am.roleid
+                JOIN pg_roles m ON m.oid = am.member
+                WHERE r.rolname = 'bt_app_runtime'
+                  AND m.rolname = v_target_role
+            ) THEN
+                RAISE EXCEPTION 'MIGRATION_041_ROLLBACK_REVOKE_FAILED: Role % still holds bt_app_runtime and % lacks privilege to revoke it.', v_target_role, current_user
+                    USING ERRCODE = '42501';
+            END IF;
         END IF;
         IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'service_role') THEN
-            EXECUTE format('REVOKE service_role FROM %I;', v_target_role);
+            BEGIN
+                EXECUTE format('REVOKE service_role FROM %I;', v_target_role);
+            EXCEPTION WHEN insufficient_privilege THEN
+                NULL;
+            END;
+            IF EXISTS (
+                SELECT 1
+                FROM pg_auth_members am
+                JOIN pg_roles r ON r.oid = am.roleid
+                JOIN pg_roles m ON m.oid = am.member
+                WHERE r.rolname = 'service_role'
+                  AND m.rolname = v_target_role
+            ) THEN
+                RAISE EXCEPTION 'MIGRATION_041_ROLLBACK_REVOKE_FAILED: Role % still holds service_role and % lacks privilege to revoke it.', v_target_role, current_user
+                    USING ERRCODE = '42501';
+            END IF;
         END IF;
         IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'bt_replay_cleanup') THEN
-            EXECUTE format('REVOKE bt_replay_cleanup FROM %I;', v_target_role);
+            BEGIN
+                EXECUTE format('REVOKE bt_replay_cleanup FROM %I;', v_target_role);
+            EXCEPTION WHEN insufficient_privilege THEN
+                NULL;
+            END;
+            IF EXISTS (
+                SELECT 1
+                FROM pg_auth_members am
+                JOIN pg_roles r ON r.oid = am.roleid
+                JOIN pg_roles m ON m.oid = am.member
+                WHERE r.rolname = 'bt_replay_cleanup'
+                  AND m.rolname = v_target_role
+            ) THEN
+                RAISE EXCEPTION 'MIGRATION_041_ROLLBACK_REVOKE_FAILED: Role % still holds bt_replay_cleanup and % lacks privilege to revoke it.', v_target_role, current_user
+                    USING ERRCODE = '42501';
+            END IF;
         END IF;
     END LOOP;
 END

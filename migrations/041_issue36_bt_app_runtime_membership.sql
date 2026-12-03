@@ -30,18 +30,29 @@ BEGIN;
 
 -- -----------------------------------------------------------------------------
 -- 1. Enforce fail-closed non-login, non-superuser, non-bypassrls attributes on bt_app_runtime
+--    (PG 16/17 non-superuser CREATEROLE compatible: never emit ALTER ROLE ... NOSUPERUSER/NOBYPASSRLS)
 -- -----------------------------------------------------------------------------
 DO $$
+DECLARE
+    v_bt_rec RECORD;
 BEGIN
     IF current_user IN ('anon', 'authenticated') THEN
         RAISE EXCEPTION 'MIGRATION_041_FORBIDDEN_ROLE: Migration 041 cannot execute as %.', current_user
             USING ERRCODE = '42501';
     END IF;
 
-    IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'bt_app_runtime') THEN
+    SELECT rolname, rolsuper, rolbypassrls
+      INTO v_bt_rec
+      FROM pg_roles
+     WHERE rolname = 'bt_app_runtime';
+
+    IF NOT FOUND THEN
         CREATE ROLE bt_app_runtime NOLOGIN NOSUPERUSER NOBYPASSRLS NOCREATEDB NOCREATEROLE;
     ELSE
-        ALTER ROLE bt_app_runtime NOLOGIN NOSUPERUSER NOBYPASSRLS NOCREATEDB NOCREATEROLE;
+        IF v_bt_rec.rolsuper OR v_bt_rec.rolbypassrls THEN
+            RAISE EXCEPTION 'SECURITY_VIOLATION: bt_app_runtime must not have SUPERUSER or BYPASSRLS';
+        END IF;
+        ALTER ROLE bt_app_runtime NOLOGIN NOCREATEDB NOCREATEROLE;
     END IF;
 END
 $$;
@@ -128,17 +139,81 @@ BEGIN
     -- Runtime principal: ONLY bt_app_runtime, NEVER service_role or bt_replay_cleanup
     EXECUTE format('ALTER ROLE %I NOINHERIT;', v_runtime_login_role);
     EXECUTE format('GRANT bt_app_runtime TO %I;', v_runtime_login_role);
-    EXECUTE format('REVOKE service_role FROM %I;', v_runtime_login_role);
+
+    BEGIN
+        EXECUTE format('REVOKE service_role FROM %I;', v_runtime_login_role);
+    EXCEPTION WHEN insufficient_privilege THEN
+        NULL;
+    END;
+    IF EXISTS (
+        SELECT 1
+        FROM pg_auth_members am
+        JOIN pg_roles r ON r.oid = am.roleid
+        JOIN pg_roles m ON m.oid = am.member
+        WHERE r.rolname = 'service_role'
+          AND m.rolname = v_runtime_login_role
+    ) THEN
+        RAISE EXCEPTION 'MIGRATION_041_FORBIDDEN_MEMBERSHIP_REMAINS: Runtime role % still holds service_role and % lacks privilege to revoke it.', v_runtime_login_role, current_user
+            USING ERRCODE = '42501';
+    END IF;
+
     IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'bt_replay_cleanup') THEN
-        EXECUTE format('REVOKE bt_replay_cleanup FROM %I;', v_runtime_login_role);
+        BEGIN
+            EXECUTE format('REVOKE bt_replay_cleanup FROM %I;', v_runtime_login_role);
+        EXCEPTION WHEN insufficient_privilege THEN
+            NULL;
+        END;
+        IF EXISTS (
+            SELECT 1
+            FROM pg_auth_members am
+            JOIN pg_roles r ON r.oid = am.roleid
+            JOIN pg_roles m ON m.oid = am.member
+            WHERE r.rolname = 'bt_replay_cleanup'
+              AND m.rolname = v_runtime_login_role
+        ) THEN
+            RAISE EXCEPTION 'MIGRATION_041_FORBIDDEN_MEMBERSHIP_REMAINS: Runtime role % still holds bt_replay_cleanup and % lacks privilege to revoke it.', v_runtime_login_role, current_user
+                USING ERRCODE = '42501';
+        END IF;
     END IF;
 
     -- Worker principal: ONLY service_role, NEVER bt_app_runtime or bt_replay_cleanup
     EXECUTE format('ALTER ROLE %I NOINHERIT;', v_worker_login_role);
     EXECUTE format('GRANT service_role TO %I;', v_worker_login_role);
-    EXECUTE format('REVOKE bt_app_runtime FROM %I;', v_worker_login_role);
+
+    BEGIN
+        EXECUTE format('REVOKE bt_app_runtime FROM %I;', v_worker_login_role);
+    EXCEPTION WHEN insufficient_privilege THEN
+        NULL;
+    END;
+    IF EXISTS (
+        SELECT 1
+        FROM pg_auth_members am
+        JOIN pg_roles r ON r.oid = am.roleid
+        JOIN pg_roles m ON m.oid = am.member
+        WHERE r.rolname = 'bt_app_runtime'
+          AND m.rolname = v_worker_login_role
+    ) THEN
+        RAISE EXCEPTION 'MIGRATION_041_FORBIDDEN_MEMBERSHIP_REMAINS: Worker role % still holds bt_app_runtime and % lacks privilege to revoke it.', v_worker_login_role, current_user
+            USING ERRCODE = '42501';
+    END IF;
+
     IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'bt_replay_cleanup') THEN
-        EXECUTE format('REVOKE bt_replay_cleanup FROM %I;', v_worker_login_role);
+        BEGIN
+            EXECUTE format('REVOKE bt_replay_cleanup FROM %I;', v_worker_login_role);
+        EXCEPTION WHEN insufficient_privilege THEN
+            NULL;
+        END;
+        IF EXISTS (
+            SELECT 1
+            FROM pg_auth_members am
+            JOIN pg_roles r ON r.oid = am.roleid
+            JOIN pg_roles m ON m.oid = am.member
+            WHERE r.rolname = 'bt_replay_cleanup'
+              AND m.rolname = v_worker_login_role
+        ) THEN
+            RAISE EXCEPTION 'MIGRATION_041_FORBIDDEN_MEMBERSHIP_REMAINS: Worker role % still holds bt_replay_cleanup and % lacks privilege to revoke it.', v_worker_login_role, current_user
+                USING ERRCODE = '42501';
+        END IF;
     END IF;
 END
 $$;
@@ -273,7 +348,22 @@ BEGIN
             FOREACH member_role IN ARRAY ARRAY['anon', 'authenticated']
             LOOP
                 IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = member_role) THEN
-                    EXECUTE format('REVOKE %I FROM %I;', target_role, member_role);
+                    BEGIN
+                        EXECUTE format('REVOKE %I FROM %I;', target_role, member_role);
+                    EXCEPTION WHEN insufficient_privilege THEN
+                        NULL;
+                    END;
+                    IF EXISTS (
+                        SELECT 1
+                        FROM pg_auth_members am
+                        JOIN pg_roles r ON r.oid = am.roleid
+                        JOIN pg_roles m ON m.oid = am.member
+                        WHERE r.rolname = target_role
+                          AND m.rolname = member_role
+                    ) THEN
+                        RAISE EXCEPTION 'MIGRATION_041_FORBIDDEN_MEMBERSHIP_REMAINS: Role % still holds forbidden membership in % and % lacks privilege to revoke it.', member_role, target_role, current_user
+                            USING ERRCODE = '42501';
+                    END IF;
                 END IF;
             END LOOP;
         END IF;

@@ -20,6 +20,8 @@ Pastikan seluruh env Deployment/Staging terkonfigurasi terpisah sebelum eksekusi
 - `BT_DB_RUNTIME_LOGIN_ROLE` (`DATABASE_URL` / `POSTGRES_USER`) != `BT_DB_WORKER_LOGIN_ROLE` (`WORKER_DATABASE_URL` / `WORKER_POSTGRES_USER`)
 - Keduanya != `BT_DB_MIGRATION_PRINCIPAL` (`postgres`, `postgres.*`, `supabase_admin`, `bt_migration_owner`)
 
+> **Kompatibilitas PostgreSQL 16/17 Non-Superuser `CREATEROLE`:** Pada Supabase PG 17, principal migrasi `postgres` bersifat non-superuser (`rolsuper = false`, `rolcreaterole = true`). Oleh karena itu Migration `041` **tidak** mengeksekusi `ALTER ROLE ... NOSUPERUSER/NOBYPASSRLS` terhadap `bt_app_runtime` eksisting, melainkan memvalidasi `rolsuper = false AND rolbypassrls = false` secara fail-closed lalu menjalankan `ALTER ROLE bt_app_runtime NOLOGIN NOCREATEDB NOCREATEROLE;`, dan seluruh statement `REVOKE` mengecek `pg_auth_members` secara fail-closed bila menghadapi `insufficient_privilege`. Pastikan principal migrasi memegang `ADMIN OPTION` (atau pemilik) terhadap `bt_app_runtime`, `service_role`, `<BT_DB_RUNTIME_LOGIN_ROLE>`, dan `<BT_DB_WORKER_LOGIN_ROLE>`.
+
 ```sql
 -- 1. Pastikan dedicated runtime & worker login roles ada dan bersifat LOGIN, NOSUPERUSER, NOBYPASSRLS
 SELECT rolname, rolcanlogin, rolsuper, rolbypassrls, rolcreatedb, rolcreaterole, rolinherit

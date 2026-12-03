@@ -389,6 +389,13 @@ def test_migration_041_and_rollback_structure_and_guards():
         assert sql.count("$$") % 2 == 0
 
     assert "NOLOGIN NOSUPERUSER NOBYPASSRLS NOCREATEDB NOCREATEROLE" in fwd_exec
+    assert "SECURITY_VIOLATION: bt_app_runtime must not have SUPERUSER or BYPASSRLS" in fwd_exec
+    assert "ALTER ROLE bt_app_runtime NOLOGIN NOCREATEDB NOCREATEROLE;" in fwd_exec
+    assert "ALTER ROLE bt_app_runtime NOLOGIN NOSUPERUSER" not in fwd_exec, (
+        "Migration 041 must NOT issue ALTER ROLE ... NOSUPERUSER/NOBYPASSRLS (blocked for PG 16/17 non-superuser CREATEROLE)"
+    )
+    assert "insufficient_privilege" in fwd_exec
+    assert "pg_auth_members" in fwd_exec
     assert "ALTER ROLE CURRENT_USER" not in fwd_exec, "Migration 041 must NEVER alter CURRENT_USER blindly"
     assert "GRANT bt_app_runtime TO CURRENT_USER" not in fwd_exec, (
         "Migration 041 must NEVER grant bt_app_runtime to CURRENT_USER blindly"
@@ -1326,3 +1333,213 @@ def test_ccc_6_no_unauthorized_role_escalation_and_catalog_audit(hardened_pg_env
             assert "true" in str(defaults.get("final_am_attribution_locked") or "").lower()
     finally:
         admin_conn.close()
+
+
+def test_migration_041_and_rollback_executable_by_non_superuser_createrole_principal(
+    hardened_pg_env: dict[str, Any],
+) -> None:
+    """Verify Migration 041 forward & rollback run cleanly under a non-superuser CREATEROLE
+    migration principal (matching Supabase Staging `postgres` where rolsuper=false,
+    rolcreaterole=true), without hitting PG 16/17 `permission denied to alter role`,
+    and still fail closed if a forbidden membership cannot be revoked.
+    """
+    admin_dsn = hardened_pg_env["dsn"]
+    parsed = urlparse(admin_dsn)
+    admin_db = os.getenv("POSTGRES_DB", "test_boontrack").strip() or "test_boontrack"
+    root_admin_dsn = urlunparse(parsed._replace(path=f"/{admin_db}"))
+
+    nonsuper_db = "bt_stage1_disposable_test_issue36_nonsuper"
+    nonsuper_role = "bt_test_nonsuper_migrator"
+    nonsuper_pass = "NonSuperMigrator!2026"
+    ns_rt_role = "bt_test_ns_rt_probe"
+    ns_rt_pass = "NsRuntimeProbe!2026"
+    ns_wk_role = "bt_test_ns_wk_probe"
+    ns_wk_pass = "NsWorkerProbe!2026"
+
+    root_conn = psycopg2.connect(root_admin_dsn, connect_timeout=5)
+    root_conn.autocommit = True
+    try:
+        with root_conn.cursor() as cur:
+            cur.execute(
+                "SELECT pg_terminate_backend(pid) FROM pg_stat_activity "
+                "WHERE datname = %s AND pid <> pg_backend_pid();",
+                (nonsuper_db,),
+            )
+            cur.execute(f'DROP DATABASE IF EXISTS "{nonsuper_db}";')
+            for r_name in (nonsuper_role, ns_rt_role, ns_wk_role):
+                cur.execute(
+                    f"""
+                    DO $$
+                    BEGIN
+                        IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = '{r_name}') THEN
+                            CREATE ROLE {r_name} LOGIN PASSWORD '{nonsuper_pass if r_name == nonsuper_role else (ns_rt_pass if r_name == ns_rt_role else ns_wk_pass)}'
+                                NOSUPERUSER NOBYPASSRLS NOCREATEDB {'CREATEROLE' if r_name == nonsuper_role else 'NOCREATEROLE'} NOINHERIT;
+                        END IF;
+                    END $$;
+                    """
+                )
+            cur.execute(
+                f"ALTER ROLE {nonsuper_role} WITH LOGIN PASSWORD %s "
+                "NOSUPERUSER NOBYPASSRLS NOCREATEDB CREATEROLE INHERIT;",
+                (nonsuper_pass,),
+            )
+            cur.execute(
+                f"ALTER ROLE {ns_rt_role} WITH LOGIN PASSWORD %s "
+                "NOSUPERUSER NOBYPASSRLS NOCREATEDB NOCREATEROLE INHERIT;",
+                (ns_rt_pass,),
+            )
+            cur.execute(
+                f"ALTER ROLE {ns_wk_role} WITH LOGIN PASSWORD %s "
+                "NOSUPERUSER NOBYPASSRLS NOCREATEDB NOCREATEROLE INHERIT;",
+                (ns_wk_pass,),
+            )
+            cur.execute(f'CREATE DATABASE "{nonsuper_db}" OWNER {nonsuper_role};')
+    finally:
+        root_conn.close()
+
+    ns_db_admin_dsn = urlunparse(parsed._replace(path=f"/{nonsuper_db}"))
+    ns_db_migrator_dsn = _with_credentials(ns_db_admin_dsn, nonsuper_role, nonsuper_pass)
+
+    try:
+        setup_conn = psycopg2.connect(ns_db_admin_dsn, connect_timeout=5)
+        setup_conn.autocommit = True
+        try:
+            with setup_conn.cursor() as cur:
+                cur.execute(BOOTSTRAP_000_PATH.read_text(encoding="utf-8"))
+                cur.execute(MIGRATION_032_PATH.read_text(encoding="utf-8"))
+                cur.execute(MIGRATION_033A_PATH.read_text(encoding="utf-8"))
+                cur.execute(MIGRATION_033B_PATH.read_text(encoding="utf-8"))
+                cur.execute(MIGRATION_033C_PATH.read_text(encoding="utf-8"))
+                cur.execute(MIGRATION_037_PATH.read_text(encoding="utf-8"))
+                cur.execute(SAAS_BILLING_038_039_COMPAT_DDL)
+                cur.execute(MIGRATION_040_PATH.read_text(encoding="utf-8"))
+
+                # Grant ADMIN OPTION on target roles matching Supabase `postgres` CREATEROLE model
+                for grp in (
+                    "bt_app_runtime",
+                    "service_role",
+                    "bt_replay_cleanup",
+                    "anon",
+                    "authenticated",
+                    ns_rt_role,
+                    ns_wk_role,
+                ):
+                    cur.execute(f"GRANT {grp} TO {nonsuper_role} WITH ADMIN OPTION;")
+
+                # Transfer schema/table/function ownership so non-superuser migrator owns public objects
+                cur.execute(f"ALTER SCHEMA public OWNER TO {nonsuper_role};")
+                cur.execute(
+                    f"""
+                    DO $$
+                    DECLARE r RECORD;
+                    BEGIN
+                        FOR r IN
+                            SELECT tablename FROM pg_tables WHERE schemaname = 'public'
+                        LOOP
+                            EXECUTE format('ALTER TABLE public.%I OWNER TO {nonsuper_role};', r.tablename);
+                        END LOOP;
+                        FOR r IN
+                            SELECT p.oid::regprocedure::text AS sig
+                            FROM pg_proc p
+                            JOIN pg_namespace n ON n.oid = p.pronamespace
+                            WHERE n.nspname = 'public'
+                              AND p.prokind = 'f'
+                              AND NOT EXISTS (
+                                  SELECT 1
+                                  FROM pg_depend d
+                                  WHERE d.classid = 'pg_proc'::regclass
+                                    AND d.objid = p.oid
+                                    AND d.deptype = 'e'
+                              )
+                        LOOP
+                            EXECUTE format('ALTER FUNCTION %s OWNER TO {nonsuper_role};', r.sig);
+                        END LOOP;
+                    END $$;
+                    """
+                )
+        finally:
+            setup_conn.close()
+
+        mig041_sql = MIGRATION_041_PATH.read_text(encoding="utf-8")
+        mig041_rb_sql = MIGRATION_041_ROLLBACK_PATH.read_text(encoding="utf-8")
+
+        # Execute 041 and 041_rollback strictly as non-superuser CREATEROLE principal
+        ns_conn = psycopg2.connect(ns_db_migrator_dsn, connect_timeout=5)
+        ns_conn.autocommit = True
+        try:
+            with ns_conn.cursor() as cur:
+                cur.execute(
+                    "SELECT rolsuper, rolcreaterole, rolbypassrls FROM pg_roles WHERE rolname = CURRENT_USER;"
+                )
+                assert cur.fetchone() == (False, True, False)
+
+                cur.execute("SELECT set_config('app.bt_runtime_login_role', %s, false);", (ns_rt_role,))
+                cur.execute("SELECT set_config('app.bt_worker_login_role', %s, false);", (ns_wk_role,))
+                cur.execute(mig041_sql)
+
+                cur.execute("SELECT rolinherit FROM pg_roles WHERE rolname = %s;", (ns_rt_role,))
+                assert cur.fetchone()[0] is False
+                cur.execute("SELECT rolinherit FROM pg_roles WHERE rolname = %s;", (ns_wk_role,))
+                assert cur.fetchone()[0] is False
+
+                # Rollback 041 under non-superuser CREATEROLE must also succeed cleanly
+                cur.execute(mig041_rb_sql)
+        finally:
+            ns_conn.close()
+
+        # Verify exception-handling when REVOKE lacks ADMIN OPTION on bt_replay_cleanup:
+        # 1) Succeeds when forbidden membership is absent
+        # 2) Fails closed (42501) when forbidden membership actually exists
+        su_conn = psycopg2.connect(ns_db_admin_dsn, connect_timeout=5)
+        su_conn.autocommit = True
+        try:
+            with su_conn.cursor() as cur:
+                cur.execute(f"REVOKE bt_replay_cleanup FROM {nonsuper_role};")
+        finally:
+            su_conn.close()
+
+        ns_conn = psycopg2.connect(ns_db_migrator_dsn, connect_timeout=5)
+        ns_conn.autocommit = True
+        try:
+            with ns_conn.cursor() as cur:
+                cur.execute("SELECT set_config('app.bt_runtime_login_role', %s, false);", (ns_rt_role,))
+                cur.execute("SELECT set_config('app.bt_worker_login_role', %s, false);", (ns_wk_role,))
+                cur.execute(mig041_sql)
+        finally:
+            ns_conn.close()
+
+        su_conn = psycopg2.connect(ns_db_admin_dsn, connect_timeout=5)
+        su_conn.autocommit = True
+        try:
+            with su_conn.cursor() as cur:
+                cur.execute(f"GRANT bt_replay_cleanup TO {ns_rt_role};")
+        finally:
+            su_conn.close()
+
+        ns_conn = psycopg2.connect(ns_db_migrator_dsn, connect_timeout=5)
+        ns_conn.autocommit = False
+        try:
+            with ns_conn.cursor() as cur:
+                cur.execute("SELECT set_config('app.bt_runtime_login_role', %s, false);", (ns_rt_role,))
+                cur.execute("SELECT set_config('app.bt_worker_login_role', %s, false);", (ns_wk_role,))
+                with pytest.raises(psycopg2.Error) as exc_rem:
+                    cur.execute(mig041_sql)
+                assert exc_rem.value.pgcode == "42501"
+                ns_conn.rollback()
+        finally:
+            ns_conn.close()
+    finally:
+        cleanup_conn = psycopg2.connect(root_admin_dsn, connect_timeout=5)
+        cleanup_conn.autocommit = True
+        try:
+            with cleanup_conn.cursor() as cur:
+                cur.execute(
+                    "SELECT pg_terminate_backend(pid) FROM pg_stat_activity "
+                    "WHERE datname = %s AND pid <> pg_backend_pid();",
+                    (nonsuper_db,),
+                )
+                cur.execute(f'DROP DATABASE IF EXISTS "{nonsuper_db}";')
+                for r_name in (ns_rt_role, ns_wk_role, nonsuper_role):
+                    cur.execute(f"DROP ROLE IF EXISTS {r_name};")
+        finally:
+            cleanup_conn.close()
