@@ -1,8 +1,10 @@
 import logging
+import os
 import re
 from datetime import datetime, timedelta
 from aiohttp import web
 from fastapi import APIRouter, HTTPException
+from fastapi.responses import JSONResponse
 from pydantic import BaseModel
 from typing import Optional
 from app.services.whatsapp_service import get_supabase
@@ -113,6 +115,9 @@ class CreateSubPayload(BaseModel):
 
 # --- Shared Create Subscription & Merchant Persistence Logic ---
 async def create_subscription_logic(payload: CreateSubPayload):
+    hold_enabled = str(os.getenv("SAAS_BILLING_STAGE3_HOLD", "true")).strip().lower() not in {"0", "false", "off"}
+    if hold_enabled:
+        return {"status": "error", "error": {"code": "BILLING_STAGE3_HOLD", "http_status": 403}}
     clean_slug = sanitize_slug(payload.tenant_slug)
     supabase = get_supabase()
 
@@ -217,7 +222,8 @@ async def aiohttp_create_sub(request: web.Request) -> web.Response:
         body = await request.json()
         payload = CreateSubPayload(**body)
         res = await create_subscription_logic(payload)
-        return web.json_response(res, status=200)
+        status_code = int((res.get("error") or {}).get("http_status", 200)) if isinstance(res, dict) else 200
+        return web.json_response(res, status=status_code)
     except Exception as e:
         logger.error(f"[CREATE SUB ERROR] {e}")
         return web.json_response({"error": str(e)}, status=500)
@@ -271,7 +277,12 @@ async def fastapi_check_slug(slug: str):
 
 @shop_subscription_fastapi_router.post("/create")
 async def fastapi_create_sub(payload: CreateSubPayload):
-    return await create_subscription_logic(payload)
+    result = await create_subscription_logic(payload)
+    if isinstance(result, dict) and result.get("status") == "error":
+        error = result.get("error") or {}
+        status_code = int(error.get("http_status", 503))
+        return JSONResponse(status_code=status_code, content=result)
+    return result
 
 
 @shop_subscription_fastapi_router.post("/webhook/xendit")

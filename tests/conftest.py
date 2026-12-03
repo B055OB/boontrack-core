@@ -41,6 +41,13 @@ try:
     settings.POSTGRES_DB = os.getenv("POSTGRES_DB")
     settings.POSTGRES_PORT = os.getenv("POSTGRES_PORT")
     settings.POSTGRES_HOST = os.getenv("POSTGRES_HOST")
+    settings.WORKER_POSTGRES_PASSWORD = os.getenv("WORKER_POSTGRES_PASSWORD")
+    settings.WORKER_POSTGRES_USER = os.getenv("WORKER_POSTGRES_USER")
+    settings.WORKER_POSTGRES_DB = os.getenv("WORKER_POSTGRES_DB")
+    settings.WORKER_POSTGRES_PORT = os.getenv("WORKER_POSTGRES_PORT")
+    settings.WORKER_POSTGRES_HOST = os.getenv("WORKER_POSTGRES_HOST")
+    settings.BT_DB_RUNTIME_LOGIN_ROLE = os.getenv("BT_DB_RUNTIME_LOGIN_ROLE", "")
+    settings.BT_DB_WORKER_LOGIN_ROLE = os.getenv("BT_DB_WORKER_LOGIN_ROLE", "")
 except Exception:
     pass
 

@@ -5,6 +5,7 @@ from datetime import datetime, timedelta
 import logging
 from collections.abc import Mapping, Sequence
 from typing import Optional, Dict, Any, List, Tuple, Union
+from urllib.parse import unquote, urlparse
 from contextlib import contextmanager
 import psycopg2
 from psycopg2.extras import RealDictCursor, RealDictRow
@@ -89,6 +90,34 @@ def normalize_db_row(
 
 
 
+def _extract_dsn_username(dsn: str) -> str:
+    """Extracts the PostgreSQL username from a URL or libpq keyword DSN."""
+    raw = str(dsn or "").strip()
+    if not raw:
+        return ""
+    parsed = urlparse(raw)
+    if parsed.username:
+        return unquote(parsed.username).strip()
+    for token in raw.split():
+        if token.startswith("user="):
+            return token.split("=", 1)[1].strip().strip("'\"")
+    return ""
+
+
+def _resolve_runtime_db_principal() -> str:
+    """Resolves the configured runtime login principal from DATABASE_URL or POSTGRES_USER."""
+    database_url = os.getenv("DATABASE_URL", "").strip()
+    if database_url:
+        dsn_user = _extract_dsn_username(database_url)
+        if dsn_user:
+            return dsn_user
+    env_user = settings.POSTGRES_USER or os.getenv("POSTGRES_USER")
+    if env_user and str(env_user).strip():
+        return str(env_user).strip()
+    role_hint = settings.BT_DB_RUNTIME_LOGIN_ROLE or os.getenv("BT_DB_RUNTIME_LOGIN_ROLE", "")
+    return str(role_hint or "").strip()
+
+
 def get_db_connection():
     """Returns a raw PostgreSQL database connection.
     Fails closed (raises RuntimeError) if required connection parameters are not configured.
@@ -137,6 +166,78 @@ def get_db_connection():
     )
 
 
+def get_worker_elevated_db_connection():
+    """Returns a PostgreSQL connection authenticated strictly as the dedicated worker principal.
+    Fails closed (raises RuntimeError) if WORKER_DATABASE_URL / WORKER_POSTGRES_* is missing
+    or shares the same database login principal as the runtime DATABASE_URL / POSTGRES_USER.
+    """
+    runtime_user = _resolve_runtime_db_principal()
+
+    worker_database_url = os.getenv("WORKER_DATABASE_URL", "").strip()
+    if worker_database_url:
+        worker_user = _extract_dsn_username(worker_database_url) or str(
+            settings.WORKER_POSTGRES_USER or os.getenv("WORKER_POSTGRES_USER") or ""
+        ).strip()
+        if not worker_user:
+            raise RuntimeError(
+                "[SECURITY FAIL-CLOSED] WORKER_DATABASE_URL_REQUIRED: "
+                "WORKER_DATABASE_URL must declare an explicit worker login user."
+            )
+        if runtime_user and worker_user.lower() == runtime_user.lower():
+            raise RuntimeError(
+                "[SECURITY FAIL-CLOSED] WORKER_AND_RUNTIME_DB_PRINCIPALS_MUST_DIFFER: "
+                "WORKER_DATABASE_URL login principal must be distinct from runtime DATABASE_URL / POSTGRES_USER."
+            )
+        assert_disposable_postgres_target(dsn=worker_database_url, allow_if_unconfigured=False)
+        return psycopg2.connect(worker_database_url)
+
+    host = settings.WORKER_POSTGRES_HOST or os.getenv("WORKER_POSTGRES_HOST")
+    port = settings.WORKER_POSTGRES_PORT or os.getenv("WORKER_POSTGRES_PORT") or "5432"
+    dbname = settings.WORKER_POSTGRES_DB or os.getenv("WORKER_POSTGRES_DB")
+    user = settings.WORKER_POSTGRES_USER or os.getenv("WORKER_POSTGRES_USER")
+    password = settings.WORKER_POSTGRES_PASSWORD or os.getenv("WORKER_POSTGRES_PASSWORD")
+
+    missing = []
+    if not host:
+        missing.append("WORKER_POSTGRES_HOST")
+    if not dbname:
+        missing.append("WORKER_POSTGRES_DB")
+    if not user:
+        missing.append("WORKER_POSTGRES_USER")
+    if not password:
+        missing.append("WORKER_POSTGRES_PASSWORD")
+
+    if missing:
+        raise RuntimeError(
+            "[SECURITY FAIL-CLOSED] WORKER_DATABASE_URL_REQUIRED: "
+            f"Dedicated worker database credentials are not configured: {', '.join(missing)}. "
+            "Elevated worker operations cannot fall back to DATABASE_URL."
+        )
+
+    worker_user = str(user).strip()
+    if runtime_user and worker_user.lower() == runtime_user.lower():
+        raise RuntimeError(
+            "[SECURITY FAIL-CLOSED] WORKER_AND_RUNTIME_DB_PRINCIPALS_MUST_DIFFER: "
+            "WORKER_POSTGRES_USER must be distinct from runtime DATABASE_URL / POSTGRES_USER."
+        )
+
+    assert_disposable_postgres_target(
+        host=host,
+        port=port,
+        dbname=dbname,
+        user=user,
+        allow_if_unconfigured=False,
+    )
+
+    return psycopg2.connect(
+        host=host,
+        port=port,
+        dbname=dbname,
+        user=user,
+        password=password,
+    )
+
+
 def close_and_reset_connection(conn):
     """Safely resets session state and closes database connection to guarantee connection pool hygiene."""
     if conn and not conn.closed:
@@ -153,26 +254,32 @@ def close_and_reset_connection(conn):
 
 
 def get_tenant_db_connection(tenant_id: str):
-    """Establishes database connection under transaction-scoped 'authenticated' role
-    (NOBYPASSRLS, NOSUPERUSER) and transaction-local 'app.current_tenant_id'.
+    """Establishes database connection under transaction-scoped 'bt_app_runtime' role
+    (NOLOGIN, NOBYPASSRLS, NOSUPERUSER) and transaction-local 'app.current_tenant_id'.
 
-    CTO Directive 09 Mandate:
+    CTO Directive 09 / Security Issue #36 Mandate:
     Eliminates session-wide state. Uses SET LOCAL within active transaction.
     """
     if not tenant_id or not str(tenant_id).strip():
         raise ValueError("tenant_id is mandatory to establish tenant database connection.")
     clean_tenant = str(tenant_id).strip()
     conn = get_db_connection()
-    with conn.cursor() as cur:
-        cur.execute("SET LOCAL ROLE authenticated;")
-        cur.execute("SELECT set_config('app.current_tenant_id', %s, true);", (clean_tenant,))
+    try:
+        if getattr(conn, "autocommit", False):
+            conn.autocommit = False
+        with conn.cursor() as cur:
+            cur.execute("SET LOCAL ROLE bt_app_runtime;")
+            cur.execute("SELECT set_config('app.current_tenant_id', %s, true);", (clean_tenant,))
+    except Exception:
+        close_and_reset_connection(conn)
+        raise
     return conn
 
 
 @contextmanager
 def tenant_transaction(arg1, arg2: Optional[str] = None):
-    """Executes a database transaction strictly under transaction-local 'authenticated' role
-    (NOBYPASSRLS, NOSUPERUSER) and tenant-isolated 'app.current_tenant_id'
+    """Executes a database transaction strictly under transaction-local 'bt_app_runtime' role
+    (NOLOGIN, NOBYPASSRLS, NOSUPERUSER) and tenant-isolated 'app.current_tenant_id'
     using transaction-local scoping (SET LOCAL).
 
     Supports:
@@ -180,7 +287,7 @@ def tenant_transaction(arg1, arg2: Optional[str] = None):
       tenant_transaction(conn: connection, tenant_id: str)
 
     Guarantees:
-    1. Transaction-Local Scoping: `SET LOCAL ROLE authenticated;` and
+    1. Transaction-Local Scoping: `SET LOCAL ROLE bt_app_runtime;` and
        `SELECT set_config('app.current_tenant_id', %s, true);` are strictly bound to the active transaction.
     2. Zero Pool Contamination: In the `finally` block, if connection is still active, executes
        rollback and `RESET ROLE; RESET ALL;` so the connection returns to the pool clean.
@@ -202,18 +309,20 @@ def tenant_transaction(arg1, arg2: Optional[str] = None):
         owns_connection = True
 
     try:
+        if getattr(conn, "autocommit", False):
+            conn.autocommit = False
         with conn.cursor() as cur:
-            cur.execute("SET LOCAL ROLE authenticated;")
+            cur.execute("SET LOCAL ROLE bt_app_runtime;")
             cur.execute("SELECT set_config('app.current_tenant_id', %s, true);", (clean_tenant,))
         yield conn
         conn.commit()
     except Exception:
-        if not conn.closed:
+        if not getattr(conn, "closed", False):
             conn.rollback()
         raise
     finally:
         try:
-            if not conn.closed:
+            if not getattr(conn, "closed", False):
                 conn.rollback()
                 with conn.cursor() as cur:
                     cur.execute("RESET ROLE; RESET ALL;")
@@ -221,27 +330,40 @@ def tenant_transaction(arg1, arg2: Optional[str] = None):
         except Exception as e:
             logger.warning(f"[DB_CLEANUP] Connection reset warning: {e}")
         finally:
-            if owns_connection and not conn.closed:
+            if owns_connection and not getattr(conn, "closed", False):
                 conn.close()
 
 
-def get_worker_db_connection(worker_name: str, elevated: bool = False):
+def get_worker_db_connection(worker_name: str, elevated: bool = False, conn: Optional[Any] = None):
     """Establishes an isolated database connection for background workers.
-    Cross-tenant elevated worker paths are isolated explicitly.
-    All DML operations performed by workers are audited to require explicit tenant_id."""
-    conn = get_db_connection()
-    with conn.cursor() as cur:
-        if elevated:
-            cur.execute("SET LOCAL ROLE service_role;")
+    Cross-tenant elevated worker paths are isolated explicitly under `service_role`.
+    Non-elevated worker paths execute under `bt_app_runtime` (NOBYPASSRLS, NOSUPERUSER).
+    """
+    owns_conn = conn is None
+    if conn is None:
+        conn = get_worker_elevated_db_connection() if elevated else get_db_connection()
+    try:
+        if getattr(conn, "autocommit", False):
+            conn.autocommit = False
+        with conn.cursor() as cur:
+            if elevated:
+                cur.execute("SET LOCAL ROLE service_role;")
+            else:
+                cur.execute("SET LOCAL ROLE bt_app_runtime;")
+    except Exception:
+        if owns_conn:
+            close_worker_db_connection(conn, worker_name)
         else:
-            cur.execute("SET LOCAL ROLE authenticated;")
+            if not getattr(conn, "closed", False):
+                conn.rollback()
+        raise
     return conn
 
 
 def close_worker_db_connection(conn, worker_name: str = "worker"):
     """Guarantees full connection hygiene for background workers:
     Rolls back uncommitted state, executes RESET ROLE; RESET ALL;, and closes connection cleanly."""
-    if conn and not conn.closed:
+    if conn and not getattr(conn, "closed", False):
         try:
             conn.rollback()
             with conn.cursor() as cur:
@@ -250,7 +372,7 @@ def close_worker_db_connection(conn, worker_name: str = "worker"):
         except Exception as e:
             logger.warning(f"[WORKER_CLEANUP] Worker '{worker_name}' reset warning: {e}")
         finally:
-            if not conn.closed:
+            if not getattr(conn, "closed", False):
                 conn.close()
 
 
@@ -266,21 +388,23 @@ def worker_elevated_transaction(worker_name: str, conn: Optional[Any] = None):
     """
     owns_connection = False
     if conn is None:
-        conn = get_db_connection()
+        conn = get_worker_elevated_db_connection()
         owns_connection = True
 
     try:
+        if getattr(conn, "autocommit", False):
+            conn.autocommit = False
         with conn.cursor() as cur:
             cur.execute("SET LOCAL ROLE service_role;")
         yield conn
         conn.commit()
     except Exception:
-        if not conn.closed:
+        if not getattr(conn, "closed", False):
             conn.rollback()
         raise
     finally:
         try:
-            if not conn.closed:
+            if not getattr(conn, "closed", False):
                 conn.rollback()
                 with conn.cursor() as cur:
                     cur.execute("RESET ROLE; RESET ALL;")
@@ -288,8 +412,148 @@ def worker_elevated_transaction(worker_name: str, conn: Optional[Any] = None):
         except Exception as e:
             logger.warning(f"[WORKER_CLEANUP] Worker '{worker_name}' connection reset warning: {e}")
         finally:
-            if owns_connection and not conn.closed:
+            if owns_connection and not getattr(conn, "closed", False):
                 conn.close()
+
+
+def get_elevated_db_connection_factory(worker_name: str):
+    """Returns a zero-arg callable that opens a DB connection under `SET LOCAL ROLE service_role;`."""
+
+    def _elevated_factory():
+        return get_worker_db_connection(worker_name, elevated=True)
+
+    _elevated_factory._is_elevated_worker_factory = True
+    _elevated_factory._worker_name = worker_name
+    return _elevated_factory
+
+
+def open_elevated_db_connection(
+    db_conn_factory: Optional[Any],
+    worker_name: str,
+) -> Tuple[Any, bool, bool]:
+    """Opens a DB connection, automatically elevating raw `get_db_connection` (or None)
+    via `get_worker_db_connection(worker_name, elevated=True)` (`SET LOCAL ROLE service_role;`).
+
+    Returns `(conn, was_factory, is_elevated_managed)` so callers can close cleanly via
+    `close_elevated_db_connection`. Preserves custom/mock test factories intact.
+    """
+    if (
+        db_conn_factory is None
+        or db_conn_factory is get_db_connection
+        or db_conn_factory is get_worker_elevated_db_connection
+    ):
+        return get_worker_db_connection(worker_name, elevated=True), True, True
+    if getattr(db_conn_factory, "_is_elevated_worker_factory", False):
+        return db_conn_factory(), True, True
+    was_factory = callable(db_conn_factory)
+    conn = db_conn_factory() if was_factory else db_conn_factory
+    if conn is not None and isinstance(conn, psycopg2.extensions.connection) and was_factory:
+        try:
+            get_worker_db_connection(worker_name, elevated=True, conn=conn)
+            return conn, was_factory, True
+        except Exception:
+            if not getattr(conn, "closed", False):
+                conn.close()
+            raise
+    return conn, was_factory, False
+
+
+def close_elevated_db_connection(
+    conn: Any,
+    *,
+    was_factory: bool,
+    is_elevated_managed: bool,
+    worker_name: str,
+) -> None:
+    """Closes a connection opened by `open_elevated_db_connection`, enforcing
+    `RESET ROLE; RESET ALL;` when managed under `service_role` elevation.
+    """
+    if conn is None or getattr(conn, "_keep_open", False):
+        return
+    if is_elevated_managed:
+        close_worker_db_connection(conn, worker_name)
+    elif was_factory and hasattr(conn, "close"):
+        conn.close()
+
+
+@contextmanager
+def managed_tenant_transaction(tenant_id: str, connection_factory: Optional[Any] = None):
+    """Runs a database block under `tenant_transaction` (`bt_app_runtime` + tenant GUC)
+    for default `get_db_connection` OR any injected `psycopg2` connection factory, while
+    preserving in-memory/mock `connection_factory` objects in unit tests.
+    """
+    if not tenant_id or not str(tenant_id).strip():
+        raise ValueError("tenant_id is mandatory for managed_tenant_transaction.")
+    if connection_factory is None or connection_factory is get_db_connection:
+        with tenant_transaction(tenant_id) as conn:
+            yield conn
+        return
+
+    conn = connection_factory()
+    if conn is None or getattr(conn, "closed", False):
+        yield None
+        return
+
+    if isinstance(conn, psycopg2.extensions.connection):
+        try:
+            with tenant_transaction(conn, tenant_id) as tx_conn:
+                yield tx_conn
+        finally:
+            if not getattr(conn, "closed", False):
+                conn.close()
+        return
+
+    try:
+        yield conn
+        conn.commit()
+    except Exception:
+        if not getattr(conn, "closed", False):
+            conn.rollback()
+        raise
+    finally:
+        if not getattr(conn, "closed", False):
+            conn.close()
+
+
+@contextmanager
+def managed_elevated_transaction(worker_name: str, connection_factory: Optional[Any] = None):
+    """Runs an elevated cross-tenant block under `worker_elevated_transaction` (`service_role`)
+    for default `get_db_connection` OR any injected `psycopg2` connection factory, while
+    preserving in-memory/mock `connection_factory` objects in unit tests.
+    """
+    if (
+        connection_factory is None
+        or connection_factory is get_db_connection
+        or connection_factory is get_worker_elevated_db_connection
+    ):
+        with worker_elevated_transaction(worker_name) as conn:
+            yield conn
+        return
+
+    conn = connection_factory()
+    if conn is None or getattr(conn, "closed", False):
+        yield None
+        return
+
+    if isinstance(conn, psycopg2.extensions.connection):
+        try:
+            with worker_elevated_transaction(worker_name, conn) as tx_conn:
+                yield tx_conn
+        finally:
+            if not getattr(conn, "closed", False):
+                conn.close()
+        return
+
+    try:
+        yield conn
+        conn.commit()
+    except Exception:
+        if not getattr(conn, "closed", False):
+            conn.rollback()
+        raise
+    finally:
+        if not getattr(conn, "closed", False):
+            conn.close()
 
 def _init_db_sync():
     conn = get_db_connection()

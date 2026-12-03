@@ -2343,9 +2343,10 @@ def _execute_atomic_settlement_tx(
     now_utc: datetime,
 ) -> Dict[str, Any]:
     """Locks order row in PostgreSQL and commits payment_events, orders, checkout_sessions,
-    and financial_ledger atomically. Rolls back completely on any failure.
+    and financial_ledger atomically under `worker_elevated_transaction` (`SET LOCAL ROLE service_role;`).
+    Rolls back completely on any failure.
     """
-    from app.core.database import get_db_connection, normalize_db_row
+    from app.core.database import normalize_db_row, worker_elevated_transaction
 
     provider_upper = str(provider or "QRIS").strip().upper() or "QRIS"
     provider_event_val = str(raw_payload.get("provider_event_id") or event_id).strip() or event_id
@@ -2370,286 +2371,284 @@ def _execute_atomic_settlement_tx(
         "expires_at",
     )
 
-    conn = None
-    cur = None
     try:
-        conn = get_db_connection()
-        cur = conn.cursor()
-
-        cur.execute(
-            """
-            SELECT
-                o.id,
-                o.tenant_id,
-                o.tenant_slug,
-                COALESCE(o.sku_id, o.product_id) AS sku_id,
-                o.product_id,
-                o.gross_amount,
-                o.amount,
-                o.status AS order_status,
-                o.payment_status,
-                cs.base_amount,
-                cs.unique_code,
-                cs.total_amount,
-                cs.canonical_tenant_id,
-                cs.session_state,
-                cs.revoked,
-                cs.expires_at
-            FROM public.orders o
-            LEFT JOIN public.checkout_sessions cs ON cs.order_id = o.id
-            WHERE o.id = %s
-            FOR UPDATE OF o;
-            """,
-            (order_id,),
-        )
-        raw_row = cur.fetchone()
-        if not raw_row:
-            conn.rollback()
-            return {
-                "status": "ORDER_NOT_FOUND",
-                "order_id": order_id,
-                "event_id": event_id,
-                "idempotency_hit": False,
-                "error": f"Order '{order_id}' not found in authoritative PostgreSQL store.",
-            }
-
-        row = normalize_db_row(raw_row, order_cols)
-        assert row is not None
-
-        db_tenant_id = str(row.get("tenant_id") or "").strip()
-        db_canonical_tenant = str(row.get("canonical_tenant_id") or db_tenant_id).strip().lower()
-        db_tenant_slug = str(row.get("tenant_slug") or "").strip().lower()
-        canonical_db_tenant_id = db_tenant_id or db_canonical_tenant or db_tenant_slug
-        if not canonical_db_tenant_id:
-            raise RuntimeError(f"Order '{order_id}' lacks canonical tenant_id for atomic settlement.")
-
-        db_order_status = str(row.get("order_status") or "PENDING").strip().upper()
-        db_session_state = str(row.get("session_state")).strip().upper() if row.get("session_state") else None
-        db_revoked = bool(row.get("revoked", False)) or (
-            db_session_state in ("REVOKED", "CANCELLED")
-        ) or (db_order_status in ("REVOKED", "CANCELLED"))
-        db_expires_at = _parse_dt_utc(row.get("expires_at"))
-
-        cur.execute(
-            """
-            SELECT id FROM public.financial_ledger
-            WHERE order_id = %s AND transaction_type = 'PAYMENT_CREDIT'
-            LIMIT 1;
-            """,
-            (order_id,),
-        )
-        existing_ledger = cur.fetchone()
-
-        cur.execute(
-            """
-            SELECT event_id FROM public.payment_events
-            WHERE (provider = %s AND event_id = %s) OR event_id = %s
-            LIMIT 1;
-            """,
-            (provider_upper, event_id, event_id),
-        )
-        existing_event = cur.fetchone()
-
-        if db_order_status == "PAID" or db_session_state == "SETTLED" or existing_ledger or existing_event:
-            conn.rollback()
-            _SETTLED_ORDERS.add(order_id)
-            _PROCESSED_EVENTS.add(event_id)
-            return {
-                "status": "ALREADY_SETTLED",
-                "order_id": order_id,
-                "event_id": event_id,
-                "idempotency_hit": True,
-                "message": "Payment has already been settled and locked against double-entry.",
-            }
-
-        inv_sku = str(row.get("sku_id") or row.get("product_id") or "").strip().upper()
-        expected_total = int(
-            float(
-                row.get("total_amount")
-                if row.get("total_amount") is not None
-                else (row.get("gross_amount") or row.get("amount") or ACADEMY_SETTLEMENT_PRICE)
-            )
-        )
-        expected_base = int(
-            float(row.get("base_amount") if row.get("base_amount") is not None else expected_total)
-        )
-        allowed_tenants = {
-            v for v in (db_tenant_id.lower(), db_canonical_tenant, db_tenant_slug) if v
-        }
-        owner_label = db_tenant_slug or canonical_db_tenant_id
-
-        gate_rejection = _validate_settlement_gates(
-            order_id=order_id,
-            event_id=event_id,
-            amount=amount,
-            requested_tenant=requested_tenant,
-            inv_sku=inv_sku,
-            expected_base=expected_base,
-            expected_total=expected_total,
-            allowed_tenants=allowed_tenants,
-            owner_label=owner_label,
-            is_revoked=db_revoked,
-        )
-        if gate_rejection is not None:
-            conn.rollback()
-            return gate_rejection
-
-        is_expired = (
-            db_session_state == "EXPIRED"
-            or db_order_status == "EXPIRED"
-            or (db_expires_at is not None and now_utc > db_expires_at)
-        )
-        if is_expired:
-            if db_session_state is not None:
+        with worker_elevated_transaction("academy_settlement") as conn:
+            cur = conn.cursor()
+            try:
                 cur.execute(
                     """
-                    UPDATE public.checkout_sessions
-                    SET session_state = 'EXPIRED', updated_at = %s
-                    WHERE order_id = %s AND revoked = FALSE AND session_state = 'ACTIVE';
+                    SELECT
+                        o.id,
+                        o.tenant_id,
+                        o.tenant_slug,
+                        COALESCE(o.sku_id, o.product_id) AS sku_id,
+                        o.product_id,
+                        o.gross_amount,
+                        o.amount,
+                        o.status AS order_status,
+                        o.payment_status,
+                        cs.base_amount,
+                        cs.unique_code,
+                        cs.total_amount,
+                        cs.canonical_tenant_id,
+                        cs.session_state,
+                        cs.revoked,
+                        cs.expires_at
+                    FROM public.orders o
+                    LEFT JOIN public.checkout_sessions cs ON cs.order_id = o.id
+                    WHERE o.id = %s
+                    FOR UPDATE OF o;
                     """,
-                    (now_utc, order_id),
+                    (order_id,),
                 )
-            conn.commit()
-            return {
-                "status": "MANUAL_RECONCILIATION",
-                "routed_to": "MANUAL_RECONCILIATION_QUEUE",
-                "order_id": order_id,
-                "event_id": event_id,
-                "amount": amount or expected_total,
-                "expired_at": db_expires_at.isoformat() if db_expires_at else now_utc.isoformat(),
-                "tenant_id": requested_tenant or canonical_db_tenant_id,
-                "reason": "Settlement arrived after 15m expiration. Routed to manual audit.",
-                "idempotency_hit": False,
-            }
+                raw_row = cur.fetchone()
+                if not raw_row:
+                    conn.rollback()
+                    return {
+                        "status": "ORDER_NOT_FOUND",
+                        "order_id": order_id,
+                        "event_id": event_id,
+                        "idempotency_hit": False,
+                        "error": f"Order '{order_id}' not found in authoritative PostgreSQL store.",
+                    }
 
-        settle_amount = int(amount if amount is not None else expected_total)
+                row = normalize_db_row(raw_row, order_cols)
+                assert row is not None
 
-        cur.execute(
-            """
-            INSERT INTO public.payment_events (
-                provider, event_id, provider_event_id, reference_id, order_id,
-                tenant_id, event_type, amount, payload, raw_payload,
-                status, processed_at, created_at, updated_at
-            ) VALUES (%s, %s, %s, %s, %s, %s, 'PAYMENT_SETTLED', %s, %s::jsonb, %s::jsonb, 'PROCESSED', %s, %s, %s)
-            ON CONFLICT (provider, event_id) DO NOTHING
-            RETURNING event_id;
-            """,
-            (
-                provider_upper,
-                event_id,
-                provider_event_val,
-                order_id,
-                order_id,
-                canonical_db_tenant_id,
-                settle_amount,
-                payload_json,
-                payload_json,
-                now_utc,
-                now_utc,
-                now_utc,
-            ),
-        )
-        if not cur.fetchone():
-            conn.rollback()
-            _PROCESSED_EVENTS.add(event_id)
-            return {
-                "status": "ALREADY_SETTLED",
-                "order_id": order_id,
-                "event_id": event_id,
-                "idempotency_hit": True,
-                "message": "Duplicate payment event blocked atomically.",
-            }
+                db_tenant_id = str(row.get("tenant_id") or "").strip()
+                db_canonical_tenant = str(row.get("canonical_tenant_id") or db_tenant_id).strip().lower()
+                db_tenant_slug = str(row.get("tenant_slug") or "").strip().lower()
+                canonical_db_tenant_id = db_tenant_id or db_canonical_tenant or db_tenant_slug
+                if not canonical_db_tenant_id:
+                    raise RuntimeError(f"Order '{order_id}' lacks canonical tenant_id for atomic settlement.")
 
-        # Single-Writer Architecture: Enqueue outbox projection (zero direct orders mutation)
-        acad_outbox_key = f"{provider_upper}:{event_id}:settled"
-        cur.execute(
-            """
-            INSERT INTO public.payment_outbox_events (
-                event_id, aggregate_id, event_type, canonical_tenant_id, order_id, provider, provider_event_id,
-                idempotency_key, payload, status, created_at, updated_at
-            ) VALUES (
-                %s, %s, 'PAYMENT_SETTLED', %s, %s, %s, %s,
-                %s, %s::jsonb, 'PENDING', %s, %s
-            )
-            ON CONFLICT (idempotency_key) DO NOTHING;
-            """,
-            (
-                acad_outbox_key,
-                order_id,
-                canonical_db_tenant_id,
-                order_id,
-                provider_upper,
-                provider_event_val,
-                acad_outbox_key,
-                payload_json,
-                now_utc,
-                now_utc,
-            ),
-        )
+                db_order_status = str(row.get("order_status") or "PENDING").strip().upper()
+                db_session_state = str(row.get("session_state")).strip().upper() if row.get("session_state") else None
+                db_revoked = bool(row.get("revoked", False)) or (
+                    db_session_state in ("REVOKED", "CANCELLED")
+                ) or (db_order_status in ("REVOKED", "CANCELLED"))
+                db_expires_at = _parse_dt_utc(row.get("expires_at"))
 
-        if db_session_state is not None:
-            cur.execute(
-                """
-                UPDATE public.checkout_sessions
-                SET session_state = 'SETTLED',
-                    settled_at = COALESCE(settled_at, %s),
-                    updated_at = %s
-                WHERE order_id = %s
-                  AND revoked = FALSE
-                  AND session_state IN ('ACTIVE', 'SETTLED');
-                """,
-                (now_utc, now_utc, order_id),
-            )
+                cur.execute(
+                    """
+                    SELECT id FROM public.financial_ledger
+                    WHERE order_id = %s AND transaction_type = 'PAYMENT_CREDIT'
+                    LIMIT 1;
+                    """,
+                    (order_id,),
+                )
+                existing_ledger = cur.fetchone()
 
-        cur.execute(
-            """
-            INSERT INTO public.financial_ledger (
-                order_id, tenant_id, provider, event_id, gross_amount,
-                fee_amount, net_amount, currency, transaction_type,
-                status, transaction_status, reconciliation_status,
-                metadata, created_at
-            ) VALUES (%s, %s, %s, %s, %s, NULL, NULL, 'IDR', 'PAYMENT_CREDIT', 'SETTLED', 'SETTLED', 'PENDING_RECONCILIATION', %s::jsonb, %s)
-            ON CONFLICT (order_id) WHERE (transaction_type = 'PAYMENT_CREDIT') DO NOTHING
-            RETURNING id;
-            """,
-            (
-                order_id,
-                canonical_db_tenant_id,
-                provider_upper,
-                event_id,
-                settle_amount,
-                payload_json,
-                now_utc,
-            ),
-        )
-        if not cur.fetchone():
-            conn.rollback()
-            _SETTLED_ORDERS.add(order_id)
-            return {
-                "status": "ALREADY_SETTLED",
-                "order_id": order_id,
-                "event_id": event_id,
-                "idempotency_hit": True,
-                "message": "Duplicate financial ledger credit prevented atomically.",
-            }
+                cur.execute(
+                    """
+                    SELECT event_id FROM public.payment_events
+                    WHERE (provider = %s AND event_id = %s) OR event_id = %s
+                    LIMIT 1;
+                    """,
+                    (provider_upper, event_id, event_id),
+                )
+                existing_event = cur.fetchone()
 
-        conn.commit()
-        return {
-            "status": "PAID",
-            "order_id": order_id,
-            "event_id": event_id,
-            "tenant_id": canonical_db_tenant_id,
-            "amount": settle_amount,
-            "idempotency_hit": False,
-            "settled_at": now_utc.isoformat(),
-        }
+                if db_order_status == "PAID" or db_session_state == "SETTLED" or existing_ledger or existing_event:
+                    conn.rollback()
+                    _SETTLED_ORDERS.add(order_id)
+                    _PROCESSED_EVENTS.add(event_id)
+                    return {
+                        "status": "ALREADY_SETTLED",
+                        "order_id": order_id,
+                        "event_id": event_id,
+                        "idempotency_hit": True,
+                        "message": "Payment has already been settled and locked against double-entry.",
+                    }
+
+                inv_sku = str(row.get("sku_id") or row.get("product_id") or "").strip().upper()
+                expected_total = int(
+                    float(
+                        row.get("total_amount")
+                        if row.get("total_amount") is not None
+                        else (row.get("gross_amount") or row.get("amount") or ACADEMY_SETTLEMENT_PRICE)
+                    )
+                )
+                expected_base = int(
+                    float(row.get("base_amount") if row.get("base_amount") is not None else expected_total)
+                )
+                allowed_tenants = {
+                    v for v in (db_tenant_id.lower(), db_canonical_tenant, db_tenant_slug) if v
+                }
+                owner_label = db_tenant_slug or canonical_db_tenant_id
+
+                gate_rejection = _validate_settlement_gates(
+                    order_id=order_id,
+                    event_id=event_id,
+                    amount=amount,
+                    requested_tenant=requested_tenant,
+                    inv_sku=inv_sku,
+                    expected_base=expected_base,
+                    expected_total=expected_total,
+                    allowed_tenants=allowed_tenants,
+                    owner_label=owner_label,
+                    is_revoked=db_revoked,
+                )
+                if gate_rejection is not None:
+                    conn.rollback()
+                    return gate_rejection
+
+                is_expired = (
+                    db_session_state == "EXPIRED"
+                    or db_order_status == "EXPIRED"
+                    or (db_expires_at is not None and now_utc > db_expires_at)
+                )
+                if is_expired:
+                    if db_session_state is not None:
+                        cur.execute(
+                            """
+                            UPDATE public.checkout_sessions
+                            SET session_state = 'EXPIRED', updated_at = %s
+                            WHERE order_id = %s AND revoked = FALSE AND session_state = 'ACTIVE';
+                            """,
+                            (now_utc, order_id),
+                        )
+                    conn.commit()
+                    return {
+                        "status": "MANUAL_RECONCILIATION",
+                        "routed_to": "MANUAL_RECONCILIATION_QUEUE",
+                        "order_id": order_id,
+                        "event_id": event_id,
+                        "amount": amount or expected_total,
+                        "expired_at": db_expires_at.isoformat() if db_expires_at else now_utc.isoformat(),
+                        "tenant_id": requested_tenant or canonical_db_tenant_id,
+                        "reason": "Settlement arrived after 15m expiration. Routed to manual audit.",
+                        "idempotency_hit": False,
+                    }
+
+                settle_amount = int(amount if amount is not None else expected_total)
+
+                cur.execute(
+                    """
+                    INSERT INTO public.payment_events (
+                        provider, event_id, provider_event_id, reference_id, order_id,
+                        tenant_id, event_type, amount, payload, raw_payload,
+                        status, processed_at, created_at, updated_at
+                    ) VALUES (%s, %s, %s, %s, %s, %s, 'PAYMENT_SETTLED', %s, %s::jsonb, %s::jsonb, 'PROCESSED', %s, %s, %s)
+                    ON CONFLICT (provider, event_id) DO NOTHING
+                    RETURNING event_id;
+                    """,
+                    (
+                        provider_upper,
+                        event_id,
+                        provider_event_val,
+                        order_id,
+                        order_id,
+                        canonical_db_tenant_id,
+                        settle_amount,
+                        payload_json,
+                        payload_json,
+                        now_utc,
+                        now_utc,
+                        now_utc,
+                    ),
+                )
+                if not cur.fetchone():
+                    conn.rollback()
+                    _PROCESSED_EVENTS.add(event_id)
+                    return {
+                        "status": "ALREADY_SETTLED",
+                        "order_id": order_id,
+                        "event_id": event_id,
+                        "idempotency_hit": True,
+                        "message": "Duplicate payment event blocked atomically.",
+                    }
+
+                # Single-Writer Architecture: Enqueue outbox projection (zero direct orders mutation)
+                acad_outbox_key = f"{provider_upper}:{event_id}:settled"
+                cur.execute(
+                    """
+                    INSERT INTO public.payment_outbox_events (
+                        event_id, aggregate_id, event_type, canonical_tenant_id, order_id, provider, provider_event_id,
+                        idempotency_key, payload, status, created_at, updated_at
+                    ) VALUES (
+                        %s, %s, 'PAYMENT_SETTLED', %s, %s, %s, %s,
+                        %s, %s::jsonb, 'PENDING', %s, %s
+                    )
+                    ON CONFLICT (idempotency_key) DO NOTHING;
+                    """,
+                    (
+                        acad_outbox_key,
+                        order_id,
+                        canonical_db_tenant_id,
+                        order_id,
+                        provider_upper,
+                        provider_event_val,
+                        acad_outbox_key,
+                        payload_json,
+                        now_utc,
+                        now_utc,
+                    ),
+                )
+
+                if db_session_state is not None:
+                    cur.execute(
+                        """
+                        UPDATE public.checkout_sessions
+                        SET session_state = 'SETTLED',
+                            settled_at = COALESCE(settled_at, %s),
+                            updated_at = %s
+                        WHERE order_id = %s
+                          AND revoked = FALSE
+                          AND session_state IN ('ACTIVE', 'SETTLED');
+                        """,
+                        (now_utc, now_utc, order_id),
+                    )
+
+                cur.execute(
+                    """
+                    INSERT INTO public.financial_ledger (
+                        order_id, tenant_id, provider, event_id, gross_amount,
+                        fee_amount, net_amount, currency, transaction_type,
+                        status, transaction_status, reconciliation_status,
+                        metadata, created_at
+                    ) VALUES (%s, %s, %s, %s, %s, NULL, NULL, 'IDR', 'PAYMENT_CREDIT', 'SETTLED', 'SETTLED', 'PENDING_RECONCILIATION', %s::jsonb, %s)
+                    ON CONFLICT (order_id) WHERE (transaction_type = 'PAYMENT_CREDIT') DO NOTHING
+                    RETURNING id;
+                    """,
+                    (
+                        order_id,
+                        canonical_db_tenant_id,
+                        provider_upper,
+                        event_id,
+                        settle_amount,
+                        payload_json,
+                        now_utc,
+                    ),
+                )
+                if not cur.fetchone():
+                    conn.rollback()
+                    _SETTLED_ORDERS.add(order_id)
+                    return {
+                        "status": "ALREADY_SETTLED",
+                        "order_id": order_id,
+                        "event_id": event_id,
+                        "idempotency_hit": True,
+                        "message": "Duplicate financial ledger credit prevented atomically.",
+                    }
+
+                conn.commit()
+                return {
+                    "status": "PAID",
+                    "order_id": order_id,
+                    "event_id": event_id,
+                    "tenant_id": canonical_db_tenant_id,
+                    "amount": settle_amount,
+                    "idempotency_hit": False,
+                    "settled_at": now_utc.isoformat(),
+                }
+            finally:
+                try:
+                    cur.close()
+                except Exception:
+                    pass
     except Exception as db_e:
         logger.error(f"[AcademySettlement] DB settlement failed (transaction rolled back): {db_e}")
-        if conn:
-            try:
-                conn.rollback()
-            except Exception:
-                pass
         return {
             "status": "FAILED_DB_PERSISTENCE",
             "order_id": order_id,
@@ -2657,17 +2656,6 @@ def _execute_atomic_settlement_tx(
             "idempotency_hit": False,
             "error": f"Database settlement failed and was rolled back: {db_e}",
         }
-    finally:
-        if cur:
-            try:
-                cur.close()
-            except Exception:
-                pass
-        if conn:
-            try:
-                conn.close()
-            except Exception:
-                pass
 
 
 def settle_academy_invoice(

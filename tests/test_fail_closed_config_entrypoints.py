@@ -106,9 +106,21 @@ def test_tenant_transaction_fail_closed_empty_tenant():
 
 def test_worker_db_connection_fail_closed_missing_credentials(monkeypatch):
     """Verifies worker connection helpers fail closed when DB credentials are unconfigured."""
-    monkeypatch.delenv("DATABASE_URL", raising=False)
-    monkeypatch.delenv("POSTGRES_PASSWORD", raising=False)
+    for env_key in (
+        "DATABASE_URL",
+        "POSTGRES_PASSWORD",
+        "WORKER_DATABASE_URL",
+        "WORKER_POSTGRES_HOST",
+        "WORKER_POSTGRES_DB",
+        "WORKER_POSTGRES_USER",
+        "WORKER_POSTGRES_PASSWORD",
+    ):
+        monkeypatch.delenv(env_key, raising=False)
     monkeypatch.setattr(settings, "POSTGRES_PASSWORD", None)
+    monkeypatch.setattr(settings, "WORKER_POSTGRES_HOST", None)
+    monkeypatch.setattr(settings, "WORKER_POSTGRES_DB", None)
+    monkeypatch.setattr(settings, "WORKER_POSTGRES_USER", None)
+    monkeypatch.setattr(settings, "WORKER_POSTGRES_PASSWORD", None)
 
     with pytest.raises(RuntimeError) as exc_info:
         get_worker_db_connection("test_worker", elevated=False)
@@ -118,6 +130,7 @@ def test_worker_db_connection_fail_closed_missing_credentials(monkeypatch):
         with worker_elevated_transaction("test_worker"):
             pass
     assert "[SECURITY FAIL-CLOSED]" in str(exc_elevated.value)
+    assert "WORKER_DATABASE_URL_REQUIRED" in str(exc_elevated.value)
 
 
 # ============================================================================
@@ -134,6 +147,14 @@ def _run_isolated_code(code_snippet: str, extra_vars=None):
         "POSTGRES_DB",
         "POSTGRES_USER",
         "POSTGRES_PASSWORD",
+        "WORKER_DATABASE_URL",
+        "WORKER_POSTGRES_HOST",
+        "WORKER_POSTGRES_PORT",
+        "WORKER_POSTGRES_DB",
+        "WORKER_POSTGRES_USER",
+        "WORKER_POSTGRES_PASSWORD",
+        "BT_DB_RUNTIME_LOGIN_ROLE",
+        "BT_DB_WORKER_LOGIN_ROLE",
         "STAGE1_TEST_DISPOSABLE_PG_DSN",
         "STAGE3_STEP0_DISPOSABLE_PG_DSN",
         "STAGE3_STEP1_DISPOSABLE_PG_DSN",
@@ -189,6 +210,97 @@ def test_database_connection_fail_closed_in_clean_env():
     assert proc.returncode != 0
     assert "[SECURITY FAIL-CLOSED]" in proc.stderr
     assert "RuntimeError" in proc.stderr
+
+
+def test_worker_elevated_connection_fail_closed_without_worker_dsn():
+    """Verifies elevated worker entrypoints fail closed with WORKER_DATABASE_URL_REQUIRED
+    and NEVER fall back to DATABASE_URL even when DATABASE_URL is configured.
+    """
+    code = (
+        "from app.core.database import (\n"
+        "    get_db_connection,\n"
+        "    get_worker_elevated_db_connection,\n"
+        "    get_worker_db_connection,\n"
+        "    managed_elevated_transaction,\n"
+        "    open_elevated_db_connection,\n"
+        "    worker_elevated_transaction,\n"
+        ")\n"
+        "for fn in (\n"
+        "    lambda: get_worker_elevated_db_connection(),\n"
+        "    lambda: get_worker_db_connection('probe', elevated=True),\n"
+        "    lambda: open_elevated_db_connection(get_db_connection, 'probe'),\n"
+        "):\n"
+        "    try:\n"
+        "        fn()\n"
+        "    except RuntimeError as exc:\n"
+        "        assert 'WORKER_DATABASE_URL_REQUIRED' in str(exc), str(exc)\n"
+        "    else:\n"
+        "        raise AssertionError('Expected WORKER_DATABASE_URL_REQUIRED')\n"
+        "for cm in (\n"
+        "    lambda: worker_elevated_transaction('probe'),\n"
+        "    lambda: managed_elevated_transaction('probe', get_db_connection),\n"
+        "):\n"
+        "    try:\n"
+        "        with cm():\n"
+        "            pass\n"
+        "    except RuntimeError as exc:\n"
+        "        assert 'WORKER_DATABASE_URL_REQUIRED' in str(exc), str(exc)\n"
+        "    else:\n"
+        "        raise AssertionError('Expected WORKER_DATABASE_URL_REQUIRED')\n"
+        "print('WORKER_ELEVATED_REQUIRED_OK')\n"
+    )
+    proc = _run_isolated_code(
+        code,
+        extra_vars={
+            "DATABASE_URL": "postgresql://boontrack_runtime_login:secret@127.0.0.1:5432/test_boontrack",
+        },
+    )
+    assert proc.returncode == 0, f"STDOUT: {proc.stdout}\nSTDERR: {proc.stderr}"
+    assert "WORKER_ELEVATED_REQUIRED_OK" in proc.stdout
+
+
+def test_worker_elevated_connection_fail_closed_same_principal():
+    """Verifies get_worker_elevated_db_connection fails closed when WORKER_DATABASE_URL
+    or WORKER_POSTGRES_USER authenticates as the same principal as DATABASE_URL / POSTGRES_USER.
+    """
+    code = (
+        "from app.core.database import (\n"
+        "    get_db_connection,\n"
+        "    get_worker_elevated_db_connection,\n"
+        "    worker_elevated_transaction,\n"
+        "    managed_elevated_transaction,\n"
+        ")\n"
+        "try:\n"
+        "    get_worker_elevated_db_connection()\n"
+        "except RuntimeError as exc:\n"
+        "    assert 'WORKER_AND_RUNTIME_DB_PRINCIPALS_MUST_DIFFER' in str(exc), str(exc)\n"
+        "else:\n"
+        "    raise AssertionError('Expected WORKER_AND_RUNTIME_DB_PRINCIPALS_MUST_DIFFER')\n"
+        "try:\n"
+        "    with worker_elevated_transaction('probe'):\n"
+        "        pass\n"
+        "except RuntimeError as exc:\n"
+        "    assert 'WORKER_AND_RUNTIME_DB_PRINCIPALS_MUST_DIFFER' in str(exc), str(exc)\n"
+        "else:\n"
+        "    raise AssertionError('Expected WORKER_AND_RUNTIME_DB_PRINCIPALS_MUST_DIFFER')\n"
+        "try:\n"
+        "    with managed_elevated_transaction('probe', get_db_connection):\n"
+        "        pass\n"
+        "except RuntimeError as exc:\n"
+        "    assert 'WORKER_AND_RUNTIME_DB_PRINCIPALS_MUST_DIFFER' in str(exc), str(exc)\n"
+        "else:\n"
+        "    raise AssertionError('Expected WORKER_AND_RUNTIME_DB_PRINCIPALS_MUST_DIFFER')\n"
+        "print('WORKER_DISTINCT_PRINCIPAL_GUARD_OK')\n"
+    )
+    proc = _run_isolated_code(
+        code,
+        extra_vars={
+            "DATABASE_URL": "postgresql://boontrack_runtime_login:rt_pass@127.0.0.1:5432/test_boontrack",
+            "WORKER_DATABASE_URL": "postgresql://boontrack_runtime_login:wk_pass@127.0.0.1:5432/test_boontrack",
+        },
+    )
+    assert proc.returncode == 0, f"STDOUT: {proc.stdout}\nSTDERR: {proc.stderr}"
+    assert "WORKER_DISTINCT_PRINCIPAL_GUARD_OK" in proc.stdout
 
 
 def test_app_core_server_fail_closed_without_database_url():

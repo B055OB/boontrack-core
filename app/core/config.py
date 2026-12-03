@@ -54,6 +54,90 @@ class Settings:
         self._overrides["POSTGRES_PASSWORD"] = val
 
     @property
+    def BT_DB_RUNTIME_LOGIN_ROLE(self) -> str:
+        return (
+            self._overrides.get("BT_DB_RUNTIME_LOGIN_ROLE")
+            if "BT_DB_RUNTIME_LOGIN_ROLE" in self._overrides
+            else os.getenv("BT_DB_RUNTIME_LOGIN_ROLE", "")
+        )
+
+    @BT_DB_RUNTIME_LOGIN_ROLE.setter
+    def BT_DB_RUNTIME_LOGIN_ROLE(self, val: Optional[str]):
+        self._overrides["BT_DB_RUNTIME_LOGIN_ROLE"] = val
+
+    @property
+    def BT_DB_WORKER_LOGIN_ROLE(self) -> str:
+        return (
+            self._overrides.get("BT_DB_WORKER_LOGIN_ROLE")
+            if "BT_DB_WORKER_LOGIN_ROLE" in self._overrides
+            else os.getenv("BT_DB_WORKER_LOGIN_ROLE", "")
+        )
+
+    @BT_DB_WORKER_LOGIN_ROLE.setter
+    def BT_DB_WORKER_LOGIN_ROLE(self, val: Optional[str]):
+        self._overrides["BT_DB_WORKER_LOGIN_ROLE"] = val
+
+    @property
+    def WORKER_POSTGRES_HOST(self) -> Optional[str]:
+        return (
+            self._overrides.get("WORKER_POSTGRES_HOST")
+            if "WORKER_POSTGRES_HOST" in self._overrides
+            else os.getenv("WORKER_POSTGRES_HOST")
+        )
+
+    @WORKER_POSTGRES_HOST.setter
+    def WORKER_POSTGRES_HOST(self, val: Optional[str]):
+        self._overrides["WORKER_POSTGRES_HOST"] = val
+
+    @property
+    def WORKER_POSTGRES_PORT(self) -> Optional[str]:
+        return (
+            self._overrides.get("WORKER_POSTGRES_PORT")
+            if "WORKER_POSTGRES_PORT" in self._overrides
+            else os.getenv("WORKER_POSTGRES_PORT", "5432")
+        )
+
+    @WORKER_POSTGRES_PORT.setter
+    def WORKER_POSTGRES_PORT(self, val: Optional[str]):
+        self._overrides["WORKER_POSTGRES_PORT"] = val
+
+    @property
+    def WORKER_POSTGRES_DB(self) -> Optional[str]:
+        return (
+            self._overrides.get("WORKER_POSTGRES_DB")
+            if "WORKER_POSTGRES_DB" in self._overrides
+            else os.getenv("WORKER_POSTGRES_DB")
+        )
+
+    @WORKER_POSTGRES_DB.setter
+    def WORKER_POSTGRES_DB(self, val: Optional[str]):
+        self._overrides["WORKER_POSTGRES_DB"] = val
+
+    @property
+    def WORKER_POSTGRES_USER(self) -> Optional[str]:
+        return (
+            self._overrides.get("WORKER_POSTGRES_USER")
+            if "WORKER_POSTGRES_USER" in self._overrides
+            else os.getenv("WORKER_POSTGRES_USER")
+        )
+
+    @WORKER_POSTGRES_USER.setter
+    def WORKER_POSTGRES_USER(self, val: Optional[str]):
+        self._overrides["WORKER_POSTGRES_USER"] = val
+
+    @property
+    def WORKER_POSTGRES_PASSWORD(self) -> Optional[str]:
+        return (
+            self._overrides.get("WORKER_POSTGRES_PASSWORD")
+            if "WORKER_POSTGRES_PASSWORD" in self._overrides
+            else os.getenv("WORKER_POSTGRES_PASSWORD")
+        )
+
+    @WORKER_POSTGRES_PASSWORD.setter
+    def WORKER_POSTGRES_PASSWORD(self, val: Optional[str]):
+        self._overrides["WORKER_POSTGRES_PASSWORD"] = val
+
+    @property
     def GEMINI_API_KEY(self) -> str:
         return os.getenv("GEMINI_API_KEY", "")
 

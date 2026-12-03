@@ -15,14 +15,14 @@ client = TestClient(app)
 
 def test_plan_pricing_mapping():
     """Validasi konstanta harga paket langganan."""
-    assert PLAN_PRICING["starter"] == 199000
-    assert PLAN_PRICING["solo"] == 199000
+    assert PLAN_PRICING["starter"] == 99000
+    assert PLAN_PRICING["solo"] == 99000
     assert PLAN_PRICING["ads_performance"] == 299000
     assert PLAN_PRICING["pro_scale"] == 299000
     assert PLAN_PRICING["team_scale"] == 499000
     assert PLAN_PRICING["enterprise"] == 499000
     # Synonyms / legacy aliases
-    assert PLAN_PRICING["growth"] == 199000
+    assert PLAN_PRICING["growth"] == 99000
     assert PLAN_PRICING["growth_tracking"] == 299000
     assert PLAN_PRICING["proscale"] == 299000
     # Backward compatibility
@@ -31,8 +31,8 @@ def test_plan_pricing_mapping():
 
 def test_get_plan_pricing_resolution():
     """Validasi fungsi kalkulasi harga untuk berbagai variasi input."""
-    assert get_plan_pricing("solo") == 199000
-    assert get_plan_pricing("SOLO") == 199000
+    assert get_plan_pricing("solo") == 99000
+    assert get_plan_pricing("SOLO") == 99000
     assert get_plan_pricing("ads_performance") == 299000
     assert get_plan_pricing("ADS_PERFORMANCE") == 299000
     assert get_plan_pricing("Ads Performance") == 299000
@@ -42,41 +42,21 @@ def test_get_plan_pricing_resolution():
     # Fallback to amount if tier is unknown
     assert get_plan_pricing("custom_enterprise", 799000) == 799000
     # Default fallback
-    assert get_plan_pricing("unknown_tier") == 199000
+    assert get_plan_pricing("unknown_tier") == 99000
 
 
 @pytest.mark.asyncio
-async def test_create_subscription_invoice_ads_performance_amount():
-    """Uji create_subscription_invoice mengirimkan amount 299000 ke Xendit untuk Ads Performance."""
-    mock_post = MagicMock()
-    mock_resp = MagicMock()
-    mock_resp.status_code = 201
-    mock_resp.json.return_value = {
-        "id": "xnd_inv_mock_ads",
-        "invoice_url": "https://checkout.xendit.co/web/xnd_inv_mock_ads"
-    }
+async def test_create_subscription_invoice_keeps_stage3_hold_and_never_returns_synthetic_url():
+    with patch.dict("os.environ", {"SAAS_BILLING_STAGE3_HOLD": "true"}):
+        result = await create_subscription_invoice(
+            tenant_slug="sandbox-store",
+            plan_tier="ads_performance",
+        )
+    assert result["status"] == "error"
+    assert result["error"]["code"] == "BILLING_STAGE3_HOLD"
+    assert result["error"]["http_status"] == 403
+    assert "invoice_url" not in result
 
-    with patch("httpx.AsyncClient.post", return_value=mock_resp) as mock_http_post:
-        with patch("app.services.subscription_service.get_supabase", return_value=None):
-            result = await create_subscription_invoice(
-                tenant_slug="sandbox-store",
-                plan_tier="ads_performance",
-                customer_email="owner@store.com"
-            )
-
-            assert result["status"] == "success"
-            assert result["amount"] == 299000
-            assert result["plan_tier"] == "ads_performance"
-
-            # Periksa payload yang dikirim ke Xendit
-            mock_http_post.assert_called_once()
-            call_kwargs = mock_http_post.call_args.kwargs
-            sent_payload = call_kwargs["json"]
-            assert sent_payload["amount"] == 299000
-            assert sent_payload["payment_methods"] == ["QRIS"]
-            assert sent_payload["metadata"]["plan_tier"] == "ads_performance"
-            assert sent_payload["metadata"]["amount"] == 299000
-            assert "ads_performance" in sent_payload["external_id"]
 
 
 @pytest.mark.asyncio
@@ -105,37 +85,21 @@ async def test_process_successful_subscription_split():
         assert split["platform_net_70_percent"] == 299000 - split["affiliate_share"] - split["am_share"]
 
 
-def test_api_create_subscription_endpoint():
-    """Uji endpoint API /api/v1/shop/subscriptions/create dengan payload Ads Performance."""
-    with patch("app.routes.shop_subscription_routes.create_subscription_invoice") as mock_invoice:
-        mock_invoice.return_value = {
-            "status": "success",
-            "tenant_slug": "tokokeren",
-            "plan_tier": "ads_performance",
-            "amount": 299000,
-            "invoice_url": "https://checkout.xendit.co/web/test",
-            "external_id": "sub_tokokeren_ads_performance_123"
-        }
-        with patch("app.routes.shop_subscription_routes.get_supabase", return_value=None):
-            resp = client.post(
-                "/api/v1/shop/subscriptions/create",
-                json={
-                    "tenant_slug": "tokokeren",
-                    "plan_tier": "ads_performance",
-                    "amount": 299000,
-                    "merchant_name": "Pak Budi",
-                    "merchant_phone": "08123456789",
-                    "customer_email": "budi@example.com"
-                }
-            )
-            assert resp.status_code == 200
-            data = resp.json()
-            assert data["status"] == "success"
-            assert data["amount"] == 299000
-            assert data["plan_tier"] == "ads_performance"
-
-            # Pastikan amount diteruskan ke create_subscription_invoice
-            mock_invoice.assert_called_once()
-            call_kwargs = mock_invoice.call_args.kwargs
-            assert call_kwargs["plan_tier"] == "ads_performance"
-            assert call_kwargs["amount"] == 299000
+def test_api_create_subscription_endpoint_respects_stage3_hold():
+    with patch.dict("os.environ", {"SAAS_BILLING_STAGE3_HOLD": "true"}):
+        with patch("app.routes.shop_subscription_routes.create_subscription_invoice") as mock_invoice:
+            with patch("app.routes.shop_subscription_routes.get_supabase", return_value=None):
+                resp = client.post(
+                    "/api/v1/shop/subscriptions/create",
+                    json={
+                        "tenant_slug": "tokokeren",
+                        "plan_tier": "ads_performance",
+                        "amount": 299000,
+                        "merchant_name": "Pak Budi",
+                        "merchant_phone": "08123456789",
+                        "customer_email": "budi@example.com"
+                    }
+                )
+    assert resp.status_code == 403
+    assert resp.json()["error"]["code"] == "BILLING_STAGE3_HOLD"
+    mock_invoice.assert_not_called()

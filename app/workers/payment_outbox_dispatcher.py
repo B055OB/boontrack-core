@@ -27,7 +27,7 @@ import uuid
 
 import httpx
 
-from app.core.database import get_db_connection
+from app.core.database import close_worker_db_connection, get_worker_db_connection
 from app.core.security.payment_auth_guard import (
     InternalPaymentHMACKeyring,
     PaymentConfigurationError,
@@ -220,7 +220,7 @@ def dispatch_payment_outbox_batch(
     """Claims and dispatches a batch of pending payment outbox events synchronously."""
     owns_conn = False
     if conn is None:
-        conn = get_db_connection()
+        conn = get_worker_db_connection("payment_outbox_dispatcher", elevated=True)
         owns_conn = True
 
     worker_tag = worker_id or f"outbox-worker-{os.getpid()}"
@@ -241,6 +241,8 @@ def dispatch_payment_outbox_batch(
         cur = conn.cursor()
         _ensure_outbox_table_exists(cur)
         conn.commit()
+        if owns_conn:
+            cur.execute("SET LOCAL ROLE service_role;")
 
         cur.execute(
             """
@@ -261,6 +263,7 @@ def dispatch_payment_outbox_batch(
                     delivery_status, retry_count, next_retry_at, created_at
                 FROM payment_outbox_events
                 WHERE delivery_status IN ('PENDING', 'DELIVERING')
+                  AND left(event_type, 5) <> 'SAAS_'
                   AND next_retry_at <= %s
                 ORDER BY next_retry_at ASC
                 LIMIT %s
@@ -308,6 +311,7 @@ def dispatch_payment_outbox_batch(
                     status, attempt_count, created_at
                 FROM payment_outbox_events
                 WHERE status IN ('PENDING', 'DELIVERING')
+                  AND left(event_type, 5) <> 'SAAS_'
                   AND next_attempt_at <= %s
                 ORDER BY next_attempt_at ASC
                 LIMIT %s
@@ -350,10 +354,14 @@ def dispatch_payment_outbox_batch(
                 (worker_tag, now_utc, now_utc, event_ids),
             )
         conn.commit()
+        if owns_conn:
+            cur.execute("SET LOCAL ROLE service_role;")
 
         # Deliver each event
         with httpx.Client(timeout=DEFAULT_TIMEOUT_SECONDS) as client:
             for ev in events:
+                if owns_conn:
+                    cur.execute("SET LOCAL ROLE service_role;")
                 ev_id = ev["id"]
                 current_attempt = int(ev.get("attempt_count") or 0) + 1
 
@@ -453,10 +461,7 @@ def dispatch_payment_outbox_batch(
 
     finally:
         if owns_conn and conn:
-            try:
-                conn.close()
-            except Exception:
-                pass
+            close_worker_db_connection(conn, "payment_outbox_dispatcher")
 
 
 def _handle_failure(cur, conn, ev_id, current_attempt: int, error_msg: str, is_schema_037: bool = False) -> None:
