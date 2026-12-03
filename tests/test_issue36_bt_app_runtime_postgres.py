@@ -1522,12 +1522,33 @@ def test_migration_041_and_rollback_executable_by_non_superuser_createrole_princ
         ns_conn.autocommit = False
         try:
             with ns_conn.cursor() as cur:
+                cur.execute("SELECT current_setting('server_version_num')::int;")
+                pg_ver_num = int(cur.fetchone()[0])
                 cur.execute("SELECT set_config('app.bt_runtime_login_role', %s, false);", (ns_rt_role,))
                 cur.execute("SELECT set_config('app.bt_worker_login_role', %s, false);", (ns_wk_role,))
-                with pytest.raises(psycopg2.Error) as exc_rem:
+                if pg_ver_num >= 160000:
+                    # PG 16/17 requires ADMIN OPTION for REVOKE -> 041 catches insufficient_privilege and fails closed (42501)
+                    with pytest.raises(psycopg2.Error) as exc_rem:
+                        cur.execute(mig041_sql)
+                    assert exc_rem.value.pgcode == "42501"
+                    ns_conn.rollback()
+                else:
+                    # PG 15 allows CREATEROLE to revoke directly -> verify membership is actually gone
                     cur.execute(mig041_sql)
-                assert exc_rem.value.pgcode == "42501"
-                ns_conn.rollback()
+                    cur.execute(
+                        """
+                        SELECT EXISTS (
+                            SELECT 1
+                            FROM pg_auth_members am
+                            JOIN pg_roles r ON r.oid = am.roleid
+                            JOIN pg_roles m ON m.oid = am.member
+                            WHERE r.rolname = 'bt_replay_cleanup' AND m.rolname = %s
+                        );
+                        """,
+                        (ns_rt_role,),
+                    )
+                    assert cur.fetchone()[0] is False
+                    ns_conn.commit()
         finally:
             ns_conn.close()
     finally:
