@@ -1493,6 +1493,164 @@ class TestSaaSBillingSBXMatrix(unittest.IsolatedAsyncioTestCase):
             self.assertNotIn(legacy, up_sql)
             self.assertNotIn(legacy, down_sql)
 
+    # SBX-28: shop_subscriptions staging schema alignment (current_period_ends_at / expires_at) & fail-closed
+    async def test_sbx_28_shop_subscriptions_period_columns_and_fail_closed(self):
+        class _StagingColsCursor:
+            def __init__(self, state: dict) -> None:
+                self._state = state
+                self._rows: list[tuple] = []
+                self.rowcount = 0
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, exc_type, exc, tb):
+                return False
+
+            def fetchone(self):
+                return self._rows[0] if self._rows else None
+
+            def fetchall(self):
+                return list(self._rows)
+
+            def execute(self, sql: str, params: tuple = ()) -> None:
+                q = " ".join(sql.split())
+                self._rows = []
+                self.rowcount = 0
+                if "tenant_entitlements" in q.lower():
+                    self._state["studio_touched"] = True
+                if q.startswith("SELECT to_regclass"):
+                    self._rows = [(params[0],)]
+                    return
+                if "FROM information_schema.columns" in q:
+                    self._rows = [
+                        ("id",), ("tenant_id",), ("tenant_slug",), ("plan_tier",),
+                        ("amount",), ("status",), ("xendit_invoice_id",),
+                        ("current_period_start",), ("current_period_end",),
+                        ("current_period_ends_at",), ("expires_at",),
+                    ]
+                    return
+                if q.startswith("UPDATE public.saas_billing_entitlement_events SET event_status = 'REVOKED'"):
+                    self._state["revoked_calls"] += 1
+                    return
+                if q.startswith("UPDATE public.shop_subscriptions SET status = 'SUPERSEDED'"):
+                    self._state["superseded_calls"] += 1
+                    return
+                if "FROM public.shop_subscriptions WHERE lower(tenant_slug)" in q and "xendit_invoice_id" in q:
+                    tslug, inv, sku = params
+                    for row in self._state["rows"]:
+                        if (
+                            row["tenant_slug"].lower() == tslug.lower()
+                            and row["xendit_invoice_id"] == inv
+                            and row["plan_tier"].upper() == sku
+                        ):
+                            self._rows = [(1,)]
+                            return
+                    return
+                if q.startswith("INSERT INTO public.shop_subscriptions"):
+                    if self._state.get("fail_insert"):
+                        raise RuntimeError("SIMULATED_CONSTRAINT_VIOLATION")
+                    col_part = q.split("(", 1)[1].split(")", 1)[0]
+                    cols = [c.strip() for c in col_part.split(",")]
+                    record = dict(zip(cols, params))
+                    for required in ("current_period_end", "current_period_ends_at", "expires_at"):
+                        if record.get(required) is None:
+                            raise RuntimeError(f"NOT_NULL_VIOLATION:{required}")
+                    self._state["rows"].append(record)
+                    self.rowcount = 1
+                    return
+
+        class _StagingConn:
+            def __init__(self, state: dict) -> None:
+                self._state = state
+                self.closed = False
+                self.committed = False
+                self.rolled_back = False
+
+            def cursor(self):
+                return _StagingColsCursor(self._state)
+
+            def commit(self):
+                self.committed = True
+
+            def rollback(self):
+                self.rolled_back = True
+
+            def close(self):
+                self.closed = True
+
+        state = {"rows": [], "studio_touched": False, "revoked_calls": 0, "superseded_calls": 0, "fail_insert": False}
+        consumer = SaaSOutboxConsumer(connection_factory=lambda: _StagingConn(state))
+        now_utc = datetime(2026, 12, 3, 4, 0, 0, tzinfo=timezone.utc)
+
+        # 1. Valid SHOP period fills current_period_end, current_period_ends_at, expires_at identically
+        conn1 = _StagingConn(state)
+        with conn1.cursor() as cur:
+            projected = consumer._project_shop_subscription(
+                cur,
+                tenant_id=self.TENANT_ID,
+                tenant_slug="tenant_alpha",
+                purchase_id="p-sbx28-1",
+                provider_invoice_id="inv-sbx28-1",
+                total_idr=99000,
+                line_items=[{"sku": "SHOP-TIER-STARTER-M30", "entitlement_validity_days": 30, "line_amount_idr": 99000}],
+                now_utc=now_utc,
+            )
+        self.assertEqual(projected, 1)
+        self.assertEqual(len(state["rows"]), 1)
+        rec = state["rows"][0]
+        expected_end = now_utc + timedelta(days=30)
+        self.assertEqual(rec["current_period_end"], expected_end)
+        self.assertEqual(rec["current_period_ends_at"], expected_end)
+        self.assertEqual(rec["expires_at"], expected_end)
+
+        # 2. Duplicate event is idempotent (0 extra rows)
+        with conn1.cursor() as cur:
+            projected_dup = consumer._project_shop_subscription(
+                cur,
+                tenant_id=self.TENANT_ID,
+                tenant_slug="tenant_alpha",
+                purchase_id="p-sbx28-1",
+                provider_invoice_id="inv-sbx28-1",
+                total_idr=99000,
+                line_items=[{"sku": "SHOP-TIER-STARTER-M30", "entitlement_validity_days": 30, "line_amount_idr": 99000}],
+                now_utc=now_utc,
+            )
+        self.assertEqual(projected_dup, 0)
+        self.assertEqual(len(state["rows"]), 1)
+
+        # 3. SKU without validity period (period_end=None) fails closed before INSERT with 0 rows
+        with conn1.cursor() as cur:
+            with self.assertRaisesRegex(ValueError, "BILLING_SUBSCRIPTION_PERIOD_END_REQUIRED"):
+                consumer._project_shop_subscription(
+                    cur,
+                    tenant_id=self.TENANT_ID,
+                    tenant_slug="tenant_alpha",
+                    purchase_id="p-sbx28-lt",
+                    provider_invoice_id="inv-sbx28-lt",
+                    total_idr=149000,
+                    line_items=[{"sku": "SHOP-TEMPLATE-FRONTPAGE-PREMIUM-LT", "line_amount_idr": 149000}],
+                    now_utc=now_utc,
+                )
+        self.assertEqual(len(state["rows"]), 1)
+
+        # 4. INSERT failure propagates so managed_elevated_transaction rolls back atomically
+        state["fail_insert"] = True
+        with conn1.cursor() as cur:
+            with self.assertRaisesRegex(RuntimeError, "SIMULATED_CONSTRAINT_VIOLATION"):
+                consumer._project_shop_subscription(
+                    cur,
+                    tenant_id=self.TENANT_ID,
+                    tenant_slug="tenant_alpha",
+                    purchase_id="p-sbx28-err",
+                    provider_invoice_id="inv-sbx28-err",
+                    total_idr=99000,
+                    line_items=[{"sku": "SHOP-ADDON-BOT-HYBRID-M30", "entitlement_validity_days": 30, "line_amount_idr": 99000}],
+                    now_utc=now_utc,
+                )
+        self.assertEqual(len(state["rows"]), 1)
+        self.assertFalse(state["studio_touched"])
+
 
 if __name__ == "__main__":
     unittest.main()

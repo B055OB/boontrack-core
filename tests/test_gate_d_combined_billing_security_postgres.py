@@ -21,6 +21,7 @@ using a dedicated non-superuser `NOINHERIT` application login role (`bt_gate_d_r
 from __future__ import annotations
 
 import asyncio
+from datetime import datetime, timezone
 import json
 import os
 from pathlib import Path
@@ -84,6 +85,8 @@ CREATE TABLE IF NOT EXISTS public.shop_subscriptions (
     xendit_invoice_id VARCHAR(160),
     current_period_start TIMESTAMPTZ,
     current_period_end TIMESTAMPTZ,
+    current_period_ends_at TIMESTAMPTZ NOT NULL,
+    expires_at TIMESTAMPTZ NOT NULL,
     created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
 ALTER TABLE public.shop_subscriptions ENABLE ROW LEVEL SECURITY;
@@ -609,6 +612,21 @@ def test_gate_d_3_settlement_and_outbox_activation_under_service_role_without_st
             comm_row = cur.fetchone()
             assert comm_row == ("PENDING_HOLD", False, 14, True)
 
+            cur.execute(
+                """
+                SELECT current_period_end, current_period_ends_at, expires_at
+                FROM public.shop_subscriptions
+                WHERE tenant_id = %s::uuid
+                  AND xendit_invoice_id = %s
+                LIMIT 1;
+                """,
+                (TENANT_A_UUID, invoice_id),
+            )
+            sub_dates = cur.fetchone()
+            assert sub_dates is not None
+            assert all(dt is not None for dt in sub_dates)
+            assert sub_dates[0] == sub_dates[1] == sub_dates[2]
+
             cur.execute("SELECT tenant_id::text, credits_remaining, tier, updated_at FROM public.tenant_entitlements ORDER BY tenant_id;")
             assert cur.fetchall() == studio_before
 
@@ -677,3 +695,219 @@ def test_gate_d_5_all_saas_billing_callers_reconciled_from_raw_get_db_connection
         text = (REPO_ROOT / rel_path).read_text(encoding="utf-8")
         for token in tokens:
             assert token in text, f"{rel_path} must use reconciled role helper `{token}`"
+
+
+def test_gate_d_6_shop_subscriptions_staging_schema_invariants(
+    gate_d_pg_env: dict[str, Any],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify Staging-aligned shop_subscriptions NOT NULL columns, idempotency,
+    fail-closed period_end=None handling, atomic rollback on INSERT failure,
+    and zero Studio public.tenant_entitlements mutations against live PostgreSQL.
+    """
+    runtime_dsn = gate_d_pg_env["runtime_dsn"]
+    worker_dsn = gate_d_pg_env["worker_dsn"]
+    admin_dsn = gate_d_pg_env["admin_dsn"]
+
+    monkeypatch.setenv("DATABASE_URL", runtime_dsn)
+    monkeypatch.setenv("WORKER_DATABASE_URL", worker_dsn)
+
+    admin_conn = psycopg2.connect(admin_dsn)
+    try:
+        with admin_conn.cursor() as cur:
+            cur.execute(
+                "SELECT tenant_id::text, credits_remaining, tier, updated_at "
+                "FROM public.tenant_entitlements ORDER BY tenant_id;"
+            )
+            studio_before = cur.fetchall()
+            cur.execute("SELECT COUNT(*) FROM public.shop_subscriptions;")
+            subs_before = cur.fetchone()[0]
+    finally:
+        admin_conn.close()
+
+    repo = SaaSBillingRepository(connection_factory=lambda: psycopg2.connect(runtime_dsn))
+    settlement_repo = SaaSBillingSettlementRepository()
+    consumer = SaaSOutboxConsumer(worker_id="gate-d-6-worker")
+
+    # Helper to create settled purchase ready for SAAS_ENTITLEMENTS_ACTIVATE_REQUESTED
+    def _create_settled_purchase(sku: str, tag: str) -> tuple[str, str]:
+        q = quote_catalog_items(
+            product=SaaSProduct.SHOP,
+            items=[SaaSQuoteLineRequest(sku=sku)],
+            tax_policy=_approved_tax_policy(),
+        )
+        ref = f"ref-gd6-{tag}-{uuid.uuid4().hex[:8]}"
+        repo.save_quote(
+            canonical_tenant_id=TENANT_A_UUID,
+            product=SaaSProduct.SHOP,
+            request_reference=ref,
+            idempotency_key=f"idem-gd6-q-{tag}-{uuid.uuid4().hex[:8]}",
+            quote=q,
+        )
+        pur = repo.create_purchase(
+            canonical_tenant_id=TENANT_A_UUID,
+            product=SaaSProduct.SHOP,
+            request_reference=ref,
+            idempotency_key=f"idem-gd6-p-{tag}-{uuid.uuid4().hex[:8]}",
+            quote=q,
+            tax_policy_id="GATE-D-TAX-EXEMPT-0BPS",
+            credential_profile_id="ci-xendit-saas-sandbox",
+        )
+        pid = pur["purchase_id"]
+        inv_id = f"inv-gd6-{tag}-{pid}"
+        repo.bind_dynamic_qris_result(
+            purchase_id=pid,
+            payment_intent_id=pur["payment_intent_id"],
+            credential_profile_id="ci-xendit-saas-sandbox",
+            provider_qr_id=inv_id,
+            qr_string=f"00020101021226580011ID.XENDIT.GD6.{tag}",
+            expires_at="2026-12-31T23:59:59+00:00",
+            canonical_tenant_id=TENANT_A_UUID,
+        )
+        ac = psycopg2.connect(admin_dsn)
+        try:
+            with ac.cursor() as cur:
+                cur.execute(
+                    "UPDATE public.payment_outbox_events "
+                    "SET status = 'DELIVERED', delivery_status = 'DELIVERED' "
+                    "WHERE aggregate_id = %s AND event_type = 'SAAS_PAYMENT_INTENT_CREATE_REQUESTED';",
+                    (pid,),
+                )
+            ac.commit()
+        finally:
+            ac.close()
+
+        settlement_repo.settle_xendit_paid_event(
+            {
+                "id": inv_id,
+                "external_id": pid,
+                "business_id": "ci-saas-xendit-business",
+                "status": "PAID",
+                "amount": int(q.total_idr or 0),
+                "paid_amount": int(q.total_idr or 0),
+                "currency": "IDR",
+            },
+            credential_profile_id="ci-xendit-saas-sandbox",
+            business_id="ci-saas-xendit-business",
+            l2_key_id="wh-key-gd6",
+            l2_signature_verified=True,
+        )
+        return pid, inv_id
+
+    # 1. Valid SHOP subscription (annual calendar months) -> all 3 columns populated identically
+    pid_valid, inv_valid = _create_settled_purchase("SHOP-TIER-STARTER-A12", "valid")
+    res_valid = asyncio.run(consumer.process_one())
+    assert res_valid["processed"] is True
+    assert res_valid["projected_subscriptions"] == 1
+
+    # 2. Duplicate _project_shop_subscription invocation -> idempotent (0 extra rows)
+    wk_conn = psycopg2.connect(worker_dsn)
+    try:
+        with wk_conn.cursor() as cur:
+            cur.execute("SET LOCAL ROLE service_role;")
+            dup_proj = consumer._project_shop_subscription(
+                cur,
+                tenant_id=TENANT_A_UUID,
+                tenant_slug=TENANT_A_SLUG,
+                purchase_id=pid_valid,
+                provider_invoice_id=inv_valid,
+                total_idr=990000,
+                line_items=[{"sku": "SHOP-TIER-STARTER-A12", "validity_months": 12, "line_amount_idr": 990000}],
+                now_utc=datetime.now(timezone.utc),
+            )
+            assert dup_proj == 0
+        wk_conn.rollback()
+    finally:
+        wk_conn.close()
+
+    # 3. SKU without validity period (period_end=None) -> fail-closed, 0 rows inserted, event stays REQUESTED
+    pid_lt, _ = _create_settled_purchase("SHOP-TEMPLATE-FRONTPAGE-PREMIUM-LT", "lifetime")
+    res_lt = asyncio.run(consumer.process_one())
+    assert res_lt["processed"] is False
+    assert "BILLING_SUBSCRIPTION_PERIOD_END_REQUIRED" in res_lt["reason"]
+
+    # 4. PostgreSQL INSERT constraint failure inside process_one() -> atomic transaction rollback
+    pid_err, inv_err = _create_settled_purchase("SHOP-ADDON-BOT-HYBRID-M30", "err")
+    admin_conn = psycopg2.connect(admin_dsn)
+    try:
+        with admin_conn.cursor() as cur:
+            cur.execute(
+                """
+                CREATE OR REPLACE FUNCTION public.test_fail_shop_sub_insert()
+                RETURNS trigger
+                LANGUAGE plpgsql
+                AS $$
+                BEGIN
+                    IF NEW.xendit_invoice_id = %s THEN
+                        RAISE EXCEPTION 'SIMULATED_SHOP_SUB_CONSTRAINT_FAILURE' USING ERRCODE = '23514';
+                    END IF;
+                    RETURN NEW;
+                END;
+                $$;
+                DROP TRIGGER IF EXISTS trg_test_fail_shop_sub_insert ON public.shop_subscriptions;
+                CREATE TRIGGER trg_test_fail_shop_sub_insert
+                    BEFORE INSERT ON public.shop_subscriptions
+                    FOR EACH ROW
+                    EXECUTE FUNCTION public.test_fail_shop_sub_insert();
+                """,
+                (inv_err,),
+            )
+        admin_conn.commit()
+    finally:
+        admin_conn.close()
+
+    try:
+        res_err = asyncio.run(consumer.process_one())
+        assert res_err["processed"] is False
+        assert "SIMULATED_SHOP_SUB_CONSTRAINT_FAILURE" in res_err["reason"]
+    finally:
+        admin_conn = psycopg2.connect(admin_dsn)
+        try:
+            with admin_conn.cursor() as cur:
+                cur.execute("DROP TRIGGER IF EXISTS trg_test_fail_shop_sub_insert ON public.shop_subscriptions;")
+                cur.execute("DROP FUNCTION IF EXISTS public.test_fail_shop_sub_insert();")
+            admin_conn.commit()
+        finally:
+            admin_conn.close()
+
+    # Verify DB state: only 1 new shop_subscription row (valid), lifetime & error stayed REQUESTED, Studio untouched
+    admin_conn = psycopg2.connect(admin_dsn)
+    try:
+        with admin_conn.cursor() as cur:
+            cur.execute("SELECT COUNT(*) FROM public.shop_subscriptions;")
+            assert cur.fetchone()[0] == subs_before + 1
+
+            cur.execute(
+                "SELECT current_period_end, current_period_ends_at, expires_at "
+                "FROM public.shop_subscriptions WHERE xendit_invoice_id = %s;",
+                (inv_valid,),
+            )
+            dates = cur.fetchone()
+            assert dates is not None and all(d is not None for d in dates)
+            assert dates[0] == dates[1] == dates[2]
+
+            cur.execute(
+                "SELECT COUNT(*) FROM public.shop_subscriptions WHERE xendit_invoice_id = %s;",
+                (inv_err,),
+            )
+            assert cur.fetchone()[0] == 0
+
+            cur.execute(
+                "SELECT event_status FROM public.saas_billing_entitlement_events WHERE purchase_id = %s::uuid;",
+                (pid_lt,),
+            )
+            assert cur.fetchone()[0] == "REQUESTED"
+
+            cur.execute(
+                "SELECT event_status FROM public.saas_billing_entitlement_events WHERE purchase_id = %s::uuid;",
+                (pid_err,),
+            )
+            assert cur.fetchone()[0] == "REQUESTED"
+
+            cur.execute(
+                "SELECT tenant_id::text, credits_remaining, tier, updated_at "
+                "FROM public.tenant_entitlements ORDER BY tenant_id;"
+            )
+            assert cur.fetchall() == studio_before
+    finally:
+        admin_conn.close()

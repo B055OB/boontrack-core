@@ -201,10 +201,31 @@ class SaaSOutboxConsumer:
         invoice_ref = str(provider_invoice_id or purchase_id)
         projected = 0
 
+        effective_now = now_utc if now_utc.tzinfo is not None else now_utc.replace(tzinfo=timezone.utc)
         for item in line_items:
             sku = str(item.get("sku") or "").strip().upper()
             if not sku or sku == "SHOP-TIER-FREE-FOREVER":
                 continue
+
+            validity_months = item.get("validity_months")
+            validity_days = (
+                item.get("entitlement_validity_days")
+                if item.get("entitlement_validity_days") is not None
+                else item.get("validity_days")
+            )
+            if validity_months is not None:
+                if isinstance(validity_months, bool) or int(validity_months) <= 0:
+                    raise ValueError("BILLING_SUBSCRIPTION_VALIDITY_INVALID")
+                period_end: datetime | None = add_calendar_months_jakarta_utc(effective_now, int(validity_months))
+            elif validity_days is not None:
+                if isinstance(validity_days, bool) or int(validity_days) <= 0:
+                    raise ValueError("BILLING_SUBSCRIPTION_VALIDITY_INVALID")
+                period_end = effective_now + timedelta(days=int(validity_days))
+            else:
+                period_end = None
+
+            if period_end is None:
+                raise ValueError(f"BILLING_SUBSCRIPTION_PERIOD_END_REQUIRED:{sku}")
 
             # Atomic closure of prior Bot Statis entitlement when activating Bot Hybrid
             if sku == "SHOP-ADDON-BOT-HYBRID-M30":
@@ -232,15 +253,6 @@ class SaaSOutboxConsumer:
                         """,
                         (tenant_slug,),
                     )
-
-            validity_months = item.get("validity_months")
-            validity_days = item.get("entitlement_validity_days") or item.get("validity_days")
-            if validity_months is not None:
-                period_end: datetime | None = add_calendar_months_jakarta_utc(now_utc, int(validity_months))
-            elif validity_days is not None:
-                period_end = now_utc + timedelta(days=int(validity_days))
-            else:
-                period_end = None
 
             # Idempotency check so duplicate consumer runs never duplicate subscription cycles
             if "xendit_invoice_id" in cols:
@@ -283,7 +295,13 @@ class SaaSOutboxConsumer:
                 insert_vals.append(invoice_ref)
             if "current_period_start" in cols:
                 insert_cols.append("current_period_start")
-                insert_vals.append(now_utc)
+                insert_vals.append(effective_now)
+            if "current_period_ends_at" in cols:
+                insert_cols.append("current_period_ends_at")
+                insert_vals.append(period_end)
+            if "expires_at" in cols:
+                insert_cols.append("expires_at")
+                insert_vals.append(period_end)
 
             placeholders = ", ".join(["%s"] * len(insert_cols))
             col_sql = ", ".join(insert_cols)
