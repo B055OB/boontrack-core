@@ -25,18 +25,23 @@ from datetime import datetime, timezone
 import json
 import os
 from pathlib import Path
+import time
 from typing import Any, Generator
 from urllib.parse import urlparse, urlunparse
 import uuid
 
+from fastapi import FastAPI
+from fastapi.testclient import TestClient
 import psycopg2
 import pytest
 
+from app.core.security.payment_auth_guard import compute_internal_payment_hmac_signature
 from app.core.security.test_isolation_guard import (
     assert_disposable_postgres_target,
     is_disposable_services_required,
     verify_connected_postgres_is_disposable,
 )
+from app.routes.saas_billing_routes import saas_billing_router
 from app.schemas.saas_billing import SaaSProduct, SaaSQuoteLineRequest
 from app.services.saas_billing_catalog import TaxPolicy, quote_catalog_items
 from app.services.saas_billing_repository import (
@@ -91,6 +96,7 @@ CREATE TABLE IF NOT EXISTS public.shop_subscriptions (
 );
 ALTER TABLE public.shop_subscriptions ENABLE ROW LEVEL SECURITY;
 ALTER TABLE public.shop_subscriptions FORCE ROW LEVEL SECURITY;
+GRANT SELECT ON TABLE public.orders TO service_role;
 """
 
 
@@ -911,3 +917,541 @@ def test_gate_d_6_shop_subscriptions_staging_schema_invariants(
             assert cur.fetchall() == studio_before
     finally:
         admin_conn.close()
+
+
+def test_gate_d_7_payment_intents_route_dual_principal_all_9_criteria(
+    gate_d_pg_env: dict[str, Any],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify POST /api/v1/saas-billing/payment-intents + GET /payment-intents/{intent_id}
+    under real PostgreSQL dual-principal separation (`DATABASE_URL` = bt_gate_d_runtime_login
+    -> bt_app_runtime NOINHERIT; `WORKER_DATABASE_URL` = bt_gate_d_worker_login ->
+    service_role NOINHERIT) satisfying all 9 CCC acceptance criteria without live Xendit calls.
+    """
+    runtime_dsn = gate_d_pg_env["runtime_dsn"]
+    worker_dsn = gate_d_pg_env["worker_dsn"]
+    admin_dsn = gate_d_pg_env["admin_dsn"]
+
+    monkeypatch.setenv("DATABASE_URL", runtime_dsn)
+    monkeypatch.setenv("WORKER_DATABASE_URL", worker_dsn)
+    monkeypatch.setenv("SAAS_BILLING_TAX_POLICY_STATUS", "APPROVED")
+    monkeypatch.setenv("SAAS_BILLING_TAX_POLICY_ID", "GATE-D-TAX-EXEMPT-0BPS")
+    monkeypatch.setenv("SAAS_BILLING_TAX_MODE", "EXCLUSIVE")
+    monkeypatch.setenv("SAAS_BILLING_TAX_RATE_BPS", "0")
+    monkeypatch.setenv(
+        "PAYMENT_INTERNAL_HMAC_KEYRING_JSON",
+        json.dumps(
+            {
+                "gd-shop-key": {
+                    "secret": "gd-shop-secret-key-at-least-32-chars!!",
+                    "status": "ACTIVE",
+                    "bound_principal": "boontrack-inbox-staging",
+                },
+                "gd-studio-key": {
+                    "secret": "gd-studio-secret-key-at-least-32-chars",
+                    "status": "ACTIVE",
+                    "bound_principal": "boontrack-studio-staging",
+                },
+            }
+        ),
+    )
+    monkeypatch.setenv(
+        "SAAS_BILLING_TRUSTED_PRINCIPALS_JSON",
+        json.dumps(
+            {
+                "SHOP": ["boontrack-inbox-staging"],
+                "STUDIO": ["boontrack-studio-staging"],
+            }
+        ),
+    )
+
+    provider_calls: list[dict[str, Any]] = []
+
+    class _StubXenditProvider:
+        profile = type("_Prof", (), {"profile_id": "gd-sbx-prof", "business_id": "gd-sbx-biz"})()
+
+        async def create_dynamic_qris(
+            self,
+            *,
+            purchase_reference: str,
+            amount_idr: int,
+            description: str,
+            expires_at: str | None = None,
+        ) -> dict[str, Any]:
+            provider_calls.append(
+                {
+                    "purchase_reference": purchase_reference,
+                    "amount_idr": amount_idr,
+                    "description": description,
+                }
+            )
+            return {
+                "provider": "XENDIT",
+                "environment": "sandbox",
+                "profile_id": self.profile.profile_id,
+                "provider_qr_id": f"qr_gd7_{purchase_reference}",
+                "qr_string": f"00020101021226580011ID.XENDIT.GD7.{purchase_reference}",
+                "expires_at": expires_at or "2026-12-31T23:59:59+00:00",
+                "amount_idr": amount_idr,
+                "status": "PENDING",
+            }
+
+    monkeypatch.setattr("app.routes.saas_billing_routes.SaaSXenditProvider", _StubXenditProvider)
+
+    app = FastAPI()
+    app.include_router(saas_billing_router)
+    client = TestClient(app)
+
+    def _sign_headers(
+        *,
+        key_id: str,
+        secret: str,
+        actor: str,
+        method: str,
+        path: str,
+        order_id: str,
+        tenant_uuid: str,
+        raw_body: bytes,
+    ) -> dict[str, str]:
+        ts = int(time.time())
+        nonce = f"gd7-{uuid.uuid4().hex}"
+        sig = compute_internal_payment_hmac_signature(
+            secret=secret,
+            key_id=key_id,
+            timestamp=ts,
+            nonce=nonce,
+            http_method=method,
+            canonical_path=path,
+            order_id=order_id,
+            canonical_tenant_id=tenant_uuid,
+            raw_body=raw_body,
+        )
+        return {
+            "Content-Type": "application/json",
+            "x-tenant-id": tenant_uuid,
+            "x-payment-internal-key-id": key_id,
+            "x-payment-internal-actor": actor,
+            "x-payment-internal-timestamp": str(ts),
+            "x-payment-internal-nonce": nonce,
+            "x-payment-internal-signature": sig,
+        }
+
+    # Criterion 3: Runtime login still cannot SET LOCAL ROLE service_role (42501)
+    rt_probe = psycopg2.connect(runtime_dsn)
+    try:
+        with pytest.raises(psycopg2.Error) as exc_esc:
+            with rt_probe.cursor() as cur:
+                cur.execute("SET LOCAL ROLE service_role;")
+        assert exc_esc.value.pgcode == "42501"
+        rt_probe.rollback()
+    finally:
+        rt_probe.close()
+
+    # Create Tenant A & Tenant B quotes cleanly via POST /api/v1/saas-billing/quotes
+    q_ref_a = f"gd7-qref-a-{uuid.uuid4().hex[:8]}"
+    q_body_a = json.dumps(
+        {
+            "product": "SHOP",
+            "items": [{"sku": "SHOP-ADDON-BOOKING-PRO-M30", "quantity": 1}],
+            "catalog_version": "saas-billing.v1-2026-12-02",
+            "request_reference": q_ref_a,
+            "idempotency_key": f"gd7-qidem-a-{uuid.uuid4().hex[:8]}",
+        },
+        separators=(",", ":"),
+    ).encode("utf-8")
+    r_qa = client.post(
+        "/api/v1/saas-billing/quotes",
+        content=q_body_a,
+        headers=_sign_headers(
+            key_id="gd-shop-key",
+            secret="gd-shop-secret-key-at-least-32-chars!!",
+            actor="boontrack-inbox-staging",
+            method="POST",
+            path="/api/v1/saas-billing/quotes",
+            order_id=q_ref_a,
+            tenant_uuid=TENANT_A_UUID,
+            raw_body=q_body_a,
+        ),
+    )
+    assert r_qa.status_code == 200, r_qa.text
+    quote_id_a = r_qa.json()["quote_id"]
+
+    q_ref_b = f"gd7-qref-b-{uuid.uuid4().hex[:8]}"
+    q_body_b = json.dumps(
+        {
+            "product": "SHOP",
+            "items": [{"sku": "SHOP-ADDON-BOOKING-PRO-M30", "quantity": 1}],
+            "catalog_version": "saas-billing.v1-2026-12-02",
+            "request_reference": q_ref_b,
+            "idempotency_key": f"gd7-qidem-b-{uuid.uuid4().hex[:8]}",
+        },
+        separators=(",", ":"),
+    ).encode("utf-8")
+    r_qb = client.post(
+        "/api/v1/saas-billing/quotes",
+        content=q_body_b,
+        headers=_sign_headers(
+            key_id="gd-shop-key",
+            secret="gd-shop-secret-key-at-least-32-chars!!",
+            actor="boontrack-inbox-staging",
+            method="POST",
+            path="/api/v1/saas-billing/quotes",
+            order_id=q_ref_b,
+            tenant_uuid=TENANT_B_UUID,
+            raw_body=q_body_b,
+        ),
+    )
+    assert r_qb.status_code == 200, r_qb.text
+    quote_id_b = r_qb.json()["quote_id"]
+
+    # Expire Tenant B quote in DB to verify cross-tenant isolation returns 403 mismatch,
+    # NEVER leaking Tenant B's 409 BILLING_QUOTE_EXPIRED state.
+    admin_conn = psycopg2.connect(admin_dsn)
+    try:
+        with admin_conn.cursor() as cur:
+            cur.execute(
+                "UPDATE public.saas_billing_quotes SET expires_at = '2020-01-01T00:00:00Z' WHERE quote_id = %s;",
+                (quote_id_b,),
+            )
+        admin_conn.commit()
+    finally:
+        admin_conn.close()
+
+    # Criterion 2: Trace elevated worker connections vs runtime connections during POST /payment-intents
+    import app.core.database as db_mod
+
+    observed_sessions: list[tuple[str, str]] = []
+    orig_get_worker_conn = db_mod.get_worker_elevated_db_connection
+
+    def _spied_worker_conn():
+        conn = orig_get_worker_conn()
+        with conn.cursor() as cur:
+            cur.execute("SELECT session_user;")
+            observed_sessions.append(("worker", str(cur.fetchone()[0])))
+        conn.rollback()
+        return conn
+
+    monkeypatch.setattr("app.services.saas_billing_repository.get_worker_elevated_db_connection", _spied_worker_conn)
+    monkeypatch.setattr(db_mod, "get_worker_elevated_db_connection", _spied_worker_conn)
+
+    # Criterion 1 + 2 + 4: Valid Tenant A POST /payment-intents succeeds using separate worker & runtime logins
+    pi_ref_a = f"gd7-pref-a-{uuid.uuid4().hex[:8]}"
+    pi_idem_a = f"gd7-pidem-a-{uuid.uuid4().hex[:8]}"
+    pi_body_a = json.dumps(
+        {
+            "product": "SHOP",
+            "quote_id": quote_id_a,
+            "request_reference": pi_ref_a,
+            "idempotency_key": pi_idem_a,
+        },
+        separators=(",", ":"),
+    ).encode("utf-8")
+    r_pi_a = client.post(
+        "/api/v1/saas-billing/payment-intents",
+        content=pi_body_a,
+        headers=_sign_headers(
+            key_id="gd-shop-key",
+            secret="gd-shop-secret-key-at-least-32-chars!!",
+            actor="boontrack-inbox-staging",
+            method="POST",
+            path="/api/v1/saas-billing/payment-intents",
+            order_id=pi_ref_a,
+            tenant_uuid=TENANT_A_UUID,
+            raw_body=pi_body_a,
+        ),
+    )
+    assert r_pi_a.status_code == 200, r_pi_a.text
+    pi_a_data = r_pi_a.json()
+    assert pi_a_data["status"] == "PENDING"
+    assert pi_a_data["reused"] is False
+    assert "checkout_url" not in pi_a_data
+    assert len(provider_calls) == 1
+    assert any(kind == "worker" and user == WORKER_LOGIN_USER for kind, user in observed_sessions)
+
+    # Criterion 1 (GET intent): GET /api/v1/saas-billing/payment-intents/{intent_id} under runtime principal
+    get_path_a = f"/api/v1/saas-billing/payment-intents/{pi_a_data['payment_intent_id']}"
+    get_hdrs_a = _sign_headers(
+        key_id="gd-shop-key",
+        secret="gd-shop-secret-key-at-least-32-chars!!",
+        actor="boontrack-inbox-staging",
+        method="GET",
+        path=get_path_a,
+        order_id=pi_a_data["payment_intent_id"],
+        tenant_uuid=TENANT_A_UUID,
+        raw_body=b"",
+    )
+    get_hdrs_a.pop("Content-Type", None)
+    r_get_a = client.get(get_path_a, headers=get_hdrs_a)
+    assert r_get_a.status_code == 200, r_get_a.text
+    assert r_get_a.json()["payment_intent_id"] == pi_a_data["payment_intent_id"]
+
+    # Criterion 9 (Idempotency): Replay same (quote_id, request_reference, idempotency_key) -> reused=True, no extra provider call
+    r_pi_a_dup = client.post(
+        "/api/v1/saas-billing/payment-intents",
+        content=pi_body_a,
+        headers=_sign_headers(
+            key_id="gd-shop-key",
+            secret="gd-shop-secret-key-at-least-32-chars!!",
+            actor="boontrack-inbox-staging",
+            method="POST",
+            path="/api/v1/saas-billing/payment-intents",
+            order_id=pi_ref_a,
+            tenant_uuid=TENANT_A_UUID,
+            raw_body=pi_body_a,
+        ),
+    )
+    assert r_pi_a_dup.status_code == 200, r_pi_a_dup.text
+    assert r_pi_a_dup.json()["reused"] is True
+    assert r_pi_a_dup.json()["purchase_id"] == pi_a_data["purchase_id"]
+    assert len(provider_calls) == 1
+
+    # Criterion 9 (Conflict): Same idempotency_key with changed request_reference -> 409
+    pi_conflict_ref = f"gd7-pref-conflict-{uuid.uuid4().hex[:8]}"
+    pi_conflict_body = json.dumps(
+        {
+            "product": "SHOP",
+            "quote_id": quote_id_a,
+            "request_reference": pi_conflict_ref,
+            "idempotency_key": pi_idem_a,
+        },
+        separators=(",", ":"),
+    ).encode("utf-8")
+    r_pi_conflict = client.post(
+        "/api/v1/saas-billing/payment-intents",
+        content=pi_conflict_body,
+        headers=_sign_headers(
+            key_id="gd-shop-key",
+            secret="gd-shop-secret-key-at-least-32-chars!!",
+            actor="boontrack-inbox-staging",
+            method="POST",
+            path="/api/v1/saas-billing/payment-intents",
+            order_id=pi_conflict_ref,
+            tenant_uuid=TENANT_A_UUID,
+            raw_body=pi_conflict_body,
+        ),
+    )
+    assert r_pi_conflict.status_code == 409, r_pi_conflict.text
+    assert r_pi_conflict.json()["error"]["code"] == "BILLING_IDEMPOTENCY_CONFLICT"
+
+    # Criterion 5 (Cross-tenant isolation): Tenant A cannot create intent from Tenant B's quote or read Tenant A intent as Tenant B
+    cross_ref = f"gd7-cross-{uuid.uuid4().hex[:8]}"
+    cross_body = json.dumps(
+        {
+            "product": "SHOP",
+            "quote_id": quote_id_b,
+            "request_reference": cross_ref,
+            "idempotency_key": f"gd7-cross-idem-{uuid.uuid4().hex[:8]}",
+        },
+        separators=(",", ":"),
+    ).encode("utf-8")
+    r_cross = client.post(
+        "/api/v1/saas-billing/payment-intents",
+        content=cross_body,
+        headers=_sign_headers(
+            key_id="gd-shop-key",
+            secret="gd-shop-secret-key-at-least-32-chars!!",
+            actor="boontrack-inbox-staging",
+            method="POST",
+            path="/api/v1/saas-billing/payment-intents",
+            order_id=cross_ref,
+            tenant_uuid=TENANT_A_UUID,
+            raw_body=cross_body,
+        ),
+    )
+    assert r_cross.status_code == 403, r_cross.text
+    assert r_cross.json()["error"]["code"] == "BILLING_QUOTE_TENANT_MISMATCH"
+
+    get_hdrs_b = _sign_headers(
+        key_id="gd-shop-key",
+        secret="gd-shop-secret-key-at-least-32-chars!!",
+        actor="boontrack-inbox-staging",
+        method="GET",
+        path=get_path_a,
+        order_id=pi_a_data["payment_intent_id"],
+        tenant_uuid=TENANT_B_UUID,
+        raw_body=b"",
+    )
+    get_hdrs_b.pop("Content-Type", None)
+    r_get_cross = client.get(get_path_a, headers=get_hdrs_b)
+    # PostgreSQL RLS under bt_app_runtime hides Tenant A's row completely -> 404 (zero existence leak)
+    assert r_get_cross.status_code == 404, r_get_cross.text
+    assert r_get_cross.json()["error"]["code"] == "BILLING_PAYMENT_INTENT_NOT_FOUND"
+
+    # Criterion 6 & 7: Invalid HMAC, missing headers, wrong principal, and nonexistent quote oracle all fail 401/403
+    r_no_hdrs = client.post("/api/v1/saas-billing/payment-intents", content=pi_body_a)
+    assert r_no_hdrs.status_code == 401
+
+    bad_sig_hdrs = _sign_headers(
+        key_id="gd-shop-key",
+        secret="gd-shop-secret-key-at-least-32-chars!!",
+        actor="boontrack-inbox-staging",
+        method="POST",
+        path="/api/v1/saas-billing/payment-intents",
+        order_id=pi_ref_a,
+        tenant_uuid=TENANT_A_UUID,
+        raw_body=pi_body_a,
+    )
+    bad_sig_hdrs["x-payment-internal-signature"] = "f" * 64
+    r_bad_sig = client.post("/api/v1/saas-billing/payment-intents", content=pi_body_a, headers=bad_sig_hdrs)
+    assert r_bad_sig.status_code == 403
+
+    r_wrong_principal = client.post(
+        "/api/v1/saas-billing/payment-intents",
+        content=pi_body_a,
+        headers=_sign_headers(
+            key_id="gd-studio-key",
+            secret="gd-studio-secret-key-at-least-32-chars",
+            actor="boontrack-studio-staging",
+            method="POST",
+            path="/api/v1/saas-billing/payment-intents",
+            order_id=pi_ref_a,
+            tenant_uuid=TENANT_A_UUID,
+            raw_body=pi_body_a,
+        ),
+    )
+    assert r_wrong_principal.status_code == 403
+    assert r_wrong_principal.json()["error"]["code"] == "BILLING_PRODUCT_PRINCIPAL_FORBIDDEN"
+
+    # Unauthenticated request on nonexistent quote_id returns 401, never 404 quote oracle
+    nonexist_body = json.dumps(
+        {
+            "product": "SHOP",
+            "quote_id": "sq_does_not_exist_probe",
+            "request_reference": "probe-ref",
+            "idempotency_key": "probe-idem-123456",
+        },
+        separators=(",", ":"),
+    ).encode("utf-8")
+    r_nonexist_unauth = client.post("/api/v1/saas-billing/payment-intents", content=nonexist_body)
+    assert r_nonexist_unauth.status_code == 401
+
+    assert len(provider_calls) == 1
+
+    # Criterion 8 (Route level): Missing/broken WORKER_DATABASE_URL causes 503 fail-closed, NEVER falls back to runtime
+    monkeypatch.delenv("WORKER_DATABASE_URL", raising=False)
+    monkeypatch.delenv("WORKER_POSTGRES_HOST", raising=False)
+    monkeypatch.delenv("WORKER_POSTGRES_USER", raising=False)
+    monkeypatch.delenv("WORKER_POSTGRES_PASSWORD", raising=False)
+    from app.core.config import settings as core_settings
+
+    monkeypatch.setattr(core_settings, "WORKER_POSTGRES_HOST", None)
+    monkeypatch.setattr(core_settings, "WORKER_POSTGRES_USER", None)
+    monkeypatch.setattr(core_settings, "WORKER_POSTGRES_PASSWORD", None)
+    monkeypatch.setattr("app.services.saas_billing_repository.get_worker_elevated_db_connection", orig_get_worker_conn)
+    monkeypatch.setattr(db_mod, "get_worker_elevated_db_connection", orig_get_worker_conn)
+
+    r_no_worker = client.post(
+        "/api/v1/saas-billing/payment-intents",
+        content=pi_body_a,
+        headers=_sign_headers(
+            key_id="gd-shop-key",
+            secret="gd-shop-secret-key-at-least-32-chars!!",
+            actor="boontrack-inbox-staging",
+            method="POST",
+            path="/api/v1/saas-billing/payment-intents",
+            order_id=pi_ref_a,
+            tenant_uuid=TENANT_A_UUID,
+            raw_body=pi_body_a,
+        ),
+    )
+    assert r_no_worker.status_code == 503, r_no_worker.text
+    assert r_no_worker.json()["error"]["code"] == "BILLING_DATABASE_UNAVAILABLE"
+
+
+def test_gate_d_8_repository_elevated_fail_closed_no_runtime_fallback(
+    gate_d_pg_env: dict[str, Any],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify criteria 2, 3, 4, 8 directly on SaaSBillingRepository's 3 dual-principal methods:
+    `get_quote_by_id`, `bind_dynamic_qris_result`, and `get_payment_intent`.
+    """
+    runtime_dsn = gate_d_pg_env["runtime_dsn"]
+    worker_dsn = gate_d_pg_env["worker_dsn"]
+
+    monkeypatch.setenv("DATABASE_URL", runtime_dsn)
+    monkeypatch.setenv("WORKER_DATABASE_URL", worker_dsn)
+
+    default_repo = SaaSBillingRepository()
+    quote = quote_catalog_items(
+        product=SaaSProduct.SHOP,
+        items=[SaaSQuoteLineRequest(sku="SHOP-TIER-STARTER-M30")],
+        tax_policy=_approved_tax_policy(),
+    )
+    ref = f"gd8-ref-{uuid.uuid4().hex[:8]}"
+    default_repo.save_quote(
+        canonical_tenant_id=TENANT_A_UUID,
+        product=SaaSProduct.SHOP,
+        request_reference=ref,
+        idempotency_key=f"gd8-q-{uuid.uuid4().hex[:8]}",
+        quote=quote,
+    )
+    pur = default_repo.create_purchase(
+        canonical_tenant_id=TENANT_A_UUID,
+        product=SaaSProduct.SHOP,
+        request_reference=ref,
+        idempotency_key=f"gd8-p-{uuid.uuid4().hex[:8]}",
+        quote=quote,
+        tax_policy_id="GATE-D-TAX-EXEMPT-0BPS",
+        credential_profile_id="gd8-prof",
+    )
+
+    # Worker elevated ops succeed when canonical_tenant_id=None across all 3 methods
+    loaded_q = default_repo.get_quote_by_id(quote_id=quote.quote_id, canonical_tenant_id=None)
+    assert loaded_q is not None and loaded_q["canonical_tenant_id"] == TENANT_A_UUID
+
+    default_repo.bind_dynamic_qris_result(
+        purchase_id=pur["purchase_id"],
+        payment_intent_id=pur["payment_intent_id"],
+        credential_profile_id="gd8-prof",
+        provider_qr_id=f"qr-gd8-{pur['purchase_id']}",
+        qr_string="00020101021226580011ID.XENDIT.GD8",
+        expires_at="2026-12-31T23:59:59+00:00",
+        canonical_tenant_id=None,
+    )
+
+    loaded_pi = default_repo.get_payment_intent(
+        payment_intent_id=pur["payment_intent_id"],
+        canonical_tenant_id=None,
+    )
+    assert loaded_pi["purchase_id"] == pur["purchase_id"]
+    assert loaded_pi["status"] == "PENDING"
+
+    # Runtime-only injected Postgres repo MUST fail closed on elevated calls without falling back to runtime
+    runtime_only_repo = SaaSBillingRepository(connection_factory=lambda: psycopg2.connect(runtime_dsn))
+    for fn in (
+        lambda: runtime_only_repo.get_quote_by_id(quote_id=quote.quote_id, canonical_tenant_id=None),
+        lambda: runtime_only_repo.bind_dynamic_qris_result(
+            purchase_id=pur["purchase_id"],
+            payment_intent_id=pur["payment_intent_id"],
+            credential_profile_id="gd8-prof",
+            provider_qr_id=f"qr-gd8-{pur['purchase_id']}",
+            qr_string="00020101021226580011ID.XENDIT.GD8",
+            expires_at="2026-12-31T23:59:59+00:00",
+            canonical_tenant_id=None,
+        ),
+        lambda: runtime_only_repo.get_payment_intent(
+            payment_intent_id=pur["payment_intent_id"],
+            canonical_tenant_id=None,
+        ),
+    ):
+        with pytest.raises(SaaSBillingRepositoryError) as exc_req:
+            fn()
+        assert exc_req.value.code == "BILLING_ELEVATED_CONNECTION_REQUIRED"
+
+    # Explicitly misconfigured elevated factory using runtime_dsn fails closed (42501 -> 503)
+    bad_elevated_repo = SaaSBillingRepository(
+        connection_factory=lambda: psycopg2.connect(runtime_dsn),
+        elevated_connection_factory=lambda: psycopg2.connect(runtime_dsn),
+    )
+    with pytest.raises(SaaSBillingRepositoryError) as exc_bad_el:
+        bad_elevated_repo.get_quote_by_id(quote_id=quote.quote_id, canonical_tenant_id=None)
+    assert exc_bad_el.value.code == "BILLING_DATABASE_UNAVAILABLE"
+
+    # Elevated factory raising connection error also fails closed (503) instead of reading _QUOTE_MEMORY or runtime
+    broken_elevated_repo = SaaSBillingRepository(
+        connection_factory=lambda: psycopg2.connect(runtime_dsn),
+        elevated_connection_factory=lambda: (_ for _ in ()).throw(RuntimeError("WORKER_POOL_UNREACHABLE")),
+    )
+    with pytest.raises(SaaSBillingRepositoryError) as exc_broken:
+        broken_elevated_repo.get_quote_by_id(quote_id=quote.quote_id, canonical_tenant_id=None)
+    assert exc_broken.value.code == "BILLING_DATABASE_UNAVAILABLE"

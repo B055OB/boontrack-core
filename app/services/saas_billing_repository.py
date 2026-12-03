@@ -5,14 +5,18 @@ Studio's public.tenant_entitlements table and zero static tier mapping as primar
 """
 from __future__ import annotations
 
+from contextlib import contextmanager
 from datetime import datetime, timezone
 import hashlib
 import json
 import threading
 from typing import Any, Callable, Mapping
 
+import psycopg2
+
 from app.core.database import (
     get_db_connection,
+    get_worker_elevated_db_connection,
     managed_elevated_transaction,
     managed_tenant_transaction,
 )
@@ -45,8 +49,78 @@ class SaaSBillingIdempotencyConflict(SaaSBillingRepositoryError):
 
 
 class SaaSBillingRepository:
-    def __init__(self, connection_factory: Callable[[], Any] | None = None) -> None:
+    """Authoritative repository for SaaS quotes, purchases, intents, and effective entitlements.
+
+    Dual-Principal Connection Contract (Gate D / Issue #36):
+    - Runtime path (`self._connection_factory`, default `get_db_connection` -> `DATABASE_URL` /
+      `boontrack_runtime_login`) executes tenant-scoped queries strictly inside
+      `managed_tenant_transaction` (`SET LOCAL ROLE bt_app_runtime;` + `app.current_tenant_id`).
+      It MUST NEVER be used as a fallback for elevated (`SET LOCAL ROLE service_role;`) queries.
+    - Worker/elevated path (`self._elevated_connection_factory`, default
+      `get_worker_elevated_db_connection` -> `WORKER_DATABASE_URL` / `boontrack_worker_login`)
+      is exclusively responsible for pre-auth or cross-tenant operations requiring
+      `service_role` inside `managed_elevated_transaction`. When unavailable or misconfigured,
+      elevated operations fail closed with `SaaSBillingRepositoryError(..., 503)`.
+    """
+
+    def __init__(
+        self,
+        connection_factory: Callable[[], Any] | None = None,
+        elevated_connection_factory: Callable[[], Any] | None = None,
+    ) -> None:
         self._connection_factory = connection_factory or get_db_connection
+        self._explicit_elevated_connection_factory = elevated_connection_factory
+        if elevated_connection_factory is not None:
+            self._elevated_connection_factory = elevated_connection_factory
+        elif connection_factory is None or connection_factory is get_db_connection:
+            self._elevated_connection_factory = get_worker_elevated_db_connection
+        else:
+            # Custom injected factory (e.g. offline unit-test mocks). Guarded at runtime by
+            # `_elevated_transaction` so a real psycopg2 runtime connection cannot escalate.
+            self._elevated_connection_factory = connection_factory
+
+    @contextmanager
+    def _elevated_transaction(self, operation_name: str):
+        """Open a `service_role` transaction exclusively via `self._elevated_connection_factory`.
+
+        Fail-closed: never falls back to runtime `get_db_connection()` or raw runtime psycopg2
+        connections when an explicit elevated connection is absent or unavailable.
+        """
+        factory = self._elevated_connection_factory
+        if (
+            self._explicit_elevated_connection_factory is None
+            and self._connection_factory is not get_db_connection
+        ):
+            probe_conn = factory() if callable(factory) else factory
+            if probe_conn is None or getattr(probe_conn, "closed", False):
+                raise SaaSBillingRepositoryError("BILLING_DATABASE_UNAVAILABLE", 503)
+            if isinstance(probe_conn, psycopg2.extensions.connection):
+                try:
+                    probe_conn.close()
+                except Exception:
+                    pass
+                raise SaaSBillingRepositoryError("BILLING_ELEVATED_CONNECTION_REQUIRED", 503)
+            try:
+                yield probe_conn
+                probe_conn.commit()
+            except Exception:
+                if not getattr(probe_conn, "closed", False):
+                    probe_conn.rollback()
+                raise
+            finally:
+                if not getattr(probe_conn, "closed", False):
+                    probe_conn.close()
+            return
+
+        try:
+            with managed_elevated_transaction(operation_name, factory) as tx_conn:
+                if tx_conn is None or getattr(tx_conn, "closed", False):
+                    raise SaaSBillingRepositoryError("BILLING_DATABASE_UNAVAILABLE", 503)
+                yield tx_conn
+        except SaaSBillingRepositoryError:
+            raise
+        except Exception as exc:
+            raise SaaSBillingRepositoryError("BILLING_DATABASE_UNAVAILABLE", 503) from exc
 
     @staticmethod
     def _fingerprint(
@@ -300,37 +374,56 @@ class SaaSBillingRepository:
         quote_id: str,
         canonical_tenant_id: str | None = None,
     ) -> dict[str, Any] | None:
+        """Load an immutable quote snapshot using the strict dual-principal connection boundary.
+
+        - With `canonical_tenant_id`: executes under `bt_app_runtime` via
+          `self._connection_factory` (`managed_tenant_transaction`) and enforces tenant scoping.
+        - Without `canonical_tenant_id` (pre-auth quote resolution): executes exclusively under
+          `service_role` via `self._elevated_connection_factory` (`_elevated_transaction`),
+          failing closed (503) without ever falling back to the runtime connection.
+        """
         clean_id = str(quote_id or "").strip()
         if not clean_id:
             return None
 
-        conn = None
+        clean_tenant_id = str(canonical_tenant_id or "").strip()
+        tx_ctx = (
+            managed_tenant_transaction(clean_tenant_id, self._connection_factory)
+            if clean_tenant_id
+            else self._elevated_transaction("saas_billing_quote_lookup")
+        )
         try:
-            conn = self._connection_factory()
-        except Exception:
-            conn = None
-
-        if conn is not None and not getattr(conn, "closed", False):
-            tx_ctx = (
-                managed_tenant_transaction(canonical_tenant_id, lambda _c=conn: _c)
-                if canonical_tenant_id and str(canonical_tenant_id).strip()
-                else managed_elevated_transaction("saas_billing_quote_lookup", lambda _c=conn: _c)
-            )
             with tx_ctx as tx_conn:
+                if tx_conn is None or getattr(tx_conn, "closed", False):
+                    raise SaaSBillingRepositoryError("BILLING_DATABASE_UNAVAILABLE", 503)
                 with tx_conn.cursor() as cur:
                     if self._table_exists(cur, "public.saas_billing_quotes"):
-                        cur.execute(
-                            """
-                            SELECT quote_id, canonical_tenant_id, product, request_reference,
-                                   idempotency_key, catalog_version, request_fingerprint,
-                                   line_items, subtotal_idr, tax_policy_id, tax_amount_idr,
-                                   total_idr, currency, quote_status, payment_intent_allowed,
-                                   affiliate_id, am_id, expires_at
-                            FROM public.saas_billing_quotes
-                            WHERE quote_id = %s;
-                            """,
-                            (clean_id,),
-                        )
+                        if clean_tenant_id:
+                            cur.execute(
+                                """
+                                SELECT quote_id, canonical_tenant_id, product, request_reference,
+                                       idempotency_key, catalog_version, request_fingerprint,
+                                       line_items, subtotal_idr, tax_policy_id, tax_amount_idr,
+                                       total_idr, currency, quote_status, payment_intent_allowed,
+                                       affiliate_id, am_id, expires_at
+                                FROM public.saas_billing_quotes
+                                WHERE quote_id = %s AND canonical_tenant_id = %s;
+                                """,
+                                (clean_id, clean_tenant_id),
+                            )
+                        else:
+                            cur.execute(
+                                """
+                                SELECT quote_id, canonical_tenant_id, product, request_reference,
+                                       idempotency_key, catalog_version, request_fingerprint,
+                                       line_items, subtotal_idr, tax_policy_id, tax_amount_idr,
+                                       total_idr, currency, quote_status, payment_intent_allowed,
+                                       affiliate_id, am_id, expires_at
+                                FROM public.saas_billing_quotes
+                                WHERE quote_id = %s;
+                                """,
+                                (clean_id,),
+                            )
                         row = cur.fetchone()
                         if row:
                             return {
@@ -354,10 +447,19 @@ class SaaSBillingRepository:
                                 "am_id": row[16],
                                 "expires_at": row[17].isoformat() if hasattr(row[17], "isoformat") else str(row[17]),
                             }
+                        return None
+        except SaaSBillingRepositoryError:
+            raise
+        except Exception as exc:
+            raise SaaSBillingRepositoryError("BILLING_DATABASE_OPERATION_FAILED", 503) from exc
 
         with _QUOTE_MEMORY_LOCK:
             cached = _QUOTE_MEMORY_BY_ID.get(clean_id)
-            return dict(cached) if cached else None
+            if not cached:
+                return None
+            if clean_tenant_id and str(cached.get("canonical_tenant_id") or "").strip() != clean_tenant_id:
+                return None
+            return dict(cached)
 
     @staticmethod
     def quote_from_record(record: Mapping[str, Any]) -> SaaSQuote:
@@ -614,10 +716,11 @@ class SaaSBillingRepository:
         canonical_tenant_id: str | None = None,
     ) -> None:
         """Persist Dynamic QRIS payload and expiry onto payment_intents and saas_billing_purchases."""
+        clean_tenant_id = str(canonical_tenant_id or "").strip()
         tx_ctx = (
-            managed_tenant_transaction(canonical_tenant_id, self._connection_factory)
-            if canonical_tenant_id and str(canonical_tenant_id).strip()
-            else managed_elevated_transaction("saas_billing_bind_qris", self._connection_factory)
+            managed_tenant_transaction(clean_tenant_id, self._connection_factory)
+            if clean_tenant_id
+            else self._elevated_transaction("saas_billing_bind_qris")
         )
         try:
             with tx_ctx as conn:
@@ -684,10 +787,11 @@ class SaaSBillingRepository:
         clean_id = str(payment_intent_id or "").strip()
         if not clean_id:
             raise ValueError("BILLING_PAYMENT_INTENT_ID_REQUIRED")
+        clean_tenant_id = str(canonical_tenant_id or "").strip()
         tx_ctx = (
-            managed_tenant_transaction(canonical_tenant_id, self._connection_factory)
-            if canonical_tenant_id and str(canonical_tenant_id).strip()
-            else managed_elevated_transaction("saas_billing_payment_intent_lookup", self._connection_factory)
+            managed_tenant_transaction(clean_tenant_id, self._connection_factory)
+            if clean_tenant_id
+            else self._elevated_transaction("saas_billing_payment_intent_lookup")
         )
         try:
             with tx_ctx as conn:

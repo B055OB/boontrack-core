@@ -17,6 +17,7 @@ from fastapi.responses import JSONResponse
 from app.schemas.saas_billing import (
     SaaSPaymentIntentRequest,
     SaaSProduct,
+    SaaSQuote,
     SaaSQuoteLineRequest,
     SaaSQuoteRequest,
 )
@@ -249,22 +250,47 @@ async def create_saas_payment_intent(request: Request) -> JSONResponse:
             return _error("BILLING_TAX_POLICY_PENDING", 409)
 
         repo = SaaSBillingRepository()
+        # Dual-principal audit: pre-auth quote lookup runs strictly via the elevated worker
+        # connection (`service_role`) solely inside Core to bind the immutable quote snapshot
+        # for HMAC verification. Unauthenticated callers or invalid HMAC/principals must fail
+        # before any quote existence (404) or quote metadata (product/tier/expiry) is disclosed.
         quote_record = repo.get_quote_by_id(quote_id=pi_request.quote_id)
         if not quote_record:
+            placeholder_quote = SaaSQuote(
+                quote_id=pi_request.quote_id,
+                product=pi_request.product,
+                catalog_version=CATALOG_VERSION,
+                currency=CURRENCY,
+                lines=(),
+                subtotal_idr=1,
+                tax_status="APPROVED",
+                tax_amount_idr=0,
+                total_idr=1,
+                quote_status="PAYABLE",
+                payment_intent_allowed=True,
+            )
+            placeholder_req = SaaSQuoteRequest(
+                product=pi_request.product,
+                items=(),
+                catalog_version=CATALOG_VERSION,
+                request_reference=pi_request.request_reference,
+                idempotency_key=pi_request.idempotency_key,
+                affiliate_id=pi_request.affiliate_id,
+                am_id=pi_request.am_id,
+            )
+            verify_internal_saas_billing_request(
+                headers=request.headers,
+                http_method="POST",
+                canonical_path="/api/v1/saas-billing/payment-intents",
+                raw_body=raw_body,
+                quote_request=placeholder_req,
+                quote=placeholder_quote,
+            )
             return _error("BILLING_QUOTE_NOT_FOUND", 404)
         quote = repo.quote_from_record(quote_record)
-        if quote.product != pi_request.product:
-            return _error("BILLING_PRODUCT_MISMATCH", 403)
-        if quote.quote_status == "FREE_ENTITLEMENT" or (quote.total_idr or 0) <= 0:
-            return _error("BILLING_FREE_TIER_NO_PAYMENT_INTENT", 422)
-        if not quote.payment_intent_allowed:
-            return _error("BILLING_TAX_POLICY_PENDING", 409)
-        if quote.expires_at:
-            exp_dt = datetime.fromisoformat(str(quote.expires_at).replace("Z", "+00:00"))
-            if exp_dt.tzinfo is None:
-                exp_dt = exp_dt.replace(tzinfo=timezone.utc)
-            if exp_dt <= datetime.now(timezone.utc):
-                return _error("BILLING_QUOTE_EXPIRED", 409)
+        quote_owner_tenant_id = str(quote_record.get("canonical_tenant_id") or "").strip()
+        if not quote_owner_tenant_id:
+            return _error("BILLING_CANONICAL_TENANT_UNAVAILABLE", 503, retryable=True)
 
         if pi_request.affiliate_id or pi_request.am_id:
             quote = type(quote)(
@@ -295,8 +321,20 @@ async def create_saas_payment_intent(request: Request) -> JSONResponse:
         tenant_id = str(getattr(auth_context, "canonical_tenant_id", "")).strip()
         if not tenant_id:
             return _error("BILLING_CANONICAL_TENANT_UNAVAILABLE", 503, retryable=True)
-        if str(quote_record.get("canonical_tenant_id") or "") != tenant_id:
+        if quote_owner_tenant_id != tenant_id:
             return _error("BILLING_QUOTE_TENANT_MISMATCH", 403)
+        if quote.product != pi_request.product:
+            return _error("BILLING_PRODUCT_MISMATCH", 403)
+        if quote.quote_status == "FREE_ENTITLEMENT" or (quote.total_idr or 0) <= 0:
+            return _error("BILLING_FREE_TIER_NO_PAYMENT_INTENT", 422)
+        if not quote.payment_intent_allowed:
+            return _error("BILLING_TAX_POLICY_PENDING", 409)
+        if quote.expires_at:
+            exp_dt = datetime.fromisoformat(str(quote.expires_at).replace("Z", "+00:00"))
+            if exp_dt.tzinfo is None:
+                exp_dt = exp_dt.replace(tzinfo=timezone.utc)
+            if exp_dt <= datetime.now(timezone.utc):
+                return _error("BILLING_QUOTE_EXPIRED", 409)
 
         try:
             provider = SaaSXenditProvider()

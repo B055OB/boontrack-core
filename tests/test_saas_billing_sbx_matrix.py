@@ -694,7 +694,13 @@ class TestSaaSBillingSBXMatrix(unittest.IsolatedAsyncioTestCase):
             "request_reference": "free-ref-01",
             "idempotency_key": "free-pi-idem-0001",
         })
-        with patch("app.routes.saas_billing_routes.SaaSBillingRepository", return_value=repo):
+        fake_auth = SimpleNamespace(
+            verified_actor_principal="shop-service",
+            canonical_tenant_id=self.TENANT_ID,
+        )
+        with patch("app.routes.saas_billing_routes.verify_internal_saas_billing_request", return_value=fake_auth), patch(
+            "app.routes.saas_billing_routes.SaaSBillingRepository", return_value=repo
+        ):
             resp = await create_saas_payment_intent(req)
         self.assertEqual(resp.status_code, 422)
         self.assertEqual(json.loads(resp.body)["error"]["code"], "BILLING_FREE_TIER_NO_PAYMENT_INTENT")
