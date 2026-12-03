@@ -256,12 +256,12 @@ def extract_provider_event_id(payload: Any) -> str:
         explicit = str(payload.get("event_id") or data.get("event_id") or "").strip()
         if explicit:
             return explicit[:180]
-        invoice_id = str(data.get("id") or payload.get("id") or "").strip()
+        event_ref = str(data.get("id") or payload.get("id") or "").strip()
         status = str(data.get("status") or payload.get("status") or "").strip().upper()
-        if invoice_id and status:
-            return f"{invoice_id}:{status}"[:180]
-        if invoice_id:
-            return invoice_id[:180]
+        if event_ref and status:
+            return f"{event_ref}:{status}"[:180]
+        if event_ref:
+            return event_ref[:180]
     return "UNKNOWN"
 
 

@@ -468,5 +468,419 @@ class TestSaaSBillingWebhookRoute(unittest.IsolatedAsyncioTestCase):
         settlement.assert_not_called()
 
 
+class TestSaaSBillingSettlementQrV2AndEdgeVerifierUnit(unittest.IsolatedAsyncioTestCase):
+    def _settle_fail(self, payload):
+        repo = SaaSBillingSettlementRepository(connection_factory=lambda: None)
+        return repo.settle_xendit_paid_event(
+            payload,
+            credential_profile_id="boontrack-saas-staging-v1",
+            business_id="6a927de9995fb713cea5018a",
+        )
+
+    def test_qr_payment_v2_fail_closed_validation(self):
+        with self.assertRaisesRegex(SaaSSettlementError, "BILLING_WEBHOOK_PAYLOAD_INVALID"):
+            self._settle_fail("not-a-dict")
+
+        # qrpy_... without qr_id must NEVER fall back to qrpy_ as provider_invoice_id
+        with self.assertRaisesRegex(SaaSSettlementError, "BILLING_PROVIDER_INVOICE_MISMATCH"):
+            self._settle_fail(
+                {
+                    "event": "qr.payment",
+                    "business_id": "6a927de9995fb713cea5018a",
+                    "data": {
+                        "id": "qrpy_123456",
+                        "reference_id": "00000000-0000-0000-0000-000000000001",
+                        "currency": "IDR",
+                        "amount": 79000,
+                        "status": "SUCCEEDED",
+                    },
+                }
+            )
+
+        # qr_id conflated with qrpy_... must fail closed
+        with self.assertRaisesRegex(SaaSSettlementError, "BILLING_PROVIDER_INVOICE_MISMATCH"):
+            self._settle_fail(
+                {
+                    "event": "qr.payment",
+                    "business_id": "6a927de9995fb713cea5018a",
+                    "data": {
+                        "id": "qrpy_123456",
+                        "qr_id": "qrpy_123456",
+                        "reference_id": "00000000-0000-0000-0000-000000000001",
+                        "currency": "IDR",
+                        "amount": 79000,
+                        "status": "SUCCEEDED",
+                    },
+                }
+            )
+
+        # Missing reference_id and mismatched reference_id vs external_id
+        with self.assertRaisesRegex(SaaSSettlementError, "BILLING_PURCHASE_REFERENCE_REQUIRED"):
+            self._settle_fail(
+                {
+                    "event": "qr.payment",
+                    "business_id": "6a927de9995fb713cea5018a",
+                    "data": {
+                        "id": "qrpy_123456",
+                        "qr_id": "qr_123456",
+                        "currency": "IDR",
+                        "amount": 79000,
+                        "status": "SUCCEEDED",
+                    },
+                }
+            )
+        with self.assertRaisesRegex(SaaSSettlementError, "BILLING_PURCHASE_REFERENCE_MISMATCH"):
+            self._settle_fail(
+                {
+                    "event": "qr.payment",
+                    "business_id": "6a927de9995fb713cea5018a",
+                    "data": {
+                        "id": "qrpy_123456",
+                        "qr_id": "qr_123456",
+                        "reference_id": "ref-a",
+                        "external_id": "ref-b",
+                        "currency": "IDR",
+                        "amount": 79000,
+                        "status": "SUCCEEDED",
+                    },
+                }
+            )
+
+        # Non-success statuses rejected fail-closed
+        for bad_status in ("FAILED", "EXPIRED", "REFUNDED", "PENDING", "INACTIVE", ""):
+            with self.assertRaisesRegex(SaaSSettlementError, "BILLING_PROVIDER_STATUS_NOT_SETTLED"):
+                self._settle_fail(
+                    {
+                        "event": "qr.payment",
+                        "business_id": "6a927de9995fb713cea5018a",
+                        "data": {
+                            "id": "qrpy_123456",
+                            "qr_id": "qr_123456",
+                            "reference_id": "00000000-0000-0000-0000-000000000001",
+                            "currency": "IDR",
+                            "amount": 79000,
+                            "status": bad_status,
+                        },
+                    }
+                )
+
+        # Wrong currency / invalid amounts / mismatched paid_amount
+        with self.assertRaisesRegex(SaaSSettlementError, "BILLING_PROVIDER_CURRENCY_MISMATCH"):
+            self._settle_fail(
+                {
+                    "event": "qr.payment",
+                    "business_id": "6a927de9995fb713cea5018a",
+                    "data": {
+                        "id": "qrpy_123456",
+                        "qr_id": "qr_123456",
+                        "reference_id": "00000000-0000-0000-0000-000000000001",
+                        "currency": "USD",
+                        "amount": 79000,
+                        "status": "SUCCEEDED",
+                    },
+                }
+            )
+        for bad_amt in (0, -79000, True, "79000.5", None):
+            with self.assertRaisesRegex(SaaSSettlementError, "BILLING_PROVIDER_AMOUNT_INVALID"):
+                self._settle_fail(
+                    {
+                        "event": "qr.payment",
+                        "business_id": "6a927de9995fb713cea5018a",
+                        "data": {
+                            "id": "qrpy_123456",
+                            "qr_id": "qr_123456",
+                            "reference_id": "00000000-0000-0000-0000-000000000001",
+                            "currency": "IDR",
+                            "amount": bad_amt,
+                            "status": "SUCCEEDED",
+                        },
+                    }
+                )
+        with self.assertRaisesRegex(SaaSSettlementError, "BILLING_PROVIDER_AMOUNT_MISMATCH"):
+            self._settle_fail(
+                {
+                    "event": "qr.payment",
+                    "business_id": "6a927de9995fb713cea5018a",
+                    "data": {
+                        "id": "qrpy_123456",
+                        "qr_id": "qr_123456",
+                        "reference_id": "00000000-0000-0000-0000-000000000001",
+                        "currency": "IDR",
+                        "amount": 79000,
+                        "paid_amount": 78000,
+                        "status": "SUCCEEDED",
+                    },
+                }
+            )
+
+    async def test_edge_verifier_pem_and_hex_signing_and_fail_closed_controls(self):
+        from fastapi import FastAPI
+        from fastapi.testclient import TestClient
+
+        from app.routes.saas_billing_routes import saas_billing_router
+        from app.services.saas_billing_edge_verifier import (
+            Ed25519WebhookEdgeSigner,
+            SaaSWebhookEdgeError,
+            SaaSWebhookEdgeVerifier,
+            create_saas_webhook_edge_app,
+            strip_layer2_webhook_headers,
+        )
+
+        priv = Ed25519PrivateKey.generate()
+        priv_hex = priv.private_bytes(
+            encoding=serialization.Encoding.Raw,
+            format=serialization.PrivateFormat.Raw,
+            encryption_algorithm=serialization.NoEncryption(),
+        ).hex()
+        priv_pem = priv.private_bytes(
+            encoding=serialization.Encoding.PEM,
+            format=serialization.PrivateFormat.PKCS8,
+            encryption_algorithm=serialization.NoEncryption(),
+        ).decode("utf-8")
+        pub_hex = priv.public_key().public_bytes(
+            encoding=serialization.Encoding.Raw,
+            format=serialization.PublicFormat.Raw,
+        ).hex()
+        keyring_json = json.dumps({"edge-k1": {"public_key_hex": pub_hex, "status": "ACTIVE"}})
+        base_env = {
+            "SAAS_XENDIT_ENV": "sandbox",
+            "SAAS_XENDIT_SANDBOX_PROFILE_ID": "boontrack-saas-staging-v1",
+            "SAAS_XENDIT_SANDBOX_SECRET_KEY": "xnd_development_edge_secret_key_unit_01",
+            "SAAS_XENDIT_SANDBOX_CALLBACK_TOKEN": "edge-valid-callback-token-0123456789",
+            "SAAS_XENDIT_SANDBOX_BUSINESS_ID": "6a927de9995fb713cea5018a",
+            "SAAS_XENDIT_SANDBOX_WEBHOOK_URL": "https://core-staging.boontrack.com/webhooks/xendit",
+            "XENDIT_SECRET_KEY": "xnd_development_onlineboost_other_01",
+            "XENDIT_CALLBACK_TOKEN": "onlineboost-other-callback-token-0123",
+            "SAAS_WEBHOOK_ED25519_PUBLIC_KEYRING_JSON": keyring_json,
+        }
+
+        pem_env = dict(base_env, SAAS_WEBHOOK_ED25519_PRIVATE_KEY_PEM=priv_pem)
+        hex_env = dict(base_env, SAAS_WEBHOOK_ED25519_TEST_PRIVATE_KEY_HEX=priv_hex)
+        signer_pem = Ed25519WebhookEdgeSigner.from_env(pem_env)
+        signer_hex = Ed25519WebhookEdgeSigner.from_env(hex_env)
+        self.assertEqual(signer_pem.key_id, "edge-k1")
+        self.assertEqual(signer_hex.key_id, "edge-k1")
+
+        # Production context MUST fail closed
+        with self.assertRaises(SaaSWebhookEdgeError):
+            Ed25519WebhookEdgeSigner.from_env(dict(pem_env, APP_ENV="production"))
+
+        # strip_layer2_webhook_headers strips any spoofed L2 headers
+        stripped = strip_layer2_webhook_headers(
+            {
+                "Content-Type": "application/json",
+                "X-Callback-Token": "edge-valid-callback-token-0123456789",
+                "X-Webhook-Key-Id": "attacker-key",
+                "x-webhook-timestamp": "12345",
+                "x-webhook-signature": "bad",
+            }
+        )
+        self.assertNotIn("x-webhook-key-id", stripped)
+        self.assertNotIn("x-webhook-timestamp", stripped)
+        self.assertNotIn("x-webhook-signature", stripped)
+
+        seen_calls = []
+        core_app = FastAPI()
+        core_app.include_router(saas_billing_router)
+
+        class FakeSettlement:
+            def settle_xendit_paid_event(
+                self,
+                received,
+                *,
+                credential_profile_id,
+                business_id,
+                l2_key_id=None,
+                l2_signature_verified=False,
+            ):
+                seen_calls.append((received, credential_profile_id, business_id, l2_key_id, l2_signature_verified))
+                return {"purchase_id": received["data"]["reference_id"], "duplicate": False, "payment_status": "PAID"}
+
+        qr_payload = {
+            "event": "qr.payment",
+            "business_id": "6a927de9995fb713cea5018a",
+            "data": {
+                "id": "qrpy_unit_edge_1",
+                "qr_id": "qr_unit_edge_1",
+                "reference_id": "00000000-0000-0000-0000-000000000099",
+                "business_id": "6a927de9995fb713cea5018a",
+                "currency": "IDR",
+                "amount": 79000,
+                "status": "SUCCEEDED",
+            },
+        }
+        raw_bytes = json.dumps(qr_payload, separators=(",", ":")).encode("utf-8")
+
+        edge_app = create_saas_webhook_edge_app(
+            verifier_factory=lambda: SaaSWebhookEdgeVerifier(
+                core_asgi_app=core_app,
+                environ=pem_env,
+                reject_external_l2_headers=True,
+            )
+        )
+        edge_client = TestClient(edge_app)
+
+        with patch.dict("os.environ", pem_env), patch(
+            "app.routes.saas_billing_routes.SaaSBillingSettlementRepository",
+            return_value=FakeSettlement(),
+        ):
+            # Missing / invalid callback token rejected before forwarding
+            r_missing = edge_client.post("/webhooks/xendit", content=raw_bytes)
+            self.assertEqual(r_missing.status_code, 401)
+            r_wrong = edge_client.post(
+                "/webhooks/xendit",
+                content=raw_bytes,
+                headers={"x-callback-token": "wrong-callback-token"},
+            )
+            self.assertEqual(r_wrong.status_code, 403)
+            # External spoofed L2 headers rejected fail-closed
+            r_spoof = edge_client.post(
+                "/webhooks/xendit",
+                content=raw_bytes,
+                headers={
+                    "x-callback-token": base_env["SAAS_XENDIT_SANDBOX_CALLBACK_TOKEN"],
+                    "x-webhook-key-id": "spoof-key",
+                    "x-webhook-timestamp": str(int(time.time())),
+                    "x-webhook-signature": "00" * 64,
+                },
+            )
+            self.assertEqual(r_spoof.status_code, 403)
+            self.assertEqual(seen_calls, [])
+
+            # Valid L1 callback token -> Edge signs exact raw_body L2 & forwards to Core -> 200
+            r_ok = edge_client.post(
+                "/webhooks/xendit",
+                content=raw_bytes,
+                headers={"x-callback-token": base_env["SAAS_XENDIT_SANDBOX_CALLBACK_TOKEN"]},
+            )
+            self.assertEqual(r_ok.status_code, 200, r_ok.text)
+            self.assertEqual(r_ok.json()["payment_status"], "PAID")
+            self.assertEqual(len(seen_calls), 1)
+            self.assertEqual(seen_calls[0][3], "edge-k1")
+            self.assertTrue(seen_calls[0][4])
+
+
+@unittest.skipUnless(os.environ.get("CI") == "true", "requires disposable CI PostgreSQL")
+class TestSaaSBillingQrCodesReconciliationPostgres(unittest.IsolatedAsyncioTestCase):
+    TENANT_ID = "00000000-0000-0000-0000-00000000000a"
+    PROFILE_ID = "ci-xendit-saas-sandbox"
+    BUSINESS_ID = "ci-saas-xendit-business"
+
+    async def test_reconcile_purchase_qr_codes_completed_and_qr_payment_idempotent(self):
+        from app.core.database import get_db_connection
+
+        repo = SaaSBillingRepository()
+        quote = quote_catalog_items(
+            product=SaaSProduct.SHOP,
+            items=[SaaSQuoteLineRequest(sku="SHOP-TIER-STARTER-M30")],
+            tax_policy=TaxPolicy(
+                status="APPROVED",
+                mode="EXCLUSIVE",
+                rate_bps=0,
+                policy_id="CI-APPROVED-TAX-POLICY",
+            ),
+        )
+        suffix = uuid4().hex[:10]
+        purchase = repo.create_purchase(
+            canonical_tenant_id=self.TENANT_ID,
+            product=SaaSProduct.SHOP,
+            request_reference=f"reconcile-qr-{suffix}",
+            idempotency_key=f"reconcile-qr-idem-{suffix}",
+            quote=quote,
+            tax_policy_id="CI-APPROVED-TAX-POLICY",
+            credential_profile_id=self.PROFILE_ID,
+        )
+        purchase_id = purchase["id"]
+        qr_id = f"qr_reconcile_{suffix}"
+        repo.bind_dynamic_qris_result(
+            purchase_id=purchase_id,
+            payment_intent_id=purchase["payment_intent_id"],
+            credential_profile_id=self.PROFILE_ID,
+            provider_qr_id=qr_id,
+            qr_string="00020101021226580011ID.XENDIT.RECONCILE",
+            expires_at="2026-12-31T23:59:59+00:00",
+            canonical_tenant_id=self.TENANT_ID,
+        )
+        conn = get_db_connection()
+        try:
+            with conn.cursor() as cur:
+                cur.execute(
+                    """
+                    UPDATE public.payment_outbox_events
+                    SET status = 'DELIVERED', delivery_status = 'DELIVERED'
+                    WHERE aggregate_id = %s
+                      AND event_type = 'SAAS_PAYMENT_INTENT_CREATE_REQUESTED';
+                    """,
+                    (purchase_id,),
+                )
+            conn.commit()
+        finally:
+            conn.close()
+
+        class FakeQrReconcileProvider:
+            profile = SimpleNamespace(
+                profile_id=TestSaaSBillingQrCodesReconciliationPostgres.PROFILE_ID,
+                business_id=TestSaaSBillingQrCodesReconciliationPostgres.BUSINESS_ID,
+            )
+
+            def __init__(self):
+                self.adapter = self
+
+            async def check_status(self, tx_id):
+                assert tx_id == qr_id
+                return SimpleNamespace(
+                    status="SUCCESS",
+                    amount=int(quote.total_idr or 0),
+                    raw_response={
+                        "id": qr_id,
+                        "reference_id": purchase_id,
+                        "business_id": self.profile.business_id,
+                        "status": "COMPLETED",
+                        "amount": int(quote.total_idr or 0),
+                        "currency": "IDR",
+                        "type": "DYNAMIC",
+                    },
+                )
+
+        settlement_repo = SaaSBillingSettlementRepository(connection_factory=get_db_connection)
+        service = SaaSBillingReconciliationService(
+            connection_factory=get_db_connection,
+            provider_factory=FakeQrReconcileProvider,
+            settlement_repository=settlement_repo,
+        )
+        res1 = await service.reconcile_purchase(purchase_id)
+        self.assertTrue(res1["reconciled"])
+        self.assertEqual(res1["status"], "PAID")
+
+        # Repeated reconciliation call stays idempotent
+        res2 = await service.reconcile_purchase(purchase_id)
+        self.assertEqual(res2["status"], "PAID")
+        self.assertTrue(res2["already_settled"])
+
+        # Subsequent late qr.payment callback for the SAME already-settled purchase returns duplicate=True with 0 extra rows
+        late_webhook = settlement_repo.settle_xendit_paid_event(
+            {
+                "event": "qr.payment",
+                "business_id": self.BUSINESS_ID,
+                "data": {
+                    "id": f"qrpy_late_{suffix}",
+                    "qr_id": qr_id,
+                    "reference_id": purchase_id,
+                    "business_id": self.BUSINESS_ID,
+                    "status": "SUCCEEDED",
+                    "amount": int(quote.total_idr or 0),
+                    "currency": "IDR",
+                },
+            },
+            credential_profile_id=self.PROFILE_ID,
+            business_id=self.BUSINESS_ID,
+            l2_key_id="wh-reconcile",
+            l2_signature_verified=True,
+        )
+        self.assertTrue(late_webhook["duplicate"])
+        self.assertEqual(late_webhook["ledger_entries"], 0)
+        self.assertEqual(late_webhook["entitlement_events"], 0)
+
+
 if __name__ == "__main__":
     unittest.main()

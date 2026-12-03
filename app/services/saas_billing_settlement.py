@@ -12,6 +12,9 @@ from app.services.saas_billing_catalog import add_calendar_months_jakarta_utc
 from app.services.saas_billing_commission import calculate_saas_commission
 
 
+_PAID_SETTLEMENT_STATUSES = frozenset({"PAID", "SETTLED", "COMPLETED", "SUCCEEDED"})
+
+
 class SaaSSettlementError(RuntimeError):
     def __init__(self, code: str, status_code: int = 422):
         self.code = code
@@ -72,9 +75,35 @@ class SaaSBillingSettlementRepository:
         if not isinstance(payload, Mapping):
             raise SaaSSettlementError("BILLING_WEBHOOK_PAYLOAD_INVALID")
         data = _payload_data(payload)
-        invoice_id = _required_text(data.get("id") or payload.get("id"), "BILLING_PROVIDER_INVOICE_ID_REQUIRED")
+        event_type = str(payload.get("event") or "").strip().lower()
+        raw_id = str(data.get("id") or payload.get("id") or "").strip()
+        has_qr_id_key = ("qr_id" in data) or ("qr_id" in payload)
+        raw_qr_id = str(data.get("qr_id") or payload.get("qr_id") or "").strip()
+        is_qr_payment = (
+            event_type == "qr.payment"
+            or has_qr_id_key
+            or raw_id.lower().startswith("qrpy_")
+        )
+        if is_qr_payment:
+            # Xendit QR Code v2 (qr.payment): data.id (qrpy_...) is ONLY the payment/event ref;
+            # data.qr_id (qr_...) MUST match stored provider_invoice_id and never conflate with qrpy_.
+            if not raw_qr_id or raw_qr_id.lower().startswith("qrpy_"):
+                raise SaaSSettlementError("BILLING_PROVIDER_INVOICE_MISMATCH")
+            payment_event_ref = _required_text(raw_id, "BILLING_PROVIDER_EVENT_ID_INVALID")
+            if payment_event_ref == raw_qr_id:
+                raise SaaSSettlementError("BILLING_PROVIDER_INVOICE_MISMATCH")
+            invoice_id = raw_qr_id
+            provider_event_id = payment_event_ref
+        else:
+            invoice_id = _required_text(raw_id, "BILLING_PROVIDER_INVOICE_ID_REQUIRED")
+            provider_event_id = f"{invoice_id}:PAID"
+
+        reference_id_val = str(data.get("reference_id") or payload.get("reference_id") or "").strip()
+        external_id_val = str(data.get("external_id") or payload.get("external_id") or "").strip()
+        if reference_id_val and external_id_val and reference_id_val != external_id_val:
+            raise SaaSSettlementError("BILLING_PURCHASE_REFERENCE_MISMATCH")
         purchase_ref = _required_text(
-            data.get("external_id") or payload.get("external_id"),
+            reference_id_val or external_id_val,
             "BILLING_PURCHASE_REFERENCE_REQUIRED",
         )
         business_id_fields = (
@@ -82,12 +111,15 @@ class SaaSBillingSettlementRepository:
             payload.get("business_id"),
         )
         # Legacy Invoice callbacks may expose the account identity as user_id;
-        # newer webhook families expose business_id. Prefer business_id whenever present.
-        selected_business_fields = (
-            business_id_fields
-            if any(value is not None and str(value).strip() for value in business_id_fields)
-            else (data.get("user_id"), payload.get("user_id"))
-        )
+        # modern webhook families (including QR v2 qr.payment) require business_id.
+        if is_qr_payment:
+            selected_business_fields: tuple[Any, ...] = business_id_fields
+        else:
+            selected_business_fields = (
+                business_id_fields
+                if any(value is not None and str(value).strip() for value in business_id_fields)
+                else (data.get("user_id"), payload.get("user_id"))
+            )
         business_id_candidates = [
             str(value).strip()
             for value in selected_business_fields
@@ -101,7 +133,7 @@ class SaaSBillingSettlementRepository:
         if callback_business_id != expected_business_id or any(value != expected_business_id for value in business_id_candidates):
             raise SaaSSettlementError("BILLING_PROVIDER_BUSINESS_MISMATCH", 403)
         status = str(data.get("status") or payload.get("status") or "").strip().upper()
-        if status not in {"PAID", "SETTLED"}:
+        if status not in _PAID_SETTLEMENT_STATUSES:
             raise SaaSSettlementError("BILLING_PROVIDER_STATUS_NOT_SETTLED", 409)
         currency = str(data.get("currency") or payload.get("currency") or "").strip().upper()
         if currency != "IDR":
@@ -121,7 +153,6 @@ class SaaSBillingSettlementRepository:
         amount = paid_amount if paid_amount is not None else invoice_amount
         if amount is None:
             raise SaaSSettlementError("BILLING_PROVIDER_AMOUNT_INVALID")
-        provider_event_id = f"{invoice_id}:PAID"
         if len(provider_event_id) > 180:
             raise SaaSSettlementError("BILLING_PROVIDER_EVENT_ID_INVALID")
         canonical_payload = json.dumps(payload, sort_keys=True, separators=(",", ":"), default=str)
@@ -165,9 +196,15 @@ class SaaSBillingSettlementRepository:
                         cur.execute(
                             """
                             SELECT payload_sha256 FROM public.saas_billing_webhook_events
-                            WHERE provider = 'XENDIT' AND provider_event_id = %s;
+                            WHERE provider = 'XENDIT'
+                              AND (
+                                  provider_event_id = %s
+                                  OR (purchase_id = %s AND processing_status = 'PROCESSED')
+                              )
+                            ORDER BY (provider_event_id = %s) DESC, received_at DESC
+                            LIMIT 1;
                             """,
-                            (provider_event_id,),
+                            (provider_event_id, purchase_id, provider_event_id),
                         )
                         prior = cur.fetchone()
                         if prior:

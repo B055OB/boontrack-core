@@ -1455,3 +1455,453 @@ def test_gate_d_8_repository_elevated_fail_closed_no_runtime_fallback(
     with pytest.raises(SaaSBillingRepositoryError) as exc_broken:
         broken_elevated_repo.get_quote_by_id(quote_id=quote.quote_id, canonical_tenant_id=None)
     assert exc_broken.value.code == "BILLING_DATABASE_UNAVAILABLE"
+
+
+def test_gate_d_9_edge_verifier_plus_core_qr_payment_v2_dual_principal_e2e(
+    gate_d_pg_env: dict[str, Any],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify Code Patch #2 end-to-end against disposable PG16 (`bt_app_runtime` + `service_role`):
+    - Direct POST /webhooks/xendit without/invalid L2 signature, unknown key_id, expired ts, replay -> 403
+    - Trusted Edge Verifier validates L1 x-callback-token, blocks spoofed L2 headers, signs raw_body
+      with Ed25519, and forwards internally to Core -> 200
+    - Xendit QR Code v2 qr.payment (qrpy_..., qr_..., reference_id, SUCCEEDED) settles atomically
+    - Idempotent redelivery produces 0 duplicate ledger/commission/outbox rows
+    - Negative qr.payment payloads fail closed with 0 mutations
+    - SaaSOutboxConsumer activates entitlements & projects shop_subscriptions without touching Studio/legacy
+    """
+    from cryptography.hazmat.primitives import serialization
+    from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+
+    from app.services.saas_billing_edge_verifier import (
+        SaaSWebhookEdgeVerifier,
+        create_saas_webhook_edge_app,
+    )
+    from app.services.saas_billing_webhook_security import sign_saas_webhook_ed25519
+
+    runtime_dsn = gate_d_pg_env["runtime_dsn"]
+    worker_dsn = gate_d_pg_env["worker_dsn"]
+    admin_dsn = gate_d_pg_env["admin_dsn"]
+
+    priv_active = Ed25519PrivateKey.generate()
+    priv_revoked = Ed25519PrivateKey.generate()
+    priv_active_hex = priv_active.private_bytes(
+        encoding=serialization.Encoding.Raw,
+        format=serialization.PrivateFormat.Raw,
+        encryption_algorithm=serialization.NoEncryption(),
+    ).hex()
+    priv_revoked_hex = priv_revoked.private_bytes(
+        encoding=serialization.Encoding.Raw,
+        format=serialization.PrivateFormat.Raw,
+        encryption_algorithm=serialization.NoEncryption(),
+    ).hex()
+    pub_active_hex = priv_active.public_key().public_bytes(
+        encoding=serialization.Encoding.Raw,
+        format=serialization.PublicFormat.Raw,
+    ).hex()
+    pub_revoked_hex = priv_revoked.public_key().public_bytes(
+        encoding=serialization.Encoding.Raw,
+        format=serialization.PublicFormat.Raw,
+    ).hex()
+    keyring_json = json.dumps(
+        {
+            "wh-key-gd9-active": {"public_key_hex": pub_active_hex, "status": "ACTIVE"},
+            "wh-key-gd9-revoked": {"public_key_hex": pub_revoked_hex, "status": "REVOKED"},
+        }
+    )
+
+    callback_token = "gd9-saas-dedicated-callback-token-01234567"
+    profile_id = "boontrack-saas-staging-v1"
+    business_id = "6a927de9995fb713cea5018a"
+
+    monkeypatch.setenv("DATABASE_URL", runtime_dsn)
+    monkeypatch.setenv("WORKER_DATABASE_URL", worker_dsn)
+    monkeypatch.setenv("SAAS_XENDIT_ENV", "sandbox")
+    monkeypatch.setenv("SAAS_XENDIT_SANDBOX_PROFILE_ID", profile_id)
+    monkeypatch.setenv("SAAS_XENDIT_SANDBOX_SECRET_KEY", "xnd_development_gd9_secret_key_012345678")
+    monkeypatch.setenv("SAAS_XENDIT_SANDBOX_CALLBACK_TOKEN", callback_token)
+    monkeypatch.setenv("SAAS_XENDIT_SANDBOX_BUSINESS_ID", business_id)
+    monkeypatch.setenv("SAAS_XENDIT_SANDBOX_WEBHOOK_URL", "https://core-staging.boontrack.com/webhooks/xendit")
+    monkeypatch.setenv("XENDIT_SECRET_KEY", "xnd_development_onlineboost_other_key_0123")
+    monkeypatch.setenv("XENDIT_CALLBACK_TOKEN", "onlineboost-other-callback-token-0123456")
+    monkeypatch.setenv("SAAS_WEBHOOK_ED25519_PUBLIC_KEYRING_JSON", keyring_json)
+    monkeypatch.setenv("SAAS_WEBHOOK_ED25519_KEY_ID", "wh-key-gd9-active")
+    monkeypatch.setenv("SAAS_WEBHOOK_ED25519_TEST_PRIVATE_KEY_HEX", priv_active_hex)
+
+    admin_conn = psycopg2.connect(admin_dsn)
+    try:
+        with admin_conn.cursor() as cur:
+            cur.execute(
+                "SELECT tenant_id::text, credits_remaining, tier, updated_at "
+                "FROM public.tenant_entitlements ORDER BY tenant_id;"
+            )
+            studio_before = cur.fetchall()
+            cur.execute(
+                "SELECT id::text, slug, is_active FROM public.tenants "
+                "WHERE slug IN ('shabu-ajhi', 'littlebitefeeding', 'buzzerukm') ORDER BY slug;"
+            )
+            legacy_before = cur.fetchall()
+            cur.execute(
+                "UPDATE public.payment_outbox_events "
+                "SET status = 'DELIVERED', delivery_status = 'DELIVERED' "
+                "WHERE delivery_status = 'PENDING';"
+            )
+            cur.execute(
+                "UPDATE public.saas_billing_entitlement_events "
+                "SET event_status = 'ACTIVATED' WHERE event_status = 'REQUESTED';"
+            )
+        admin_conn.commit()
+    finally:
+        admin_conn.close()
+
+    repo = SaaSBillingRepository()
+    quote = quote_catalog_items(
+        product=SaaSProduct.SHOP,
+        items=[SaaSQuoteLineRequest(sku="SHOP-TIER-STARTER-M30")],
+        tax_policy=_approved_tax_policy(),
+    )
+    ref = f"gd9-ref-{uuid.uuid4().hex[:8]}"
+    repo.save_quote(
+        canonical_tenant_id=TENANT_A_UUID,
+        product=SaaSProduct.SHOP,
+        request_reference=ref,
+        idempotency_key=f"gd9-q-{uuid.uuid4().hex[:8]}",
+        quote=quote,
+    )
+    purchase = repo.create_purchase(
+        canonical_tenant_id=TENANT_A_UUID,
+        product=SaaSProduct.SHOP,
+        request_reference=ref,
+        idempotency_key=f"gd9-p-{uuid.uuid4().hex[:8]}",
+        quote=quote,
+        tax_policy_id="GATE-D-TAX-EXEMPT-0BPS",
+        credential_profile_id=profile_id,
+    )
+    purchase_id = purchase["purchase_id"]
+    qr_id = f"qr_gd9_{uuid.uuid4().hex[:12]}"
+    qrpy_id = f"qrpy_gd9_{uuid.uuid4().hex[:12]}"
+    repo.bind_dynamic_qris_result(
+        purchase_id=purchase_id,
+        payment_intent_id=purchase["payment_intent_id"],
+        credential_profile_id=profile_id,
+        provider_qr_id=qr_id,
+        qr_string="00020101021226580011ID.XENDIT.GD9.QRV2",
+        expires_at="2026-12-31T23:59:59+00:00",
+        canonical_tenant_id=None,
+    )
+    admin_conn = psycopg2.connect(admin_dsn)
+    try:
+        with admin_conn.cursor() as cur:
+            cur.execute(
+                "UPDATE public.payment_outbox_events "
+                "SET status = 'DELIVERED', delivery_status = 'DELIVERED' "
+                "WHERE aggregate_id = %s AND event_type = 'SAAS_PAYMENT_INTENT_CREATE_REQUESTED';",
+                (purchase_id,),
+            )
+        admin_conn.commit()
+    finally:
+        admin_conn.close()
+
+    core_app = FastAPI()
+    core_app.include_router(saas_billing_router)
+    core_client = TestClient(core_app)
+
+    now_box = [int(time.time())]
+    edge_app = create_saas_webhook_edge_app(
+        verifier_factory=lambda: SaaSWebhookEdgeVerifier(
+            core_asgi_app=core_app,
+            now_fn=lambda: now_box[0],
+        )
+    )
+    edge_client = TestClient(edge_app)
+
+    valid_qr_payload = {
+        "event": "qr.payment",
+        "created": "2026-12-03T12:00:00.000Z",
+        "business_id": business_id,
+        "data": {
+            "id": qrpy_id,
+            "qr_id": qr_id,
+            "reference_id": purchase_id,
+            "business_id": business_id,
+            "type": "DYNAMIC",
+            "currency": "IDR",
+            "amount": int(quote.total_idr or 0),
+            "status": "SUCCEEDED",
+        },
+    }
+    valid_raw = json.dumps(valid_qr_payload, separators=(",", ":")).encode("utf-8")
+
+    # 1. Direct Core POST without L2 or invalid L2 signature / unknown / revoked / expired ts -> 403
+    r_direct_no_l2 = core_client.post(
+        "/api/v1/saas-billing/webhooks/xendit",
+        content=valid_raw,
+        headers={"x-callback-token": callback_token},
+    )
+    assert r_direct_no_l2.status_code == 403
+    assert r_direct_no_l2.json()["error"]["code"] == "BILLING_WEBHOOK_L2_KEY_ID_REQUIRED"
+
+    ts_now = str(now_box[0])
+    sig_bad = sign_saas_webhook_ed25519(
+        raw_body=valid_raw + b" ",
+        key_id="wh-key-gd9-active",
+        timestamp=ts_now,
+        private_key_hex=priv_active_hex,
+    )
+    r_direct_bad_sig = core_client.post(
+        "/api/v1/saas-billing/webhooks/xendit",
+        content=valid_raw,
+        headers={
+            "x-callback-token": callback_token,
+            "x-webhook-key-id": "wh-key-gd9-active",
+            "x-webhook-timestamp": ts_now,
+            "x-webhook-signature": sig_bad,
+        },
+    )
+    assert r_direct_bad_sig.status_code == 403
+    assert r_direct_bad_sig.json()["error"]["code"] == "BILLING_WEBHOOK_L2_SIGNATURE_INVALID"
+
+    sig_unknown = sign_saas_webhook_ed25519(
+        raw_body=valid_raw,
+        key_id="wh-key-unknown",
+        timestamp=ts_now,
+        private_key_hex=priv_active_hex,
+    )
+    assert (
+        core_client.post(
+            "/api/v1/saas-billing/webhooks/xendit",
+            content=valid_raw,
+            headers={
+                "x-callback-token": callback_token,
+                "x-webhook-key-id": "wh-key-unknown",
+                "x-webhook-timestamp": ts_now,
+                "x-webhook-signature": sig_unknown,
+            },
+        ).status_code
+        == 403
+    )
+
+    sig_revoked = sign_saas_webhook_ed25519(
+        raw_body=valid_raw,
+        key_id="wh-key-gd9-revoked",
+        timestamp=ts_now,
+        private_key_hex=priv_revoked_hex,
+    )
+    assert (
+        core_client.post(
+            "/api/v1/saas-billing/webhooks/xendit",
+            content=valid_raw,
+            headers={
+                "x-callback-token": callback_token,
+                "x-webhook-key-id": "wh-key-gd9-revoked",
+                "x-webhook-timestamp": ts_now,
+                "x-webhook-signature": sig_revoked,
+            },
+        ).status_code
+        == 403
+    )
+
+    ts_expired = str(now_box[0] - 305)
+    sig_expired = sign_saas_webhook_ed25519(
+        raw_body=valid_raw,
+        key_id="wh-key-gd9-active",
+        timestamp=ts_expired,
+        private_key_hex=priv_active_hex,
+    )
+    r_expired = core_client.post(
+        "/api/v1/saas-billing/webhooks/xendit",
+        content=valid_raw,
+        headers={
+            "x-callback-token": callback_token,
+            "x-webhook-key-id": "wh-key-gd9-active",
+            "x-webhook-timestamp": ts_expired,
+            "x-webhook-signature": sig_expired,
+        },
+    )
+    assert r_expired.status_code == 403
+    assert r_expired.json()["error"]["code"] == "BILLING_WEBHOOK_L2_REPLAY_WINDOW_EXPIRED"
+
+    # 2. Edge Verifier negative checks: missing/wrong token & spoofed external L2 headers
+    assert edge_client.post("/webhooks/xendit", content=valid_raw).status_code == 401
+    assert (
+        edge_client.post(
+            "/webhooks/xendit",
+            content=valid_raw,
+            headers={"x-callback-token": "invalid-edge-token"},
+        ).status_code
+        == 403
+    )
+    assert (
+        edge_client.post(
+            "/webhooks/xendit",
+            content=valid_raw,
+            headers={
+                "x-callback-token": callback_token,
+                "x-webhook-key-id": "spoof",
+                "x-webhook-timestamp": ts_now,
+                "x-webhook-signature": "00" * 64,
+            },
+        ).status_code
+        == 403
+    )
+
+    # 3. Strict negative qr.payment payloads via Edge -> Core (must fail closed, 0 DB mutations)
+    bad_payloads: list[tuple[dict[str, Any], int]] = [
+        (
+            {
+                **valid_qr_payload,
+                "data": {**valid_qr_payload["data"], "reference_id": str(uuid.uuid4())},
+            },
+            404,
+        ),
+        (
+            {
+                **valid_qr_payload,
+                "data": {**valid_qr_payload["data"], "qr_id": "qr_wrong_999"},
+            },
+            422,
+        ),
+        (
+            {
+                **valid_qr_payload,
+                "data": {**valid_qr_payload["data"], "qr_id": qrpy_id},
+            },
+            422,
+        ),
+        (
+            {
+                "event": "qr.payment",
+                "business_id": "other-business-id",
+                "data": {**valid_qr_payload["data"], "business_id": "other-business-id"},
+            },
+            403,
+        ),
+        (
+            {
+                **valid_qr_payload,
+                "data": {**valid_qr_payload["data"], "amount": int(quote.total_idr or 0) + 1},
+            },
+            422,
+        ),
+        (
+            {
+                **valid_qr_payload,
+                "data": {**valid_qr_payload["data"], "currency": "USD"},
+            },
+            422,
+        ),
+        (
+            {
+                **valid_qr_payload,
+                "data": {**valid_qr_payload["data"], "status": "FAILED"},
+            },
+            409,
+        ),
+        (
+            {
+                **valid_qr_payload,
+                "data": {**valid_qr_payload["data"], "status": "EXPIRED"},
+            },
+            409,
+        ),
+        (
+            {
+                **valid_qr_payload,
+                "data": {**valid_qr_payload["data"], "status": "REFUNDED"},
+            },
+            409,
+        ),
+    ]
+    for idx, (bad_body, expected_status) in enumerate(bad_payloads):
+        now_box[0] += 1
+        r_bad = edge_client.post(
+            "/webhooks/xendit",
+            content=json.dumps(bad_body).encode("utf-8"),
+            headers={"x-callback-token": callback_token},
+        )
+        assert r_bad.status_code == expected_status, f"case={idx} got {r_bad.status_code} {r_bad.text}"
+
+    # Verify purchase remained untouched prior to valid qr.payment
+    admin_conn = psycopg2.connect(admin_dsn)
+    try:
+        with admin_conn.cursor() as cur:
+            cur.execute("SELECT payment_status FROM public.saas_billing_purchases WHERE id = %s::uuid;", (purchase_id,))
+            assert cur.fetchone()[0] == "ACTIVE"
+            cur.execute("SELECT COUNT(*) FROM public.saas_billing_webhook_events WHERE purchase_id = %s::uuid;", (purchase_id,))
+            assert cur.fetchone()[0] == 0
+    finally:
+        admin_conn.close()
+
+    # 4. Valid qr.payment via Edge -> Core -> PG16 settlement
+    now_box[0] += 1
+    r_settle = edge_client.post(
+        "/webhooks/xendit",
+        content=valid_raw,
+        headers={"x-callback-token": callback_token},
+    )
+    assert r_settle.status_code == 200, r_settle.text
+    settle_json = r_settle.json()
+    assert settle_json["payment_status"] == "PAID"
+    assert settle_json["duplicate"] is False
+    assert settle_json["ledger_entries"] == 1
+    assert settle_json["entitlement_events"] == 1
+
+    # 5. Redelivery via Edge (fresh L2 timestamp) -> idempotent duplicate=True, 0 extra rows
+    now_box[0] += 2
+    r_redeliv = edge_client.post(
+        "/webhooks/xendit",
+        content=valid_raw,
+        headers={"x-callback-token": callback_token},
+    )
+    assert r_redeliv.status_code == 200, r_redeliv.text
+    redeliv_json = r_redeliv.json()
+    assert redeliv_json["duplicate"] is True
+    assert redeliv_json["ledger_entries"] == 0
+    assert redeliv_json["entitlement_events"] == 0
+
+    # 6. Outbox consumer activates entitlements & projects shop_subscriptions with qr_id (never qrpy_!)
+    consumer = SaaSOutboxConsumer(worker_id="gate-d-9-worker")
+    outbox_res = asyncio.run(consumer.process_one())
+    assert outbox_res["processed"] is True
+    assert outbox_res["event_status"] == "ACTIVATED"
+    assert outbox_res["projected_subscriptions"] == 1
+
+    admin_conn = psycopg2.connect(admin_dsn)
+    try:
+        with admin_conn.cursor() as cur:
+            cur.execute(
+                "SELECT provider_event_id, l2_key_id, l2_signature_verified, processing_status "
+                "FROM public.saas_billing_webhook_events WHERE purchase_id = %s::uuid;",
+                (purchase_id,),
+            )
+            we_rows = cur.fetchall()
+            assert we_rows == [(qrpy_id, "wh-key-gd9-active", True, "PROCESSED")]
+
+            cur.execute("SELECT COUNT(*) FROM public.saas_billing_ledger_entries WHERE purchase_id = %s::uuid;", (purchase_id,))
+            assert cur.fetchone()[0] == 1
+            cur.execute("SELECT COUNT(*) FROM public.saas_billing_commissions WHERE purchase_id = %s::uuid;", (purchase_id,))
+            assert cur.fetchone()[0] == 1
+            cur.execute(
+                "SELECT COUNT(*) FROM public.payment_outbox_events "
+                "WHERE aggregate_id = %s AND event_type = 'SAAS_ENTITLEMENTS_ACTIVATE_REQUESTED' "
+                "AND delivery_status = 'DELIVERED';",
+                (purchase_id,),
+            )
+            assert cur.fetchone()[0] == 1
+            cur.execute(
+                "SELECT xendit_invoice_id FROM public.shop_subscriptions WHERE xendit_invoice_id = %s;",
+                (qr_id,),
+            )
+            assert cur.fetchall() == [(qr_id,)]
+            cur.execute(
+                "SELECT tenant_id::text, credits_remaining, tier, updated_at "
+                "FROM public.tenant_entitlements ORDER BY tenant_id;"
+            )
+            assert cur.fetchall() == studio_before
+            cur.execute(
+                "SELECT id::text, slug, is_active FROM public.tenants "
+                "WHERE slug IN ('shabu-ajhi', 'littlebitefeeding', 'buzzerukm') ORDER BY slug;"
+            )
+            assert cur.fetchall() == legacy_before
+    finally:
+        admin_conn.close()
