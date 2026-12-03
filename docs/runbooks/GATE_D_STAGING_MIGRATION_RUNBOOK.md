@@ -215,3 +215,233 @@ WHERE n.nspname = 'public'
   )
 ORDER BY c.relname;
 ```
+
+---
+
+## Lampiran B — Inbox / Staging: Hardening `public.process_payment_match` (`REVIEW ONLY — NOT EXECUTED`)
+
+> **Scope Terpisah (Non-Core):** Berlaku **eksklusif** untuk database **Inbox / Staging** (`${INBOX_STAGING_MIGRATION_DATABASE_URL}`) dengan artefak migrasi `supabase/migrations/20261202_issue36_harden_process_payment_match.sql` pada repositori Inbox.  
+> **Isolasi Ketat:** Prosedur ini berdiri sendiri dan **DILARANG** diarahkan ke database **Core / Shared Staging** maupun **Production**. Tetap berstatus `REVIEW ONLY — NOT EXECUTED` sampai seluruh backup, preflight, dan otorisasi Gate D Tahap 1 terverifikasi.
+
+### B.1 Backup Wajib Inbox Staging (Sebelum Preflight Mutasi / DDL Apa Pun)
+
+Pastikan menggunakan `INBOX_STAGING_MIGRATION_DATABASE_URL` (direct session endpoint Inbox Staging non-production, **bukan** `STAGING_MIGRATION_DATABASE_URL` milik Core/Shared dan **bukan** transaction pooler):
+
+```bash
+# Guard fail-closed agar INBOX_STAGING_MIGRATION_DATABASE_URL tidak pernah kosong atau sama dengan Core/Prod
+test -n "${INBOX_STAGING_MIGRATION_DATABASE_URL:-}"
+if [ "${INBOX_STAGING_MIGRATION_DATABASE_URL}" = "${STAGING_MIGRATION_DATABASE_URL:-}" ]; then
+  echo "STOP — NO CONTINUE: INBOX_STAGING_MIGRATION_DATABASE_URL tidak boleh sama dengan Core STAGING_MIGRATION_DATABASE_URL." >&2
+  exit 1
+fi
+
+export BACKUP_TS="$(date -u +%Y%m%dT%H%M%SZ)"
+export INBOX_BACKUP_DIR="./backups/gate_d_inbox_staging_${BACKUP_TS}"
+mkdir -p "${INBOX_BACKUP_DIR}"
+
+# 1. Full custom dump Inbox Staging
+pg_dump "${INBOX_STAGING_MIGRATION_DATABASE_URL}" \
+  --format=custom \
+  --no-owner \
+  --no-acl \
+  --file="${INBOX_BACKUP_DIR}/inbox_staging_full_${BACKUP_TS}.dump"
+
+# 2. Schema-only SQL backup (schema public)
+pg_dump "${INBOX_STAGING_MIGRATION_DATABASE_URL}" \
+  --schema-only \
+  --no-owner \
+  --no-acl \
+  --schema=public \
+  --file="${INBOX_BACKUP_DIR}/inbox_staging_public_schema_${BACKUP_TS}.sql"
+
+# 3. Roles & grants global backup
+pg_dumpall --roles-only -d "${INBOX_STAGING_MIGRATION_DATABASE_URL}" \
+  --file="${INBOX_BACKUP_DIR}/inbox_staging_roles_${BACKUP_TS}.sql"
+
+# 4. Validasi integritas backup (non-empty + pg_restore TOC + SHA-256)
+test -s "${INBOX_BACKUP_DIR}/inbox_staging_full_${BACKUP_TS}.dump"
+test -s "${INBOX_BACKUP_DIR}/inbox_staging_public_schema_${BACKUP_TS}.sql"
+test -s "${INBOX_BACKUP_DIR}/inbox_staging_roles_${BACKUP_TS}.sql"
+pg_restore --list "${INBOX_BACKUP_DIR}/inbox_staging_full_${BACKUP_TS}.dump" | head -n 40
+sha256sum "${INBOX_BACKUP_DIR}"/* > "${INBOX_BACKUP_DIR}/SHA256SUMS"
+cat "${INBOX_BACKUP_DIR}/SHA256SUMS"
+```
+
+### B.2 Preflight Inbox Staging (Read-Only)
+
+Jalankan seluruh query read-only berikut pada `${INBOX_STAGING_MIGRATION_DATABASE_URL}` dan simpan outputnya sebagai baseline sebelum eksekusi DDL:
+
+```sql
+-- 1. Verifikasi target non-production & identitas session
+SELECT current_database() AS db_name,
+       current_user AS migration_principal,
+       inet_server_addr()::text AS server_addr,
+       version() AS pg_version;
+
+-- 2. Verifikasi TEPAT 1 signature public.process_payment_match(TEXT, NUMERIC, TEXT, TIMESTAMPTZ, TEXT)
+--    dan NOL overload lain pada schema public
+SELECT p.oid,
+       n.nspname AS schema_name,
+       p.proname AS function_name,
+       pg_get_function_identity_arguments(p.oid) AS identity_args,
+       p.prosecdef AS security_definer,
+       p.proconfig AS function_proconfig,
+       p.proacl AS preflight_proacl
+FROM pg_proc p
+JOIN pg_namespace n ON n.oid = p.pronamespace
+WHERE n.nspname = 'public'
+  AND p.proname = 'process_payment_match'
+ORDER BY p.oid;
+
+-- Wajib bernilai total_count = 1 dan exact_target_count = 1:
+SELECT COUNT(*) AS total_count,
+       COUNT(*) FILTER (
+         WHERE pg_get_function_identity_arguments(p.oid) = 'text, numeric, text, timestamp with time zone, text'
+       ) AS exact_target_count,
+       COUNT(*) FILTER (
+         WHERE pg_get_function_identity_arguments(p.oid) <> 'text, numeric, text, timestamp with time zone, text'
+       ) AS unexpected_overload_count
+FROM pg_proc p
+JOIN pg_namespace n ON n.oid = p.pronamespace
+WHERE n.nspname = 'public'
+  AND p.proname = 'process_payment_match';
+
+-- 3. Verifikasi role service_role tersedia serta status privilege saat ini
+SELECT rolname, rolcanlogin, rolsuper, rolbypassrls
+FROM pg_roles
+WHERE rolname IN ('service_role', 'anon', 'authenticated')
+ORDER BY rolname;
+
+SELECT
+  has_function_privilege('service_role', 'public.process_payment_match(text, numeric, text, timestamp with time zone, text)', 'EXECUTE') AS svc_exec_before,
+  has_function_privilege('anon', 'public.process_payment_match(text, numeric, text, timestamp with time zone, text)', 'EXECUTE') AS anon_exec_before,
+  has_function_privilege('authenticated', 'public.process_payment_match(text, numeric, text, timestamp with time zone, text)', 'EXECUTE') AS auth_exec_before;
+
+-- 4. Audit caller aktif di database (wajib 0 caller anon/authenticated; cek pg_stat_statements bila terpasang)
+DO $$
+BEGIN
+  IF EXISTS (SELECT 1 FROM pg_extension WHERE extname = 'pg_stat_statements') THEN
+    RAISE NOTICE 'pg_stat_statements active — jalankan query caller check manual di bawah.';
+  END IF;
+END $$;
+
+-- (Opsional jika pg_stat_statements tersedia; wajib 0 baris untuk usename IN ('anon', 'authenticated'))
+SELECT a.rolname AS caller_role,
+       s.calls,
+       left(s.query, 160) AS query_sample
+FROM pg_stat_statements s
+JOIN pg_roles a ON a.oid = s.userid
+WHERE s.query ILIKE '%process_payment_match%'
+  AND a.rolname IN ('anon', 'authenticated');
+
+-- 5. Snapshot baseline Studio tenant_entitlements & legacy tenants (bila tabel ada di Inbox Staging)
+SELECT COUNT(*) AS studio_row_count,
+       md5(COALESCE(string_agg(row_to_json(te)::text, '|' ORDER BY te.tenant_id), '')) AS studio_digest
+FROM public.tenant_entitlements te;
+
+SELECT id::text, slug, is_active, updated_at
+FROM public.tenants
+WHERE slug IN ('shabu-ajhi', 'littlebitefeeding', 'buzzerukm')
+ORDER BY slug;
+```
+
+Selain pemeriksaan SQL di atas, audit kode aplikasi/edge function Inbox sebelum eksekusi harus memastikan **0 caller `anon`/`authenticated`** yang memanggil RPC `process_payment_match` secara langsung (seluruh pemanggil sah berjalan via `service_role`).
+
+### B.3 Eksekusi Terotorisasi & Verifikasi Pasca-Migrasi Inbox Staging
+
+> **Prasyarat:** Backup B.1 lulus 100%, Preflight B.2 mencatat `total_count = 1`, `exact_target_count = 1`, `unexpected_overload_count = 0`, `0` caller `anon`/`authenticated`, `service_role` tersedia, dan persetujuan CCC Gate D Tahap 1 telah diterbitkan.
+
+```bash
+# Jalankan dari root repositori Inbox yang memiliki file migrasi target:
+psql "${INBOX_STAGING_MIGRATION_DATABASE_URL}" -v ON_ERROR_STOP=1 \
+  -f supabase/migrations/20261202_issue36_harden_process_payment_match.sql
+```
+
+Verifikasi pasca-migrasi read-only (wajib lulus seluruhnya):
+
+```sql
+-- 1. Pastikan pg_proc.proconfig memuat search_path=public, pg_temp dan ACL tepat
+SELECT p.proname,
+       pg_get_function_identity_arguments(p.oid) AS identity_args,
+       p.prosecdef AS security_definer,
+       p.proconfig,
+       p.proacl
+FROM pg_proc p
+JOIN pg_namespace n ON n.oid = p.pronamespace
+WHERE n.nspname = 'public'
+  AND p.proname = 'process_payment_match';
+
+-- Wajib mengandung 'search_path=public, pg_temp' di proconfig dan TIDAK ada grant PUBLIC ('=X/...') di proacl:
+SELECT EXISTS (
+         SELECT 1
+         FROM pg_proc p
+         JOIN pg_namespace n ON n.oid = p.pronamespace
+         WHERE n.nspname = 'public'
+           AND p.proname = 'process_payment_match'
+           AND pg_get_function_identity_arguments(p.oid) = 'text, numeric, text, timestamp with time zone, text'
+           AND 'search_path=public, pg_temp' = ANY(COALESCE(p.proconfig, ARRAY[]::text[]))
+       ) AS has_hardened_search_path,
+       has_function_privilege('service_role', 'public.process_payment_match(text, numeric, text, timestamp with time zone, text)', 'EXECUTE') AS service_role_can_execute,
+       has_function_privilege('public', 'public.process_payment_match(text, numeric, text, timestamp with time zone, text)', 'EXECUTE') AS public_can_execute,
+       has_function_privilege('anon', 'public.process_payment_match(text, numeric, text, timestamp with time zone, text)', 'EXECUTE') AS anon_can_execute,
+       has_function_privilege('authenticated', 'public.process_payment_match(text, numeric, text, timestamp with time zone, text)', 'EXECUTE') AS authenticated_can_execute;
+-- Kontrak wajib pasca-migrasi:
+--   has_hardened_search_path   = true
+--   service_role_can_execute   = true
+--   public_can_execute         = false
+--   anon_can_execute           = false
+--   authenticated_can_execute  = false
+
+-- 2. Pastikan Studio tenant_entitlements & legacy tenants tidak berubah
+SELECT COUNT(*) AS studio_row_count,
+       md5(COALESCE(string_agg(row_to_json(te)::text, '|' ORDER BY te.tenant_id), '')) AS studio_digest
+FROM public.tenant_entitlements te;
+
+SELECT id::text, slug, is_active, updated_at
+FROM public.tenants
+WHERE slug IN ('shabu-ajhi', 'littlebitefeeding', 'buzzerukm')
+ORDER BY slug;
+```
+
+### B.4 Kriteria Abort (`STOP — NO CONTINUE`) & Prosedur Rollback Terpisah Inbox Staging
+
+**Kriteria Abort (`STOP — NO CONTINUE` — Hentikan Segera Sebelum/Sesudah Eksekusi):**
+1. `INBOX_STAGING_MIGRATION_DATABASE_URL` kosong, mengarah ke host/database Production, atau mengarah ke database Core/Shared Staging.
+2. Salah satu artefak backup (`inbox_staging_full_*.dump`, `inbox_staging_public_schema_*.sql`, `inbox_staging_roles_*.sql`) gagal dibuat, berukuran `0` byte, gagal verifikasi `pg_restore --list`, atau gagal validasi `sha256sum`.
+3. Preflight `pg_proc` tidak tepat menghasilkan `1` fungsi `public.process_payment_match(text, numeric, text, timestamp with time zone, text)` (`total_count <> 1`, `exact_target_count <> 1`, atau `unexpected_overload_count > 0`).
+4. Role `service_role` tidak ditemukan atau audit menemukan caller `anon`/`authenticated` aktif.
+5. `psql -v ON_ERROR_STOP=1` keluar dengan error, atau verifikasi pasca-migrasi mendeteksi `has_hardened_search_path <> true`, `service_role_can_execute <> true`, salah satu dari `public`/`anon`/`authenticated` bernilai `true`, atau ada perubahan pada `public.tenant_entitlements` / legacy tenants.
+
+**Prosedur Rollback Terpisah Inbox Staging (Zero Touch terhadap Core/Shared Staging):**
+
+1. **Rollback Granular Fungsi & ACL (mengembalikan `proconfig` dan ACL dari snapshot preflight B.2 tanpa menyentuh Core/Shared):**
+```sql
+BEGIN;
+
+-- Reset search_path hardening pada signature target
+ALTER FUNCTION public.process_payment_match(TEXT, NUMERIC, TEXT, TIMESTAMPTZ, TEXT)
+  RESET search_path;
+
+-- Pulihkan ACL sesuai catatan snapshot preflight `preflight_proacl` (B.2).
+-- Contoh bila sebelum migrasi fungsi masih terbuka ke PUBLIC/authenticated:
+-- REVOKE ALL ON FUNCTION public.process_payment_match(TEXT, NUMERIC, TEXT, TIMESTAMPTZ, TEXT) FROM PUBLIC;
+-- GRANT EXECUTE ON FUNCTION public.process_payment_match(TEXT, NUMERIC, TEXT, TIMESTAMPTZ, TEXT) TO service_role;
+-- (Tambahkan hanya role dari `preflight_proacl` bila memang disetujui untuk emergency rollback sementara.)
+
+COMMIT;
+```
+
+2. **Full Restore Terisolasi Inbox Staging (jika terjadi kerusakan di luar perubahan ACL/search_path):**
+```bash
+# Verifikasi ulang target adalah Inbox Staging dan bukan Core/Shared
+test -n "${INBOX_STAGING_MIGRATION_DATABASE_URL:-}"
+sha256sum -c "${INBOX_BACKUP_DIR}/SHA256SUMS"
+
+pg_restore \
+  --clean \
+  --if-exists \
+  --no-owner \
+  --no-acl \
+  -d "${INBOX_STAGING_MIGRATION_DATABASE_URL}" \
+  "${INBOX_BACKUP_DIR}/inbox_staging_full_${BACKUP_TS}.dump"
+```
