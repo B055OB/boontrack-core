@@ -18,13 +18,17 @@ Proves all 4 mandatory CCC DP-02 requirements:
 from __future__ import annotations
 
 import asyncio
+from concurrent.futures import ThreadPoolExecutor
 import hashlib
 import hmac
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import inspect
 import json
+import logging
 import os
 import socket
+import subprocess
+import sys
 import threading
 import time
 import uuid
@@ -348,6 +352,7 @@ def _isolated_remote_signer_http_server(
             private_key_file=priv_key_file,
             signer_key_id="xendit-s2s-test-v1",
             allow_local_test_url=True,
+            redis_url="",
         )
     )
     uv_config = uvicorn.Config(signer_app, host="127.0.0.1", port=port, log_level="warning")
@@ -1403,17 +1408,19 @@ async def test_dp02_p0_2_unsupported_or_empty_provider_status_fails_closed(bad_s
 
 
 @pytest.mark.asyncio
-async def test_dp02_final_p0_1_remote_signer_isolation_s2s_auth_keyfile_and_anti_ssrf(tmp_path):
+async def test_dp02_final_p0_1_remote_signer_isolation_s2s_auth_keyfile_and_anti_ssrf(tmp_path, caplog):
     """Final P0-1 Dedicated Remote Signer Service Tests:
     1. API process env has ZERO private key env vars & gateway_xendit.py has ZERO subprocess calls.
-    2. Key file isolation: private key stored in separate key file; API process cannot read key file
-       (simulated PermissionError), yet verifies Ed25519 proof using XENDIT_S2S_RECONCILE_PUBLIC_KEY.
-    3. S2S Auth rejection: missing signature (401), wrong signature (403), expired timestamp >60s (401);
-       and gateway without XENDIT_S2S_SIGNER_URL / AUTH_TOKEN fails closed HTTP 503.
-    4. Anti-SSRF: payload containing extra `api_url` field is rejected (422) and evil host is never contacted.
+    2. Real OS filesystem permission proof (os.chmod 0o000 / icacls /deny, NO PermissionError mock).
+    3. Real separate OS child process (`subprocess.Popen` running `uvicorn ...xendit_s2s_signer_worker:app`)
+       with signer-only env, verified end-to-end by API process using Ed25519 public key only.
+    4. S2S Auth rejection (401/403), Anti-SSRF (422), Sequential Replay (401 REPLAYED_SIGNER_NONCE),
+       Concurrent 10-thread Replay (1x 200, 9x 401), and Log Redaction (caplog).
     """
     from app.core.security.provenance_authority import TrustedSettlementVerificationBoundary
     from app.services.payment import gateway_xendit
+
+    caplog.set_level(logging.DEBUG)
 
     # 1. API process env & source code isolation
     assert "XENDIT_S2S_SIGNER_PRIVATE_KEY" not in os.environ
@@ -1422,10 +1429,36 @@ async def test_dp02_final_p0_1_remote_signer_isolation_s2s_auth_keyfile_and_anti
     assert "subprocess" not in gw_source
     assert "XENDIT_S2S_SIGNER_PRIVATE_KEY" not in gw_source
 
-    # 2. Key file isolation + real dual HTTP server E2E verification
+    # 2. Real OS filesystem permission proof (NO PermissionError mock)
     priv_hex, pub_hex = _generate_ed25519_keypair_hex()
     key_file = tmp_path / "isolated_signer_ed25519.key"
     key_file.write_text(priv_hex, encoding="utf-8")
+
+    if os.name == "nt":
+        username = os.getenv("USERNAME", "").strip()
+        assert username
+        subprocess.run(
+            ["icacls", str(key_file), "/inheritance:r", "/grant:r", f"{username}:(W,D,WDAC,RC)"],
+            check=True,
+            capture_output=True,
+        )
+        try:
+            with pytest.raises(PermissionError):
+                key_file.read_text(encoding="utf-8")
+        finally:
+            subprocess.run(
+                ["icacls", str(key_file), "/grant:r", f"{username}:F"],
+                check=True,
+                capture_output=True,
+            )
+    else:
+        if hasattr(os, "geteuid") and os.geteuid() != 0:
+            os.chmod(key_file, 0o000)
+            try:
+                with pytest.raises(PermissionError):
+                    key_file.read_text(encoding="utf-8")
+            finally:
+                os.chmod(key_file, 0o600)
 
     evil_hits: List[str] = []
 
@@ -1446,6 +1479,8 @@ async def test_dp02_final_p0_1_remote_signer_isolation_s2s_auth_keyfile_and_anti
         adapter = XenditAdapter(secret_key="xnd_development_test_secret", is_sandbox=True)
         order_id = "ORD-DP02-ISOLATED-001"
         qr_id = "qr_isolated_001"
+        auth_token = "test-s2s-signer-shared-secret-2026"
+        signer_secret_key = "xnd_development_signer_secret_isolated"
 
         # 3a. Gateway without XENDIT_S2S_SIGNER_URL / AUTH_TOKEN fails closed
         with patch.dict(os.environ, {"XENDIT_S2S_SIGNER_URL": "", "XENDIT_S2S_SIGNER_AUTH_TOKEN": ""}):
@@ -1454,70 +1489,173 @@ async def test_dp02_final_p0_1_remote_signer_isolation_s2s_auth_keyfile_and_anti
         assert rec_unconf["inconclusive_status"] is True
         assert rec_unconf["error"] == "XENDIT_S2S_SIGNER_UNCONFIGURED"
 
-        with (
-            _mock_xendit_qr_http_server(
-                200,
-                {
-                    "id": qr_id,
-                    "reference_id": order_id,
-                    "external_id": order_id,
-                    "status": "COMPLETED",
-                    "amount": 249000,
-                    "currency": "IDR",
-                    "business_id": "biz_acct_001",
-                },
-            ) as (mock_api_url, _),
-            _isolated_remote_signer_http_server(mock_api_url, priv_key_file=str(key_file)) as (signer_url, auth_token),
-        ):
-            endpoint = f"{signer_url}/v1/reconcile/xendit/qr"
-            async with _REAL_HTTPX_ASYNC_CLIENT() as raw_client:
-                # 3b. Missing S2S auth headers -> 401
-                r_no_auth = await raw_client.post(endpoint, json={"qr_id": qr_id})
-                assert r_no_auth.status_code == 401
+        # 3b. Real separate OS child process (subprocess.Popen running uvicorn signer service)
+        with _mock_xendit_qr_http_server(
+            200,
+            {
+                "id": qr_id,
+                "reference_id": order_id,
+                "external_id": order_id,
+                "status": "COMPLETED",
+                "amount": 249000,
+                "currency": "IDR",
+                "business_id": "biz_acct_001",
+            },
+        ) as (mock_api_url, xendit_get_paths):
+            sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+            sock.bind(("127.0.0.1", 0))
+            signer_port = sock.getsockname()[1]
+            sock.close()
 
-                # 3c. Wrong signature -> 403
-                body_bytes, bad_hdrs = _sign_s2s_request_headers("wrong-shared-token", {"qr_id": qr_id})
-                r_bad_sig = await raw_client.post(endpoint, content=body_bytes, headers=bad_hdrs)
-                assert r_bad_sig.status_code == 403
+            signer_env = {
+                "PATH": os.environ.get("PATH", ""),
+                "PYTHONPATH": os.getcwd(),
+                "XENDIT_S2S_SIGNER_PRIVATE_KEY_FILE": str(key_file),
+                "XENDIT_S2S_SIGNER_AUTH_TOKEN": auth_token,
+                "XENDIT_S2S_SIGNER_KEY_ID": "xendit-s2s-proc-v1",
+                "XENDIT_API_URL": mock_api_url,
+                "XENDIT_S2S_SIGNER_ALLOW_LOCAL_TEST_URL": "1",
+                "XENDIT_SECRET_KEY": signer_secret_key,
+            }
+            if os.name == "nt" and "SYSTEMROOT" in os.environ:
+                signer_env["SYSTEMROOT"] = os.environ["SYSTEMROOT"]
 
-                # 3d. Expired timestamp (>60s) -> 401
-                body_bytes, exp_hdrs = _sign_s2s_request_headers(auth_token, {"qr_id": qr_id}, ts=int(time.time()) - 120)
-                r_exp = await raw_client.post(endpoint, content=body_bytes, headers=exp_hdrs)
-                assert r_exp.status_code == 401
-
-                # 4. Anti-SSRF: extra `api_url` field rejected (422) and evil host never hit
-                ssrf_payload = {"qr_id": qr_id, "api_url": f"http://127.0.0.1:{evil_server.server_port}"}
-                ssrf_bytes, ssrf_hdrs = _sign_s2s_request_headers(auth_token, ssrf_payload)
-                r_ssrf = await raw_client.post(endpoint, content=ssrf_bytes, headers=ssrf_hdrs)
-                assert r_ssrf.status_code == 422
-                assert len(evil_hits) == 0
-
-            # 2b. Simulate key file unreadable from API process context -> API still verifies via public key
-            with patch("pathlib.Path.read_text", side_effect=PermissionError("API process denied access to signer key file")):
-                with pytest.raises(PermissionError):
-                    key_file.read_text(encoding="utf-8")
-
-            # Note: signer service already loaded or reads key file inside signer context;
-            # verify API reconciles & validates Ed25519 proof using only public key.
-            rec = await adapter.reconcile_dynamic_qris_by_reference(order_id, expected_amount=249000, qr_id=qr_id)
-            assert rec["found"] is True
-            assert rec["status"] == "PAID"
-            cap = TrustedSettlementVerificationBoundary.verify_authenticated_provider_reconciliation(
-                provider="XENDIT",
-                credential_profile_id="prof_xendit_sbx",
-                expected_provider_account_id="biz_acct_001",
-                retrieval_proof=rec["retrieval_proof"],
-                authoritative_order_id=order_id,
-                authoritative_canonical_tenant_id=str(uuid.uuid4()),
-                authoritative_order_amount=249000,
-                authoritative_sku_id="OB-BATCH1-249K",
-                verified_at_utc="2026-12-07T00:00:00+00:00",
-                expected_currency="IDR",
-                expected_qr_id=qr_id,
-                s2s_reconcile_public_key=pub_hex,
+            signer_proc = subprocess.Popen(
+                [
+                    sys.executable,
+                    "-m",
+                    "uvicorn",
+                    "app.services.payment.xendit_s2s_signer_worker:app",
+                    "--host",
+                    "127.0.0.1",
+                    "--port",
+                    str(signer_port),
+                    "--log-level",
+                    "warning",
+                ],
+                env=signer_env,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
             )
-            assert cap.proof_source == "VERIFIED_PG_S2S_RECONCILIATION_ADAPTER"
-            assert cap.verification_method == "XENDIT_AUTHENTICATED_API_RECONCILIATION"
+            signer_url = f"http://127.0.0.1:{signer_port}"
+            endpoint = f"{signer_url}/v1/reconcile/xendit/qr"
+            try:
+                deadline = time.time() + 15.0
+                ready = False
+                while time.time() < deadline:
+                    if signer_proc.poll() is not None:
+                        break
+                    try:
+                        with socket.create_connection(("127.0.0.1", signer_port), timeout=0.2):
+                            ready = True
+                            break
+                    except OSError:
+                        time.sleep(0.1)
+                assert ready, f"Signer subprocess failed to start: rc={signer_proc.poll()} stderr={signer_proc.stderr.read().decode(errors='ignore')}"
+
+                # Parent API process env remains strictly free of private key vars
+                assert "XENDIT_S2S_SIGNER_PRIVATE_KEY" not in os.environ
+                assert "XENDIT_S2S_SIGNER_PRIVATE_KEY_FILE" not in os.environ
+
+                collected_sigs: List[str] = []
+                async with _REAL_HTTPX_ASYNC_CLIENT(timeout=10.0) as raw_client:
+                    # Missing S2S auth headers -> 401
+                    r_no_auth = await raw_client.post(endpoint, json={"qr_id": qr_id})
+                    assert r_no_auth.status_code == 401
+
+                    # Wrong signature -> 403
+                    body_bytes, bad_hdrs = _sign_s2s_request_headers("wrong-shared-token", {"qr_id": qr_id})
+                    collected_sigs.append(bad_hdrs["X-Signer-Signature"])
+                    r_bad_sig = await raw_client.post(endpoint, content=body_bytes, headers=bad_hdrs)
+                    assert r_bad_sig.status_code == 403
+
+                    # Expired timestamp (>60s) -> 401
+                    body_bytes, exp_hdrs = _sign_s2s_request_headers(auth_token, {"qr_id": qr_id}, ts=int(time.time()) - 120)
+                    collected_sigs.append(exp_hdrs["X-Signer-Signature"])
+                    r_exp = await raw_client.post(endpoint, content=body_bytes, headers=exp_hdrs)
+                    assert r_exp.status_code == 401
+
+                    # Anti-SSRF: extra `api_url` field rejected (422) and evil host never hit
+                    ssrf_payload = {"qr_id": qr_id, "api_url": f"http://127.0.0.1:{evil_server.server_port}"}
+                    ssrf_bytes, ssrf_hdrs = _sign_s2s_request_headers(auth_token, ssrf_payload)
+                    collected_sigs.append(ssrf_hdrs["X-Signer-Signature"])
+                    r_ssrf = await raw_client.post(endpoint, content=ssrf_bytes, headers=ssrf_hdrs)
+                    assert r_ssrf.status_code == 422
+                    assert len(evil_hits) == 0
+
+                    # Sequential Replay Test: first succeeds (200), identical nonce replay rejected (401 REPLAYED_SIGNER_NONCE)
+                    seq_bytes, seq_hdrs = _sign_s2s_request_headers(auth_token, {"qr_id": qr_id})
+                    collected_sigs.append(seq_hdrs["X-Signer-Signature"])
+                    hits_before = len(xendit_get_paths)
+                    r_seq1 = await raw_client.post(endpoint, content=seq_bytes, headers=seq_hdrs)
+                    assert r_seq1.status_code == 200
+                    assert len(xendit_get_paths) == hits_before + 1
+
+                    r_seq2 = await raw_client.post(endpoint, content=seq_bytes, headers=seq_hdrs)
+                    assert r_seq2.status_code == 401
+                    assert r_seq2.json()["detail"] == "REPLAYED_SIGNER_NONCE"
+                    assert len(xendit_get_paths) == hits_before + 1  # 0 extra Xendit hits
+
+                # Concurrent Parallel Replay Test (10 parallel threads with identical nonce -> 1x 200, 9x 401)
+                conc_bytes, conc_hdrs = _sign_s2s_request_headers(auth_token, {"qr_id": qr_id})
+                collected_sigs.append(conc_hdrs["X-Signer-Signature"])
+
+                def _fire_once(_idx: int) -> Tuple[int, Any]:
+                    with httpx.Client(timeout=10.0) as sync_client:
+                        resp = sync_client.post(endpoint, content=conc_bytes, headers=conc_hdrs)
+                        return resp.status_code, resp.json().get("detail")
+
+                with ThreadPoolExecutor(max_workers=10) as pool:
+                    conc_results = list(pool.map(_fire_once, range(10)))
+
+                ok_count = sum(1 for code, _ in conc_results if code == 200)
+                replay_count = sum(1 for code, detail in conc_results if code == 401 and detail == "REPLAYED_SIGNER_NONCE")
+                assert ok_count == 1
+                assert replay_count == 9
+
+                # End-to-end API adapter -> isolated OS signer subprocess -> public-key-only verification
+                with patch.dict(
+                    os.environ,
+                    {
+                        "XENDIT_S2S_SIGNER_URL": signer_url,
+                        "XENDIT_S2S_SIGNER_AUTH_TOKEN": auth_token,
+                    },
+                    clear=False,
+                ):
+                    rec = await adapter.reconcile_dynamic_qris_by_reference(order_id, expected_amount=249000, qr_id=qr_id)
+
+                assert rec["found"] is True
+                assert rec["status"] == "PAID"
+                cap = TrustedSettlementVerificationBoundary.verify_authenticated_provider_reconciliation(
+                    provider="XENDIT",
+                    credential_profile_id="prof_xendit_sbx",
+                    expected_provider_account_id="biz_acct_001",
+                    retrieval_proof=rec["retrieval_proof"],
+                    authoritative_order_id=order_id,
+                    authoritative_canonical_tenant_id=str(uuid.uuid4()),
+                    authoritative_order_amount=249000,
+                    authoritative_sku_id="OB-BATCH1-249K",
+                    verified_at_utc="2026-12-07T00:00:00+00:00",
+                    expected_currency="IDR",
+                    expected_qr_id=qr_id,
+                    s2s_reconcile_public_key=pub_hex,
+                )
+                assert cap.proof_source == "VERIFIED_PG_S2S_RECONCILIATION_ADAPTER"
+                assert cap.verification_method == "XENDIT_AUTHENTICATED_API_RECONCILIATION"
+
+                # Log Redaction Assertion: auth_token, signatures, and signer secret must NEVER appear in logs
+                log_blob = caplog.text
+                assert auth_token not in log_blob
+                assert signer_secret_key not in log_blob
+                for sig_val in collected_sigs:
+                    assert sig_val not in log_blob
+            finally:
+                signer_proc.terminate()
+                try:
+                    signer_proc.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    signer_proc.kill()
+                    signer_proc.wait(timeout=5)
     finally:
         evil_server.shutdown()
         evil_server.server_close()

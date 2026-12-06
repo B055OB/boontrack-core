@@ -21,8 +21,10 @@ import base64
 import hashlib
 import hmac
 import json
+import logging
 import os
 import re
+import threading
 import time
 import urllib.parse
 from dataclasses import dataclass
@@ -37,9 +39,69 @@ from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 from app.core.security.provenance_authority import build_s2s_retrieval_proof_signing_bytes
 
+logger = logging.getLogger("XENDIT_S2S_SIGNER")
+
 SIGNER_RECONCILE_PATH = "/v1/reconcile/xendit/qr"
 _QR_ID_PATTERN = re.compile(r"^[A-Za-z0-9_-]{3,128}$")
+_NONCE_PATTERN = re.compile(r"^[A-Za-z0-9_-]{16,128}$")
 _MAX_CLOCK_SKEW_SECONDS = 60
+_MIN_NONCE_TTL_SECONDS = 180
+
+
+class NonceReplayStoreError(RuntimeError):
+    """Raised when the Redis nonce replay store is configured but unreachable (fail-closed)."""
+
+
+class AtomicNonceReplayGuard:
+    """Thread-safe / Redis-backed atomic single-use nonce replay guard."""
+
+    def __init__(self, redis_url: Optional[str] = None) -> None:
+        self._redis_url = (redis_url if redis_url is not None else os.getenv("REDIS_URL", "")).strip()
+        self._lock = threading.Lock()
+        self._entries: Dict[str, float] = {}
+        self._redis_client: Any = None
+
+    def _get_redis_client(self) -> Any:
+        if not self._redis_url:
+            return None
+        if self._redis_client is None:
+            import redis
+
+            self._redis_client = redis.Redis.from_url(
+                self._redis_url,
+                socket_connect_timeout=2.0,
+                socket_timeout=2.0,
+                decode_responses=True,
+            )
+        return self._redis_client
+
+    def consume_once(self, nonce: str, ttl_seconds: int = _MIN_NONCE_TTL_SECONDS) -> bool:
+        """Atomically consumes `nonce` for at least `_MIN_NONCE_TTL_SECONDS` (180s).
+        Returns True if first use, False if replayed. Fails closed on Redis outage.
+        """
+        clean_nonce = str(nonce or "").strip()
+        if not _NONCE_PATTERN.fullmatch(clean_nonce):
+            return False
+        effective_ttl = max(int(ttl_seconds), _MIN_NONCE_TTL_SECONDS)
+
+        if self._redis_url:
+            try:
+                client = self._get_redis_client()
+                acquired = client.set(f"signer:nonce:{clean_nonce}", "1", ex=effective_ttl, nx=True)
+                return bool(acquired)
+            except Exception as exc:
+                logger.error("[S2S_SIGNER] Redis nonce replay store unavailable (fail-closed): %s", type(exc).__name__)
+                raise NonceReplayStoreError("SIGNER_REPLAY_STORE_UNAVAILABLE") from exc
+
+        with self._lock:
+            now_mono = time.monotonic()
+            expired_keys = [k for k, exp in self._entries.items() if exp <= now_mono]
+            for k in expired_keys:
+                del self._entries[k]
+            if clean_nonce in self._entries:
+                return False
+            self._entries[clean_nonce] = now_mono + effective_ttl
+            return True
 
 
 @dataclass(frozen=True)
@@ -53,6 +115,7 @@ class SignerServiceConfig:
     private_key_file: Optional[str] = None
     signer_key_id: Optional[str] = None
     allow_local_test_url: Optional[bool] = None
+    redis_url: Optional[str] = None
 
 
 class ReconcileQRRequest(BaseModel):
@@ -135,6 +198,7 @@ def _verify_s2s_hmac_headers(
     path: str,
     canonical_body: str,
     expected_auth_token: str,
+    replay_guard: AtomicNonceReplayGuard,
 ) -> None:
     if not expected_auth_token:
         raise HTTPException(
@@ -147,19 +211,28 @@ def _verify_s2s_hmac_headers(
     sig = str(headers.get("x-signer-signature") or "").strip().lower()
 
     if not ts_raw or not nonce or not sig:
+        logger.warning("[S2S_SIGNER] Rejected request: missing S2S authentication headers")
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail="Missing required S2S authentication headers",
         )
+    if not _NONCE_PATTERN.fullmatch(nonce):
+        logger.warning("[S2S_SIGNER] Rejected request: invalid X-Signer-Nonce format")
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="INVALID_SIGNER_NONCE",
+        )
     try:
         ts_val = int(ts_raw)
     except ValueError as exc:
+        logger.warning("[S2S_SIGNER] Rejected request: non-integer X-Signer-Timestamp")
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail="Invalid X-Signer-Timestamp header",
         ) from exc
 
     if abs(int(time.time()) - ts_val) > _MAX_CLOCK_SKEW_SECONDS:
+        logger.warning("[S2S_SIGNER] Rejected request: expired X-Signer-Timestamp")
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail="Expired X-Signer-Timestamp",
@@ -173,9 +246,25 @@ def _verify_s2s_hmac_headers(
     ).hexdigest().lower()
 
     if not hmac.compare_digest(sig, expected_sig):
+        logger.warning("[S2S_SIGNER] Rejected request: invalid X-Signer-Signature")
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
             detail="Invalid X-Signer-Signature",
+        )
+
+    try:
+        accepted = replay_guard.consume_once(nonce, ttl_seconds=_MIN_NONCE_TTL_SECONDS)
+    except NonceReplayStoreError as store_err:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail=str(store_err),
+        ) from store_err
+
+    if not accepted:
+        logger.warning("[S2S_SIGNER] Rejected replayed X-Signer-Nonce")
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="REPLAYED_SIGNER_NONCE",
         )
 
 
@@ -285,6 +374,9 @@ def execute_and_sign_qr_lookup(
 def create_signer_app(config: Optional[SignerServiceConfig] = None) -> FastAPI:
     """Creates an isolated FastAPI/ASGI application for the Xendit S2S signer service."""
     signer_app = FastAPI(title="BoonTrack Xendit S2S Reconciliation Signer", docs_url=None, redoc_url=None)
+    replay_guard = AtomicNonceReplayGuard(
+        redis_url=(config.redis_url if config and config.redis_url is not None else None)
+    )
 
     @signer_app.post(SIGNER_RECONCILE_PATH)
     async def reconcile_xendit_qr(request: Request) -> Dict[str, Any]:
@@ -315,6 +407,7 @@ def create_signer_app(config: Optional[SignerServiceConfig] = None) -> FastAPI:
             path=SIGNER_RECONCILE_PATH,
             canonical_body=canonical_body,
             expected_auth_token=expected_auth_token,
+            replay_guard=replay_guard,
         )
 
         try:
