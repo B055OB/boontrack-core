@@ -18,7 +18,7 @@ import logging
 from typing import Dict, Any, Optional, List
 import httpx
 
-from app.core.security.provenance_authority import AuthenticatedProviderRetrievalProof
+from app.core.security.provenance_authority import mint_authenticated_provider_retrieval_proof
 from app.services.payment.base import (
     PaymentAdapter,
     PaymentConfigurationError,
@@ -362,15 +362,24 @@ class XenditAdapter(PaymentAdapter):
                 )
             parsed_amount = int(parsed_decimal)
 
-        raw_status = str(matched.get("status") or "ACTIVE").strip().upper()
-        if raw_status in _PAID_STATUSES:
+        raw_status = str(matched.get("status") or "").strip().upper()
+        if raw_status in ("ACTIVE",):
+            norm_status = "ACTIVE"
+        elif raw_status in ("PAID", "SETTLED", "COMPLETED"):
             norm_status = "PAID"
         elif raw_status in ("INACTIVE", "EXPIRED"):
             norm_status = "EXPIRED"
         elif raw_status in ("CANCELLED", "CANCELED", "FAILED"):
             norm_status = "CANCELLED"
         else:
-            norm_status = "ACTIVE"
+            return {
+                "found": False,
+                "inconclusive_status": True,
+                "status": "INCONCLUSIVE",
+                "error": f"UNSUPPORTED_PROVIDER_STATUS:{raw_status or 'MISSING'}",
+                "reference_id": clean_ref,
+                "qr_id": clean_qr_id,
+            }
 
         qr_string = str(matched.get("qr_string") or "").strip()
         encoded_qr = urllib.parse.quote(qr_string) if qr_string else ""
@@ -381,7 +390,7 @@ class XenditAdapter(PaymentAdapter):
         )
         exp = str(matched.get("expires_at") or matched.get("expired_at") or "")
         resolved_qr_id = str(matched.get("id") or matched.get("qr_id") or clean_qr_id)
-        retrieval_proof = AuthenticatedProviderRetrievalProof(
+        retrieval_proof = mint_authenticated_provider_retrieval_proof(
             provider="XENDIT",
             adapter_origin="XenditAdapter.reconcile_dynamic_qris_by_reference",
             request_method="GET",

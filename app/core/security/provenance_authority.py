@@ -34,7 +34,8 @@ TRUST BOUNDARY & THREAT MODEL DISCLOSURE:
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+import copy
+from dataclasses import InitVar, dataclass, field
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal
 import hashlib
@@ -43,6 +44,9 @@ import json
 import logging
 import math
 import os
+import secrets
+import sys
+from types import MappingProxyType
 
 logger = logging.getLogger("PROVENANCE_AUTHORITY")
 from typing import Any, Callable, Dict, FrozenSet, List, Mapping, Optional, Sequence, Tuple
@@ -327,9 +331,57 @@ def _compute_capability_seal(fields_without_key: Mapping[str, Any], proof_source
     return hashlib.sha256(canonicalize_rfc8785(payload)).hexdigest()
 
 
+_S2S_RETRIEVAL_PROOF_MINT_CAPABILITY = object()
+_S2S_RETRIEVAL_PROOF_HMAC_KEY = secrets.token_bytes(32)
+
+
+def _freeze_mapping_deep(value: Any) -> Any:
+    if isinstance(value, Mapping):
+        return MappingProxyType({str(k): _freeze_mapping_deep(v) for k, v in value.items()})
+    if isinstance(value, list):
+        return tuple(_freeze_mapping_deep(item) for item in value)
+    if isinstance(value, tuple):
+        return tuple(_freeze_mapping_deep(item) for item in value)
+    return copy.deepcopy(value)
+
+
+def _unfreeze_mapping_deep(value: Any) -> Any:
+    if isinstance(value, Mapping):
+        return {str(k): _unfreeze_mapping_deep(v) for k, v in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_unfreeze_mapping_deep(item) for item in value]
+    return value
+
+
+def _compute_s2s_retrieval_proof_seal(
+    *,
+    provider: str,
+    adapter_origin: str,
+    request_method: str,
+    request_path: str,
+    api_version: str,
+    http_status: int,
+    qr_id: str,
+    raw_payload: Mapping[str, Any],
+) -> str:
+    canonical_bytes = canonicalize_rfc8785(
+        {
+            "provider": provider,
+            "adapter_origin": adapter_origin,
+            "request_method": request_method,
+            "request_path": request_path,
+            "api_version": api_version,
+            "http_status": http_status,
+            "qr_id": qr_id,
+            "raw_payload": _unfreeze_mapping_deep(raw_payload),
+        }
+    )
+    return hmac.new(_S2S_RETRIEVAL_PROOF_HMAC_KEY, canonical_bytes, hashlib.sha256).hexdigest()
+
+
 @dataclass(frozen=True)
 class AuthenticatedProviderRetrievalProof:
-    """Structured evidence produced exclusively by an authenticated S2S provider GET adapter."""
+    """Structured, sealed evidence produced exclusively by an authenticated S2S provider GET adapter."""
 
     provider: str
     adapter_origin: str
@@ -339,6 +391,70 @@ class AuthenticatedProviderRetrievalProof:
     http_status: int
     qr_id: str
     raw_payload: Mapping[str, Any]
+    _mint_capability: InitVar[Optional[object]] = None
+    _integrity_seal: str = field(default="", repr=False, compare=False)
+
+    def __post_init__(self, _mint_capability: Optional[object] = None) -> None:
+        if _mint_capability is not _S2S_RETRIEVAL_PROOF_MINT_CAPABILITY:
+            raise PermissionError("DIRECT_PROOF_CONSTRUCTION_FORBIDDEN")
+        if not isinstance(self.raw_payload, Mapping):
+            raise TypeError("raw_payload must be a Mapping")
+        frozen_payload = _freeze_mapping_deep(dict(self.raw_payload))
+        object.__setattr__(self, "raw_payload", frozen_payload)
+        expected_seal = _compute_s2s_retrieval_proof_seal(
+            provider=self.provider,
+            adapter_origin=self.adapter_origin,
+            request_method=self.request_method,
+            request_path=self.request_path,
+            api_version=self.api_version,
+            http_status=self.http_status,
+            qr_id=self.qr_id,
+            raw_payload=self.raw_payload,
+        )
+        if not self._integrity_seal or not hmac.compare_digest(self._integrity_seal, expected_seal):
+            raise PermissionError("INVALID_S2S_RETRIEVAL_PROOF_SEAL")
+
+
+def mint_authenticated_provider_retrieval_proof(
+    *,
+    provider: str,
+    adapter_origin: str,
+    request_method: str,
+    request_path: str,
+    api_version: str,
+    http_status: int,
+    qr_id: str,
+    raw_payload: Mapping[str, Any],
+) -> AuthenticatedProviderRetrievalProof:
+    """Internal minter restricted exclusively to `app.services.payment.gateway_xendit`."""
+    caller_module = sys._getframe(1).f_globals.get("__name__")
+    if caller_module != "app.services.payment.gateway_xendit":
+        raise PermissionError("UNAUTHORIZED_S2S_PROOF_MINTER")
+    if not isinstance(raw_payload, Mapping):
+        raise TypeError("raw_payload must be a Mapping")
+    payload_copy = copy.deepcopy(dict(raw_payload))
+    seal = _compute_s2s_retrieval_proof_seal(
+        provider=provider,
+        adapter_origin=adapter_origin,
+        request_method=request_method,
+        request_path=request_path,
+        api_version=api_version,
+        http_status=http_status,
+        qr_id=qr_id,
+        raw_payload=payload_copy,
+    )
+    return AuthenticatedProviderRetrievalProof(
+        provider=provider,
+        adapter_origin=adapter_origin,
+        request_method=request_method,
+        request_path=request_path,
+        api_version=api_version,
+        http_status=http_status,
+        qr_id=qr_id,
+        raw_payload=payload_copy,
+        _mint_capability=_S2S_RETRIEVAL_PROOF_MINT_CAPABILITY,
+        _integrity_seal=seal,
+    )
 
 
 @dataclass(frozen=True)
@@ -872,6 +988,25 @@ class TrustedSettlementVerificationBoundary:
         ):
             raise SettlementProvenanceError(
                 "AuthenticatedProviderRetrievalProof failed S2S retrieval metadata validation.",
+                error_code="UNTRUSTED_S2S_RETRIEVAL_PROOF",
+                http_status=403,
+            )
+
+        expected_seal = _compute_s2s_retrieval_proof_seal(
+            provider=retrieval_proof.provider,
+            adapter_origin=retrieval_proof.adapter_origin,
+            request_method=retrieval_proof.request_method,
+            request_path=retrieval_proof.request_path,
+            api_version=retrieval_proof.api_version,
+            http_status=retrieval_proof.http_status,
+            qr_id=retrieval_proof.qr_id,
+            raw_payload=retrieval_proof.raw_payload,
+        )
+        if not retrieval_proof._integrity_seal or not hmac.compare_digest(
+            retrieval_proof._integrity_seal, expected_seal
+        ):
+            raise SettlementProvenanceError(
+                "AuthenticatedProviderRetrievalProof HMAC integrity seal verification failed.",
                 error_code="UNTRUSTED_S2S_RETRIEVAL_PROOF",
                 http_status=403,
             )
