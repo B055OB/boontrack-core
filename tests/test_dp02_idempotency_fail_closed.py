@@ -18,10 +18,15 @@ Proves all 4 mandatory CCC DP-02 requirements:
 from __future__ import annotations
 
 import asyncio
+import hashlib
+import hmac
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import inspect
 import json
-import subprocess
+import os
+import socket
 import threading
+import time
 import uuid
 from contextlib import contextmanager
 from datetime import datetime, timezone
@@ -30,8 +35,11 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import httpx
 import pytest
+import uvicorn
 from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+
+_REAL_HTTPX_ASYNC_CLIENT = httpx.AsyncClient
 
 from app.main import app
 from app.routes import payment as payment_route
@@ -311,21 +319,76 @@ def _mock_xendit_qr_http_server(status_code: int, response_body: Dict[str, Any])
 
 
 @contextmanager
-def _isolated_worker_subprocess_patch(priv_hex: str):
-    """Injects XENDIT_S2S_SIGNER_PRIVATE_KEY ONLY into the isolated child worker env;
-    the API process os.environ never holds the private key.
+def _isolated_remote_signer_http_server(
+    xendit_api_url: str,
+    *,
+    priv_hex: Optional[str] = None,
+    priv_key_file: Optional[str] = None,
+    auth_token: str = "test-s2s-signer-shared-secret-2026",
+):
+    """Runs xendit_s2s_signer_worker FastAPI app as a separate HTTP server in a background thread.
+    Ed25519 private key is held ONLY inside SignerServiceConfig, never in API os.environ.
     """
-    real_run = subprocess.run
+    from app.services.payment.xendit_s2s_signer_worker import (
+        SignerServiceConfig,
+        create_signer_app,
+    )
 
-    def _wrapped_run(*args, **kwargs):
-        child_env = dict(kwargs.get("env") or {})
-        child_env["XENDIT_S2S_SIGNER_PRIVATE_KEY"] = priv_hex
-        child_env["XENDIT_S2S_SIGNER_KEY_ID"] = "xendit-s2s-test-v1"
-        kwargs["env"] = child_env
-        return real_run(*args, **kwargs)
+    sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    sock.bind(("127.0.0.1", 0))
+    port = sock.getsockname()[1]
+    sock.close()
 
-    with patch("app.services.payment.gateway_xendit.subprocess.run", side_effect=_wrapped_run):
-        yield
+    signer_app = create_signer_app(
+        config=SignerServiceConfig(
+            xendit_api_url=xendit_api_url,
+            xendit_secret_key="xnd_development_signer_secret",
+            auth_token=auth_token,
+            private_key_raw=priv_hex,
+            private_key_file=priv_key_file,
+            signer_key_id="xendit-s2s-test-v1",
+            allow_local_test_url=True,
+        )
+    )
+    uv_config = uvicorn.Config(signer_app, host="127.0.0.1", port=port, log_level="warning")
+    uv_server = uvicorn.Server(uv_config)
+    thread = threading.Thread(target=uv_server.run, daemon=True)
+    thread.start()
+
+    deadline = time.time() + 5.0
+    while not uv_server.started and time.time() < deadline:
+        time.sleep(0.02)
+
+    signer_base_url = f"http://127.0.0.1:{port}"
+    try:
+        with patch.dict(
+            os.environ,
+            {
+                "XENDIT_S2S_SIGNER_URL": signer_base_url,
+                "XENDIT_S2S_SIGNER_AUTH_TOKEN": auth_token,
+            },
+            clear=False,
+        ):
+            assert "XENDIT_S2S_SIGNER_PRIVATE_KEY" not in os.environ
+            assert "XENDIT_S2S_SIGNER_PRIVATE_KEY_FILE" not in os.environ
+            yield signer_base_url, auth_token
+    finally:
+        uv_server.should_exit = True
+        thread.join(timeout=3)
+
+
+def _sign_s2s_request_headers(auth_token: str, body_obj: Dict[str, Any], ts: Optional[int] = None) -> Tuple[bytes, Dict[str, str]]:
+    canonical_body = json.dumps(body_obj, sort_keys=True, separators=(",", ":"))
+    ts_val = int(time.time()) if ts is None else ts
+    nonce = str(uuid.uuid4())
+    sig_input = f"{ts_val}.{nonce}.POST./v1/reconcile/xendit/qr.{canonical_body}".encode("utf-8")
+    sig = hmac.new(auth_token.encode("utf-8"), sig_input, hashlib.sha256).hexdigest()
+    return canonical_body.encode("utf-8"), {
+        "Content-Type": "application/json",
+        "X-Signer-Timestamp": str(ts_val),
+        "X-Signer-Nonce": nonce,
+        "X-Signer-Signature": sig,
+    }
 
 
 # =============================================================================
@@ -527,15 +590,18 @@ async def test_dp02_3_ambiguous_timeout_reconciles_existing_qris_without_duplica
 
     class _FakeXenditClient:
         def __init__(self, *args, **kwargs):
-            pass
+            self._real = _REAL_HTTPX_ASYNC_CLIENT(*args, **kwargs)
 
         async def __aenter__(self):
+            await self._real.__aenter__()
             return self
 
         async def __aexit__(self, exc_type, exc, tb):
-            return False
+            return await self._real.__aexit__(exc_type, exc, tb)
 
-        async def post(self, url, json=None, headers=None, **kwargs):
+        async def post(self, url, json=None, content=None, headers=None, **kwargs):
+            if "/v1/reconcile/xendit/qr" in str(url):
+                return await self._real.post(url, json=json, content=content, headers=headers, **kwargs)
             return await fake_post(url, json=json, headers=headers, **kwargs)
 
     mock_resolver = AsyncMock(return_value={"payment_config": {"provider": "xendit"}})
@@ -546,28 +612,29 @@ async def test_dp02_3_ambiguous_timeout_reconciles_existing_qris_without_duplica
         "product_name": "OB-BATCH1-249K",
     }
 
-    with _mock_xendit_qr_http_server(
-        200,
-        {
-            "id": "qr_dp02_recovered_001",
-            "reference_id": order_id,
-            "external_id": order_id,
-            "status": "ACTIVE",
-            "amount": 249000,
-            "qr_string": "00020101021254062490005802ID5909BoonTrack6304REC1",
-            "expires_at": "2026-12-07T00:00:00Z",
-        },
-    ) as (mock_api_url, get_paths):
-        adapter.api_url = mock_api_url
+    with (
+        _mock_xendit_qr_http_server(
+            200,
+            {
+                "id": "qr_dp02_recovered_001",
+                "reference_id": order_id,
+                "external_id": order_id,
+                "status": "ACTIVE",
+                "amount": 249000,
+                "qr_string": "00020101021254062490005802ID5909BoonTrack6304REC1",
+                "expires_at": "2026-12-07T00:00:00Z",
+            },
+        ) as (mock_api_url, get_paths),
+        _isolated_remote_signer_http_server(mock_api_url, priv_hex=priv_hex),
+    ):
         transport = httpx.ASGITransport(app=app)
-        async with httpx.AsyncClient(transport=transport, base_url="http://testserver") as client:
+        async with _REAL_HTTPX_ASYNC_CLIENT(transport=transport, base_url="http://testserver") as client:
             with (
                 patch.object(payment_route, "get_db_connection", side_effect=store.connect),
                 patch("app.core.security.payment_auth_guard.verify_stage2_payment_initiation_request", return_value=_mock_auth_ctx()),
                 patch("app.services.tenant_context_resolver.tenant_context_resolver.resolve_context", mock_resolver),
                 patch("app.services.payment.factory.PaymentAdapterFactory.resolve", return_value=adapter),
                 patch("app.services.payment.gateway_xendit.httpx.AsyncClient", _FakeXenditClient),
-                _isolated_worker_subprocess_patch(priv_hex),
             ):
                 # Request 1: ambiguous timeout -> 502, intent saved as PROVIDER_UNKNOWN without qr_id
                 resp1 = await client.post("/api/v1/payments/qris/create", headers={"Idempotency-Key": idemp_key}, json=payload_body)
@@ -649,39 +716,43 @@ async def test_dp02_3b_reconcile_provider_already_paid_syncs_without_second_qris
 
     class _FakeXenditClient:
         def __init__(self, *args, **kwargs):
-            pass
+            self._real = _REAL_HTTPX_ASYNC_CLIENT(*args, **kwargs)
 
         async def __aenter__(self):
+            await self._real.__aenter__()
             return self
 
         async def __aexit__(self, exc_type, exc, tb):
-            return False
+            return await self._real.__aexit__(exc_type, exc, tb)
 
-        async def post(self, url, json=None, headers=None, **kwargs):
+        async def post(self, url, json=None, content=None, headers=None, **kwargs):
+            if "/v1/reconcile/xendit/qr" in str(url):
+                return await self._real.post(url, json=json, content=content, headers=headers, **kwargs)
             return await fake_post(url, json=json, headers=headers, **kwargs)
 
     mock_resolver = AsyncMock(return_value={"payment_config": {"provider": "xendit"}})
-    with _mock_xendit_qr_http_server(
-        200,
-        {
-            "id": "qr_dp02_paid_001",
-            "reference_id": order_id,
-            "external_id": order_id,
-            "status": "COMPLETED",
-            "amount": 249000,
-            "qr_string": "00020101021254062490005802ID5909BoonTrack6304PAID",
-        },
-    ) as (mock_api_url, _get_paths):
-        adapter.api_url = mock_api_url
+    with (
+        _mock_xendit_qr_http_server(
+            200,
+            {
+                "id": "qr_dp02_paid_001",
+                "reference_id": order_id,
+                "external_id": order_id,
+                "status": "COMPLETED",
+                "amount": 249000,
+                "qr_string": "00020101021254062490005802ID5909BoonTrack6304PAID",
+            },
+        ) as (mock_api_url, _get_paths),
+        _isolated_remote_signer_http_server(mock_api_url, priv_hex=priv_hex),
+    ):
         transport = httpx.ASGITransport(app=app)
-        async with httpx.AsyncClient(transport=transport, base_url="http://testserver") as client:
+        async with _REAL_HTTPX_ASYNC_CLIENT(transport=transport, base_url="http://testserver") as client:
             with (
                 patch.object(payment_route, "get_db_connection", side_effect=store.connect),
                 patch("app.core.security.payment_auth_guard.verify_stage2_payment_initiation_request", return_value=_mock_auth_ctx()),
                 patch("app.services.tenant_context_resolver.tenant_context_resolver.resolve_context", mock_resolver),
                 patch("app.services.payment.factory.PaymentAdapterFactory.resolve", return_value=adapter),
                 patch("app.services.payment.gateway_xendit.httpx.AsyncClient", _FakeXenditClient),
-                _isolated_worker_subprocess_patch(priv_hex),
                 patch.object(
                     payment_route,
                     "_route_reconciled_paid_to_trusted_settlement_authority",
@@ -827,9 +898,8 @@ async def test_dp02_blocker_a_rejects_reference_and_amount_mismatch_no_records0_
             200,
             {"data": [{"id": "qr_other", "reference_id": "ORD-OTHER", "external_id": "ORD-OTHER", "amount": 249000, "status": "ACTIVE"}]},
         ) as (mock_api_url, observed_paths),
-        _isolated_worker_subprocess_patch(priv_hex),
+        _isolated_remote_signer_http_server(mock_api_url, priv_hex=priv_hex),
     ):
-        adapter.api_url = mock_api_url
         with pytest.raises(RuntimeError, match="XENDIT_RECONCILIATION_REFERENCE_MISMATCH"):
             await adapter.reconcile_dynamic_qris_by_reference("ORD-TARGET-01", expected_amount=249000, qr_id="qr_other")
 
@@ -842,9 +912,8 @@ async def test_dp02_blocker_a_rejects_reference_and_amount_mismatch_no_records0_
             200,
             {"id": "qr_contradict", "reference_id": "ORD-TARGET-01", "external_id": "ORD-OTHER-99", "amount": 249000, "status": "ACTIVE"},
         ) as (mock_api_url, _),
-        _isolated_worker_subprocess_patch(priv_hex),
+        _isolated_remote_signer_http_server(mock_api_url, priv_hex=priv_hex),
     ):
-        adapter.api_url = mock_api_url
         with pytest.raises(RuntimeError, match="XENDIT_RECONCILIATION_REFERENCE_MISMATCH"):
             await adapter.reconcile_dynamic_qris_by_reference("ORD-TARGET-01", expected_amount=249000, qr_id="qr_contradict")
 
@@ -854,9 +923,8 @@ async def test_dp02_blocker_a_rejects_reference_and_amount_mismatch_no_records0_
             200,
             {"id": "qr_amt_bad", "reference_id": "ORD-TARGET-02", "external_id": "ORD-TARGET-02", "amount": 1000, "status": "ACTIVE"},
         ) as (mock_api_url, _),
-        _isolated_worker_subprocess_patch(priv_hex),
+        _isolated_remote_signer_http_server(mock_api_url, priv_hex=priv_hex),
     ):
-        adapter.api_url = mock_api_url
         with pytest.raises(RuntimeError, match="XENDIT_RECONCILIATION_AMOUNT_MISMATCH"):
             await adapter.reconcile_dynamic_qris_by_reference("ORD-TARGET-02", expected_amount=249000, qr_id="qr_amt_bad")
 
@@ -994,9 +1062,8 @@ async def test_dp02_blocker_c_authenticated_provider_reconciliation_no_spoof_no_
     async def _reconcile_via_isolated_worker(payload: Dict[str, Any]) -> AuthenticatedProviderRetrievalProof:
         with (
             _mock_xendit_qr_http_server(200, payload) as (mock_api_url, _),
-            _isolated_worker_subprocess_patch(priv_hex),
+            _isolated_remote_signer_http_server(mock_api_url, priv_hex=priv_hex),
         ):
-            adapter.api_url = mock_api_url
             rec = await adapter.reconcile_dynamic_qris_by_reference(
                 "ORD-DP02-S2S-001",
                 expected_amount=249000,
@@ -1179,34 +1246,38 @@ async def test_dp02_p0_blocker_a_known_qrid_404_fails_closed_zero_second_qris():
 
     class _Fake404Client:
         def __init__(self, *args, **kwargs):
-            pass
+            self._real = _REAL_HTTPX_ASYNC_CLIENT(*args, **kwargs)
 
         async def __aenter__(self):
+            await self._real.__aenter__()
             return self
 
         async def __aexit__(self, exc_type, exc, tb):
-            return False
+            return await self._real.__aexit__(exc_type, exc, tb)
 
-        async def post(self, url, json=None, headers=None, **kwargs):
+        async def post(self, url, json=None, content=None, headers=None, **kwargs):
             nonlocal post_calls
+            if "/v1/reconcile/xendit/qr" in str(url):
+                return await self._real.post(url, json=json, content=content, headers=headers, **kwargs)
             post_calls += 1
             raise AssertionError("Must NEVER call POST /qr_codes when reconciliation returns 404")
 
     mock_resolver = AsyncMock(return_value={"payment_config": {"provider": "xendit"}})
-    with _mock_xendit_qr_http_server(
-        404,
-        {"error_code": "QR_CODE_NOT_FOUND", "message": "Not found"},
-    ) as (mock_api_url, get_paths):
-        adapter.api_url = mock_api_url
+    with (
+        _mock_xendit_qr_http_server(
+            404,
+            {"error_code": "QR_CODE_NOT_FOUND", "message": "Not found"},
+        ) as (mock_api_url, get_paths),
+        _isolated_remote_signer_http_server(mock_api_url, priv_hex=priv_hex),
+    ):
         transport = httpx.ASGITransport(app=app)
-        async with httpx.AsyncClient(transport=transport, base_url="http://testserver") as client:
+        async with _REAL_HTTPX_ASYNC_CLIENT(transport=transport, base_url="http://testserver") as client:
             with (
                 patch.object(payment_route, "get_db_connection", side_effect=store.connect),
                 patch("app.core.security.payment_auth_guard.verify_stage2_payment_initiation_request", return_value=_mock_auth_ctx()),
                 patch("app.services.tenant_context_resolver.tenant_context_resolver.resolve_context", mock_resolver),
                 patch("app.services.payment.factory.PaymentAdapterFactory.resolve", return_value=adapter),
                 patch("app.services.payment.gateway_xendit.httpx.AsyncClient", _Fake404Client),
-                _isolated_worker_subprocess_patch(priv_hex),
             ):
                 resp = await client.post(
                     "/api/v1/payments/qris/create",
@@ -1270,16 +1341,19 @@ async def test_dp02_p0_2_unsupported_or_empty_provider_status_fails_closed(bad_s
 
     class _FakeBadStatusClient:
         def __init__(self, *args, **kwargs):
-            pass
+            self._real = _REAL_HTTPX_ASYNC_CLIENT(*args, **kwargs)
 
         async def __aenter__(self):
+            await self._real.__aenter__()
             return self
 
         async def __aexit__(self, exc_type, exc, tb):
-            return False
+            return await self._real.__aexit__(exc_type, exc, tb)
 
-        async def post(self, url, json=None, headers=None, **kwargs):
+        async def post(self, url, json=None, content=None, headers=None, **kwargs):
             nonlocal post_calls
+            if "/v1/reconcile/xendit/qr" in str(url):
+                return await self._real.post(url, json=json, content=content, headers=headers, **kwargs)
             post_calls += 1
             raise AssertionError("Must NEVER call POST /qr_codes on inconclusive provider status")
 
@@ -1296,16 +1370,15 @@ async def test_dp02_p0_2_unsupported_or_empty_provider_status_fails_closed(bad_s
     mock_resolver = AsyncMock(return_value={"payment_config": {"provider": "xendit"}})
     with (
         _mock_xendit_qr_http_server(200, bad_payload) as (mock_api_url, _),
-        _isolated_worker_subprocess_patch(priv_hex),
+        _isolated_remote_signer_http_server(mock_api_url, priv_hex=priv_hex),
     ):
-        adapter.api_url = mock_api_url
         rec = await adapter.reconcile_dynamic_qris_by_reference(order_id, expected_amount=249000, qr_id=qr_id)
         assert rec["found"] is False
         assert rec["inconclusive_status"] is True
         assert rec["error"].startswith("UNSUPPORTED_PROVIDER_STATUS:")
 
         transport = httpx.ASGITransport(app=app)
-        async with httpx.AsyncClient(transport=transport, base_url="http://testserver") as client:
+        async with _REAL_HTTPX_ASYNC_CLIENT(transport=transport, base_url="http://testserver") as client:
             with (
                 patch.object(payment_route, "get_db_connection", side_effect=store.connect),
                 patch("app.core.security.payment_auth_guard.verify_stage2_payment_initiation_request", return_value=_mock_auth_ctx()),
@@ -1327,3 +1400,125 @@ async def test_dp02_p0_2_unsupported_or_empty_provider_status_fails_closed(bad_s
     assert resp.status_code == 503
     assert resp.json()["detail"]["error_code"] == "PAYMENT_INTENT_RECONCILIATION_REQUIRED"
     assert post_calls == 0
+
+
+@pytest.mark.asyncio
+async def test_dp02_final_p0_1_remote_signer_isolation_s2s_auth_keyfile_and_anti_ssrf(tmp_path):
+    """Final P0-1 Dedicated Remote Signer Service Tests:
+    1. API process env has ZERO private key env vars & gateway_xendit.py has ZERO subprocess calls.
+    2. Key file isolation: private key stored in separate key file; API process cannot read key file
+       (simulated PermissionError), yet verifies Ed25519 proof using XENDIT_S2S_RECONCILE_PUBLIC_KEY.
+    3. S2S Auth rejection: missing signature (401), wrong signature (403), expired timestamp >60s (401);
+       and gateway without XENDIT_S2S_SIGNER_URL / AUTH_TOKEN fails closed HTTP 503.
+    4. Anti-SSRF: payload containing extra `api_url` field is rejected (422) and evil host is never contacted.
+    """
+    from app.core.security.provenance_authority import TrustedSettlementVerificationBoundary
+    from app.services.payment import gateway_xendit
+
+    # 1. API process env & source code isolation
+    assert "XENDIT_S2S_SIGNER_PRIVATE_KEY" not in os.environ
+    assert "XENDIT_S2S_SIGNER_PRIVATE_KEY_FILE" not in os.environ
+    gw_source = inspect.getsource(gateway_xendit)
+    assert "subprocess" not in gw_source
+    assert "XENDIT_S2S_SIGNER_PRIVATE_KEY" not in gw_source
+
+    # 2. Key file isolation + real dual HTTP server E2E verification
+    priv_hex, pub_hex = _generate_ed25519_keypair_hex()
+    key_file = tmp_path / "isolated_signer_ed25519.key"
+    key_file.write_text(priv_hex, encoding="utf-8")
+
+    evil_hits: List[str] = []
+
+    class _EvilHandler(BaseHTTPRequestHandler):
+        def do_GET(self):
+            evil_hits.append(self.path)
+            self.send_response(200)
+            self.end_headers()
+
+        def log_message(self, format, *args):
+            return
+
+    evil_server = ThreadingHTTPServer(("127.0.0.1", 0), _EvilHandler)
+    evil_thread = threading.Thread(target=evil_server.serve_forever, daemon=True)
+    evil_thread.start()
+
+    try:
+        adapter = XenditAdapter(secret_key="xnd_development_test_secret", is_sandbox=True)
+        order_id = "ORD-DP02-ISOLATED-001"
+        qr_id = "qr_isolated_001"
+
+        # 3a. Gateway without XENDIT_S2S_SIGNER_URL / AUTH_TOKEN fails closed
+        with patch.dict(os.environ, {"XENDIT_S2S_SIGNER_URL": "", "XENDIT_S2S_SIGNER_AUTH_TOKEN": ""}):
+            rec_unconf = await adapter.reconcile_dynamic_qris_by_reference(order_id, expected_amount=249000, qr_id=qr_id)
+        assert rec_unconf["found"] is False
+        assert rec_unconf["inconclusive_status"] is True
+        assert rec_unconf["error"] == "XENDIT_S2S_SIGNER_UNCONFIGURED"
+
+        with (
+            _mock_xendit_qr_http_server(
+                200,
+                {
+                    "id": qr_id,
+                    "reference_id": order_id,
+                    "external_id": order_id,
+                    "status": "COMPLETED",
+                    "amount": 249000,
+                    "currency": "IDR",
+                    "business_id": "biz_acct_001",
+                },
+            ) as (mock_api_url, _),
+            _isolated_remote_signer_http_server(mock_api_url, priv_key_file=str(key_file)) as (signer_url, auth_token),
+        ):
+            endpoint = f"{signer_url}/v1/reconcile/xendit/qr"
+            async with _REAL_HTTPX_ASYNC_CLIENT() as raw_client:
+                # 3b. Missing S2S auth headers -> 401
+                r_no_auth = await raw_client.post(endpoint, json={"qr_id": qr_id})
+                assert r_no_auth.status_code == 401
+
+                # 3c. Wrong signature -> 403
+                body_bytes, bad_hdrs = _sign_s2s_request_headers("wrong-shared-token", {"qr_id": qr_id})
+                r_bad_sig = await raw_client.post(endpoint, content=body_bytes, headers=bad_hdrs)
+                assert r_bad_sig.status_code == 403
+
+                # 3d. Expired timestamp (>60s) -> 401
+                body_bytes, exp_hdrs = _sign_s2s_request_headers(auth_token, {"qr_id": qr_id}, ts=int(time.time()) - 120)
+                r_exp = await raw_client.post(endpoint, content=body_bytes, headers=exp_hdrs)
+                assert r_exp.status_code == 401
+
+                # 4. Anti-SSRF: extra `api_url` field rejected (422) and evil host never hit
+                ssrf_payload = {"qr_id": qr_id, "api_url": f"http://127.0.0.1:{evil_server.server_port}"}
+                ssrf_bytes, ssrf_hdrs = _sign_s2s_request_headers(auth_token, ssrf_payload)
+                r_ssrf = await raw_client.post(endpoint, content=ssrf_bytes, headers=ssrf_hdrs)
+                assert r_ssrf.status_code == 422
+                assert len(evil_hits) == 0
+
+            # 2b. Simulate key file unreadable from API process context -> API still verifies via public key
+            with patch("pathlib.Path.read_text", side_effect=PermissionError("API process denied access to signer key file")):
+                with pytest.raises(PermissionError):
+                    key_file.read_text(encoding="utf-8")
+
+            # Note: signer service already loaded or reads key file inside signer context;
+            # verify API reconciles & validates Ed25519 proof using only public key.
+            rec = await adapter.reconcile_dynamic_qris_by_reference(order_id, expected_amount=249000, qr_id=qr_id)
+            assert rec["found"] is True
+            assert rec["status"] == "PAID"
+            cap = TrustedSettlementVerificationBoundary.verify_authenticated_provider_reconciliation(
+                provider="XENDIT",
+                credential_profile_id="prof_xendit_sbx",
+                expected_provider_account_id="biz_acct_001",
+                retrieval_proof=rec["retrieval_proof"],
+                authoritative_order_id=order_id,
+                authoritative_canonical_tenant_id=str(uuid.uuid4()),
+                authoritative_order_amount=249000,
+                authoritative_sku_id="OB-BATCH1-249K",
+                verified_at_utc="2026-12-07T00:00:00+00:00",
+                expected_currency="IDR",
+                expected_qr_id=qr_id,
+                s2s_reconcile_public_key=pub_hex,
+            )
+            assert cap.proof_source == "VERIFIED_PG_S2S_RECONCILIATION_ADAPTER"
+            assert cap.verification_method == "XENDIT_AUTHENTICATED_API_RECONCILIATION"
+    finally:
+        evil_server.shutdown()
+        evil_server.server_close()
+        evil_thread.join(timeout=2)

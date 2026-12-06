@@ -1,43 +1,113 @@
 """app/services/payment/xendit_s2s_signer_worker.py
-Process-isolated Ed25519 S2S Reconciliation Signer Worker.
+Dedicated Remote HTTP/ASGI Ed25519 S2S Reconciliation Signer Service.
 
-Runs in a separate OS process (`python -m app.services.payment.xendit_s2s_signer_worker`)
-so the API process NEVER holds `XENDIT_S2S_SIGNER_PRIVATE_KEY` in memory.
+Designed to run in a separate container/service (e.g. Railway private service via
+`uvicorn app.services.payment.xendit_s2s_signer_worker:app`) so the API process
+NEVER holds `XENDIT_S2S_SIGNER_PRIVATE_KEY` or `XENDIT_S2S_SIGNER_PRIVATE_KEY_FILE`.
 
-Responsibilities:
-1. Load `XENDIT_S2S_SIGNER_PRIVATE_KEY` (or `XENDIT_S2S_SIGNER_PRIVATE_KEY_FILE`) inside
-   this isolated worker process only.
-2. Execute authenticated `GET /qr_codes/{qr_id}` (`api-version: 2022-07-31`) directly against
-   Xendit using `XENDIT_SECRET_KEY`.
-3. On HTTP 200, sign the canonical RFC 8785 retrieval metadata + raw provider payload with
-   Ed25519 and emit the signed proof JSON on stdout.
+Security Invariants:
+1. Mandatory S2S HMAC-SHA256 + timestamp (+-60s) + nonce authentication using
+   `XENDIT_S2S_SIGNER_AUTH_TOKEN` before touching Xendit or the Ed25519 private key.
+2. Strict request schema (`{"qr_id": "..."}` only, `extra="forbid"`, regex-validated
+   `qr_id`) — rejects `api_url`, `url`, `secret_key`, or any extra fields (Anti-SSRF).
+3. Exclusive internal Xendit configuration (`XENDIT_API_URL`, `XENDIT_SECRET_KEY`,
+   `XENDIT_S2S_SIGNER_PRIVATE_KEY` / `_FILE`) validated against `https://api.xendit.co`
+   (or loopback `127.0.0.1`/`localhost` only when `XENDIT_S2S_SIGNER_ALLOW_LOCAL_TEST_URL=1`).
 """
 
 from __future__ import annotations
 
 import base64
+import hashlib
+import hmac
 import json
 import os
-import sys
+import re
+import time
 import urllib.parse
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Dict, Optional
 
 import httpx
 from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+from fastapi import FastAPI, HTTPException, Request, status
+from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 from app.core.security.provenance_authority import build_s2s_retrieval_proof_signing_bytes
 
+SIGNER_RECONCILE_PATH = "/v1/reconcile/xendit/qr"
+_QR_ID_PATTERN = re.compile(r"^[A-Za-z0-9_-]{3,128}$")
+_MAX_CLOCK_SKEW_SECONDS = 60
 
-def _load_private_key() -> Ed25519PrivateKey:
-    raw = os.getenv("XENDIT_S2S_SIGNER_PRIVATE_KEY", "").strip()
+
+@dataclass(frozen=True)
+class SignerServiceConfig:
+    """Isolated runtime configuration for the dedicated S2S signer service."""
+
+    xendit_api_url: Optional[str] = None
+    xendit_secret_key: Optional[str] = None
+    auth_token: Optional[str] = None
+    private_key_raw: Optional[str] = None
+    private_key_file: Optional[str] = None
+    signer_key_id: Optional[str] = None
+    allow_local_test_url: Optional[bool] = None
+
+
+class ReconcileQRRequest(BaseModel):
+    """Strict Anti-SSRF request payload: accepts ONLY `qr_id`."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    qr_id: str = Field(..., min_length=3, max_length=128)
+
+    @field_validator("qr_id")
+    @classmethod
+    def _validate_qr_id(cls, val: str) -> str:
+        clean = val.strip()
+        if not _QR_ID_PATTERN.fullmatch(clean):
+            raise ValueError("qr_id must match ^[A-Za-z0-9_-]{3,128}$")
+        return clean
+
+
+def _resolve_internal_xendit_api_url(config: Optional[SignerServiceConfig]) -> str:
+    raw_url = (
+        config.xendit_api_url
+        if config and config.xendit_api_url is not None
+        else os.getenv("XENDIT_API_URL", "https://api.xendit.co")
+    ).strip().rstrip("/")
+    parsed = urllib.parse.urlparse(raw_url)
+    if raw_url == "https://api.xendit.co":
+        return raw_url
+    allow_local = (
+        config.allow_local_test_url
+        if config and config.allow_local_test_url is not None
+        else os.getenv("XENDIT_S2S_SIGNER_ALLOW_LOCAL_TEST_URL", "").strip() == "1"
+    )
+    if allow_local and parsed.scheme in ("http", "https") and parsed.hostname in ("127.0.0.1", "localhost"):
+        return raw_url
+    raise RuntimeError(
+        f"INVALID_SIGNER_XENDIT_API_URL: '{raw_url}' is not permitted; must be https://api.xendit.co."
+    )
+
+
+def _load_private_key(config: Optional[SignerServiceConfig]) -> Ed25519PrivateKey:
+    raw = (
+        config.private_key_raw
+        if config and config.private_key_raw is not None
+        else os.getenv("XENDIT_S2S_SIGNER_PRIVATE_KEY", "")
+    ).strip()
     if not raw:
-        key_file = os.getenv("XENDIT_S2S_SIGNER_PRIVATE_KEY_FILE", "").strip()
+        key_file = (
+            config.private_key_file
+            if config and config.private_key_file is not None
+            else os.getenv("XENDIT_S2S_SIGNER_PRIVATE_KEY_FILE", "")
+        ).strip()
         if key_file:
             raw = Path(key_file).read_text(encoding="utf-8").strip()
     if not raw:
-        raise RuntimeError("XENDIT_S2S_SIGNER_PRIVATE_KEY is not configured in signer worker")
+        raise RuntimeError("XENDIT_S2S_SIGNER_PRIVATE_KEY is not configured in signer service")
 
     if raw.startswith("-----BEGIN "):
         loaded = serialization.load_pem_private_key(raw.encode("utf-8"), password=None)
@@ -53,27 +123,84 @@ def _load_private_key() -> Ed25519PrivateKey:
 def _build_basic_auth_header(secret_key: str) -> str:
     clean_secret = secret_key.strip()
     if not clean_secret:
-        raise RuntimeError("XENDIT_SECRET_KEY is not configured in signer worker")
+        raise RuntimeError("XENDIT_SECRET_KEY is not configured in signer service")
     encoded = base64.b64encode(f"{clean_secret}:".encode("utf-8")).decode("utf-8")
     return f"Basic {encoded}"
+
+
+def _verify_s2s_hmac_headers(
+    *,
+    headers: Any,
+    method: str,
+    path: str,
+    canonical_body: str,
+    expected_auth_token: str,
+) -> None:
+    if not expected_auth_token:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="XENDIT_S2S_SIGNER_AUTH_TOKEN is not configured",
+        )
+
+    ts_raw = str(headers.get("x-signer-timestamp") or "").strip()
+    nonce = str(headers.get("x-signer-nonce") or "").strip()
+    sig = str(headers.get("x-signer-signature") or "").strip().lower()
+
+    if not ts_raw or not nonce or not sig:
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Missing required S2S authentication headers",
+        )
+    try:
+        ts_val = int(ts_raw)
+    except ValueError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Invalid X-Signer-Timestamp header",
+        ) from exc
+
+    if abs(int(time.time()) - ts_val) > _MAX_CLOCK_SKEW_SECONDS:
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Expired X-Signer-Timestamp",
+        )
+
+    signing_input = f"{ts_val}.{nonce}.{method.upper()}.{path}.{canonical_body}".encode("utf-8")
+    expected_sig = hmac.new(
+        expected_auth_token.encode("utf-8"),
+        signing_input,
+        hashlib.sha256,
+    ).hexdigest().lower()
+
+    if not hmac.compare_digest(sig, expected_sig):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Invalid X-Signer-Signature",
+        )
 
 
 def execute_and_sign_qr_lookup(
     *,
     qr_id: str,
-    api_url: Optional[str] = None,
-    secret_key: Optional[str] = None,
-    signer_key_id: Optional[str] = None,
+    config: Optional[SignerServiceConfig] = None,
 ) -> Dict[str, Any]:
     clean_qr_id = str(qr_id or "").strip()
-    if not clean_qr_id:
-        raise ValueError("qr_id is required")
+    if not _QR_ID_PATTERN.fullmatch(clean_qr_id):
+        raise ValueError("Invalid qr_id format")
 
-    resolved_api_url = (api_url or os.getenv("XENDIT_API_URL", "https://api.xendit.co")).rstrip("/")
-    resolved_secret = secret_key or os.getenv("XENDIT_SECRET_KEY", "")
-    resolved_key_id = (signer_key_id or os.getenv("XENDIT_S2S_SIGNER_KEY_ID", "xendit-s2s-signer-v1")).strip()
+    resolved_api_url = _resolve_internal_xendit_api_url(config)
+    resolved_secret = (
+        config.xendit_secret_key
+        if config and config.xendit_secret_key is not None
+        else os.getenv("XENDIT_SECRET_KEY", "")
+    )
+    resolved_key_id = (
+        config.signer_key_id
+        if config and config.signer_key_id is not None
+        else os.getenv("XENDIT_S2S_SIGNER_KEY_ID", "xendit-s2s-signer-v1")
+    ).strip()
 
-    priv_key = _load_private_key()
+    priv_key = _load_private_key(config)
     auth_header = _build_basic_auth_header(resolved_secret)
 
     request_path = f"/qr_codes/{urllib.parse.quote(clean_qr_id)}"
@@ -110,7 +237,6 @@ def execute_and_sign_qr_lookup(
             "qr_id": clean_qr_id,
         }
 
-    # Sign the exact raw payload returned by Xendit (if wrapped in single-item data list, sign matched dict)
     raw_payload: Dict[str, Any]
     if isinstance(body.get("data"), list):
         if len(body["data"]) == 0:
@@ -156,22 +282,52 @@ def execute_and_sign_qr_lookup(
     }
 
 
-def main() -> int:
-    try:
-        raw_stdin = sys.stdin.read().strip()
-        req = json.loads(raw_stdin) if raw_stdin else {}
-        result = execute_and_sign_qr_lookup(
-            qr_id=str(req.get("qr_id") or ""),
-            api_url=req.get("api_url"),
-            secret_key=req.get("secret_key"),
-            signer_key_id=req.get("signer_key_id"),
+def create_signer_app(config: Optional[SignerServiceConfig] = None) -> FastAPI:
+    """Creates an isolated FastAPI/ASGI application for the Xendit S2S signer service."""
+    signer_app = FastAPI(title="BoonTrack Xendit S2S Reconciliation Signer", docs_url=None, redoc_url=None)
+
+    @signer_app.post(SIGNER_RECONCILE_PATH)
+    async def reconcile_xendit_qr(request: Request) -> Dict[str, Any]:
+        raw_body = await request.body()
+        try:
+            body_obj = json.loads(raw_body.decode("utf-8"))
+        except Exception as exc:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="Invalid JSON body",
+            ) from exc
+        if not isinstance(body_obj, dict):
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="JSON body must be an object",
+            )
+
+        canonical_body = json.dumps(body_obj, sort_keys=True, separators=(",", ":"))
+        expected_auth_token = (
+            config.auth_token
+            if config and config.auth_token is not None
+            else os.getenv("XENDIT_S2S_SIGNER_AUTH_TOKEN", "")
+        ).strip()
+
+        _verify_s2s_hmac_headers(
+            headers=request.headers,
+            method=request.method,
+            path=SIGNER_RECONCILE_PATH,
+            canonical_body=canonical_body,
+            expected_auth_token=expected_auth_token,
         )
-        sys.stdout.write(json.dumps(result))
-        return 0
-    except Exception as exc:
-        sys.stderr.write(str(exc))
-        return 1
+
+        try:
+            parsed_req = ReconcileQRRequest.model_validate(body_obj)
+        except Exception as val_err:
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                detail=f"Invalid reconcile request payload: {val_err}",
+            ) from val_err
+
+        return execute_and_sign_qr_lookup(qr_id=parsed_req.qr_id, config=config)
+
+    return signer_app
 
 
-if __name__ == "__main__":
-    raise SystemExit(main())
+app = create_signer_app()

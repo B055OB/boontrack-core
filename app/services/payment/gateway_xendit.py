@@ -9,17 +9,17 @@ Invariants:
 - Verifies webhook callbacks in constant-time using instance-resolved self.callback_token.
 """
 
-import asyncio
 from decimal import Decimal
+import hashlib
 import json
 import os
 import hmac
 import base64
-import subprocess
-import sys
+import time
 import urllib.parse
 import logging
 from typing import Dict, Any, Optional, List
+import uuid
 import httpx
 
 from app.core.security.provenance_authority import AuthenticatedProviderRetrievalProof
@@ -295,37 +295,42 @@ class XenditAdapter(PaymentAdapter):
         if not clean_qr_id:
             raise ValueError("qr_id is required for Xendit QR Codes V2 retrieval (GET /qr_codes/{qr_id})")
 
-        signer_url = os.getenv("XENDIT_S2S_SIGNER_URL", "").strip()
-        if signer_url:
-            async with httpx.AsyncClient(timeout=15.0) as client:
-                s_resp = await client.post(
-                    signer_url,
-                    json={"qr_id": clean_qr_id, "api_url": self.api_url},
-                )
-            if s_resp.status_code != 200:
-                raise RuntimeError(
-                    f"Xendit S2S signer endpoint failed ({s_resp.status_code}): {s_resp.text}"
-                )
-            worker_res = s_resp.json()
-        else:
-            worker_env = dict(os.environ)
-            worker_env["XENDIT_API_URL"] = self.api_url
-            worker_env["XENDIT_SECRET_KEY"] = self.secret_key
-            proc_input = json.dumps({"qr_id": clean_qr_id, "api_url": self.api_url})
-            proc = await asyncio.to_thread(
-                subprocess.run,
-                [sys.executable, "-m", "app.services.payment.xendit_s2s_signer_worker"],
-                input=proc_input,
-                capture_output=True,
-                text=True,
-                timeout=20,
-                env=worker_env,
+        signer_url = os.getenv("XENDIT_S2S_SIGNER_URL", "").strip().rstrip("/")
+        auth_token = os.getenv("XENDIT_S2S_SIGNER_AUTH_TOKEN", "").strip()
+        if not signer_url or not auth_token:
+            return {
+                "found": False,
+                "inconclusive_status": True,
+                "status": "INCONCLUSIVE",
+                "error": "XENDIT_S2S_SIGNER_UNCONFIGURED",
+                "reference_id": clean_ref,
+                "qr_id": clean_qr_id,
+            }
+
+        signer_path = "/v1/reconcile/xendit/qr"
+        endpoint = signer_url if signer_url.endswith(signer_path) else f"{signer_url}{signer_path}"
+        canonical_body = json.dumps({"qr_id": clean_qr_id}, sort_keys=True, separators=(",", ":"))
+        ts = str(int(time.time()))
+        nonce = str(uuid.uuid4())
+        sig_input = f"{ts}.{nonce}.POST.{signer_path}.{canonical_body}".encode("utf-8")
+        sig = hmac.new(auth_token.encode("utf-8"), sig_input, hashlib.sha256).hexdigest()
+
+        async with httpx.AsyncClient(timeout=15.0) as client:
+            s_resp = await client.post(
+                endpoint,
+                content=canonical_body.encode("utf-8"),
+                headers={
+                    "Content-Type": "application/json",
+                    "X-Signer-Timestamp": ts,
+                    "X-Signer-Nonce": nonce,
+                    "X-Signer-Signature": sig,
+                },
             )
-            if proc.returncode != 0:
-                raise RuntimeError(
-                    f"Xendit S2S signer worker failed (rc={proc.returncode}): {proc.stderr.strip()}"
-                )
-            worker_res = json.loads(proc.stdout)
+        if s_resp.status_code != 200:
+            raise RuntimeError(
+                f"Xendit S2S signer endpoint failed ({s_resp.status_code}): {s_resp.text}"
+            )
+        worker_res = s_resp.json()
 
         worker_http_status = int(worker_res.get("http_status") or 0)
         if worker_http_status == 404 or not worker_res.get("found"):
