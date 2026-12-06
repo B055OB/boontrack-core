@@ -227,6 +227,31 @@ class PaymentIntentLifecycleService:
                     detail=f"Idempotency conflict: request fingerprint mismatch for key '{clean_idempotency_key}'."
                 )
 
+            resolved_provider_ref: Optional[str] = None
+            if is_reused and init_state in (STATE_INITIATING, STATE_PROVIDER_UNKNOWN) and not qr_str and not qr_url:
+                try:
+                    cur.execute("SAVEPOINT sp_lookup_provider_ref;")
+                    cur.execute(
+                        """
+                        SELECT payload->>'provider_ref'
+                        FROM public.payment_outbox_events
+                        WHERE payment_intent_id = %s
+                          AND payload->>'provider_ref' IS NOT NULL
+                        ORDER BY created_at DESC
+                        LIMIT 1;
+                        """,
+                        (str(intent_id_val),),
+                    )
+                    pref_row = cur.fetchone()
+                    if pref_row and pref_row[0]:
+                        resolved_provider_ref = str(pref_row[0]).strip()
+                    cur.execute("RELEASE SAVEPOINT sp_lookup_provider_ref;")
+                except Exception:
+                    try:
+                        cur.execute("ROLLBACK TO SAVEPOINT sp_lookup_provider_ref;")
+                    except Exception:
+                        pass
+
             logger.info(
                 f"[PaymentIntentLifecycle] Idempotent intent match for key '{stored_idemp_key or clean_idempotency_key}' "
                 f"(tenant={t_id}, order={o_id}). Current state: '{init_state}'."
@@ -241,6 +266,7 @@ class PaymentIntentLifecycleService:
                 "total_amount": tot_amt,
                 "qr_string": qr_str,
                 "qr_image_url": qr_url,
+                "provider_ref": resolved_provider_ref,
                 "status": status_val,
                 "initiation_state": init_state,
                 "request_fingerprint": stored_fp,

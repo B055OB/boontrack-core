@@ -798,6 +798,190 @@ class TrustedSettlementVerificationBoundary:
         )
 
     @staticmethod
+    def verify_authenticated_provider_reconciliation(
+        *,
+        provider: str,
+        credential_profile_id: str,
+        expected_provider_account_id: str,
+        provider_response: Mapping[str, Any],
+        authoritative_order_id: str,
+        authoritative_canonical_tenant_id: str,
+        authoritative_order_amount: int,
+        authoritative_sku_id: str,
+        verified_at_utc: str,
+        expected_currency: str = "IDR",
+        expected_qr_id: Optional[str] = None,
+        rail_type: str = "NATIVE_PG",
+    ) -> VerifiedSettlementCapability:
+        """Validates an authenticated server-to-server provider API GET response (retrieved via
+        Core's provider Secret API Key) and issues a `VerifiedSettlementCapability` without
+        synthesizing or spoofing webhook callback tokens or fallback fields.
+        """
+        if rail_type in LOCKED_RAIL_TYPES:
+            raise SettlementProvenanceError(
+                f"Direct Tenant Rail ('{rail_type}') is DISABLED (EXPERIMENTAL / PENDING_REVIEW).",
+                error_code="DIRECT_TENANT_RAIL_SIGNING_LOCKED",
+                http_status=403,
+            )
+        if rail_type != "NATIVE_PG":
+            raise SettlementProvenanceError(
+                f"Invalid rail_type '{rail_type}' for provider reconciliation.",
+                error_code="PROVENANCE_INVALID_RAIL_TYPE",
+            )
+
+        norm_provider = str(provider or "").strip().upper()
+        if norm_provider not in STAGE3_NATIVE_PG_ALLOWED_PROVIDERS or norm_provider not in ALLOWED_PROVIDERS:
+            raise SettlementProvenanceError(
+                f"Unsupported provider '{norm_provider}'; allowed={sorted(STAGE3_NATIVE_PG_ALLOWED_PROVIDERS)}.",
+                error_code="PROVENANCE_INVALID_PROVIDER",
+                http_status=403,
+            )
+
+        if not isinstance(provider_response, Mapping):
+            raise SettlementProvenanceError(
+                "provider_response must be a mapping.",
+                error_code="PROVENANCE_INVALID_PAYLOAD",
+            )
+
+        profile_id = str(credential_profile_id or "").strip()
+        expected_acct = str(expected_provider_account_id or "").strip()
+        auth_order_id_str = str(authoritative_order_id or "").strip()
+        canonical_tenant_uuid_str = str(uuid.UUID(str(authoritative_canonical_tenant_id).strip()))
+        sku_str = str(authoritative_sku_id or "").strip()
+        norm_expected_currency = str(expected_currency or "").strip().upper()
+
+        if not profile_id or not expected_acct or not auth_order_id_str or not sku_str:
+            raise SettlementProvenanceError(
+                "Authoritative order, tenant, credential profile, and sku_id are required.",
+                error_code="PROVENANCE_MISSING_AUTHORITATIVE_CONTEXT",
+            )
+        if isinstance(authoritative_order_amount, bool) or not isinstance(authoritative_order_amount, int) or authoritative_order_amount <= 0:
+            raise SettlementProvenanceError(
+                "authoritative_order_amount must be a positive integer.",
+                error_code="PROVENANCE_INVALID_AMOUNT",
+            )
+
+        # Strict business_id validation if returned by provider (never synthesize local fallback)
+        prov_acct = str(provider_response.get("business_id") or provider_response.get("user_id") or "").strip()
+        if prov_acct and not hmac.compare_digest(prov_acct, expected_acct):
+            raise SettlementProvenanceError(
+                f"Provider business_id '{prov_acct}' does not match credential profile '{expected_acct}'.",
+                error_code="PROVIDER_ACCOUNT_BINDING_MISMATCH",
+            )
+
+        # Strict reference_id / external_id consistency
+        raw_ref = provider_response.get("reference_id")
+        raw_ext = provider_response.get("external_id")
+        rec_ref = str(raw_ref).strip() if raw_ref is not None else ""
+        rec_ext = str(raw_ext).strip() if raw_ext is not None else ""
+        if not rec_ref and not rec_ext:
+            raise SettlementProvenanceError(
+                "Provider response missing both reference_id and external_id.",
+                error_code="PROVENANCE_ORDER_MISMATCH",
+            )
+        if rec_ref and not hmac.compare_digest(rec_ref, auth_order_id_str):
+            raise SettlementProvenanceError(
+                f"Provider reference_id '{rec_ref}' does not match authoritative order '{auth_order_id_str}'.",
+                error_code="PROVENANCE_ORDER_MISMATCH",
+            )
+        if rec_ext and not hmac.compare_digest(rec_ext, auth_order_id_str):
+            raise SettlementProvenanceError(
+                f"Provider external_id '{rec_ext}' does not match authoritative order '{auth_order_id_str}'.",
+                error_code="PROVENANCE_ORDER_MISMATCH",
+            )
+
+        # Strict currency validation (must come from provider response, zero local fallback)
+        raw_currency = provider_response.get("currency")
+        if not isinstance(raw_currency, str) or not raw_currency.strip():
+            raise SettlementProvenanceError(
+                "Provider response missing mandatory currency field.",
+                error_code="PROVENANCE_INVALID_CURRENCY",
+            )
+        if raw_currency.strip().upper() != norm_expected_currency:
+            raise SettlementProvenanceError(
+                f"Provider currency '{raw_currency}' does not match expected '{norm_expected_currency}'.",
+                error_code="PROVENANCE_INVALID_CURRENCY",
+            )
+
+        # Strict status validation
+        raw_status = str(provider_response.get("status") or "").strip().upper()
+        if raw_status not in ("PAID", "SETTLED", "SUCCEEDED", "COMPLETED"):
+            raise SettlementProvenanceError(
+                f"Provider status '{raw_status}' is not a settled state.",
+                error_code="PG_WEBHOOK_NOT_SETTLED",
+            )
+
+        # Strict amount validation
+        raw_amount = provider_response.get("amount")
+        if isinstance(raw_amount, bool) or not isinstance(raw_amount, int) or raw_amount <= 0:
+            raise SettlementProvenanceError(
+                f"Provider amount must be a positive integer, got {raw_amount!r}.",
+                error_code="PROVENANCE_INVALID_AMOUNT",
+            )
+        if raw_amount != authoritative_order_amount:
+            raise SettlementProvenanceError(
+                f"Provider amount {raw_amount} does not match authoritative order amount {authoritative_order_amount}.",
+                error_code="PROVENANCE_AMOUNT_MISMATCH",
+            )
+
+        # Strict qr_id validation
+        qr_id = str(provider_response.get("id") or provider_response.get("qr_id") or "").strip()
+        if not qr_id or qr_id == auth_order_id_str:
+            raise SettlementProvenanceError(
+                "Provider response requires non-empty qr_id distinct from order_id.",
+                error_code="PROVENANCE_EMPTY_EVENT_ID",
+            )
+        if expected_qr_id and not hmac.compare_digest(qr_id, str(expected_qr_id).strip()):
+            raise SettlementProvenanceError(
+                f"Provider qr_id '{qr_id}' does not match expected qr_id '{expected_qr_id}'.",
+                error_code="PROVENANCE_EVENT_ID_MISMATCH",
+            )
+
+        event_id = f"s2s_reconcile:{qr_id}"
+        provider_event_id = qr_id
+        verification_method = "XENDIT_CALLBACK_TOKEN" if norm_provider == "XENDIT" else sorted(STAGE3_NATIVE_PG_PROVIDER_METHOD_MAP[norm_provider])[0]
+        bound_actor_principal = f"pg_s2s_reconcile:{norm_provider.lower()}:{profile_id}"
+
+        base_fields = {
+            "actor_principal": bound_actor_principal,
+            "canonical_tenant_id": canonical_tenant_uuid_str,
+            "credential_profile_id": profile_id,
+            "currency": norm_expected_currency,
+            "event_id": event_id,
+            "order_id": auth_order_id_str,
+            "provider": norm_provider,
+            "provider_account_id": expected_acct,
+            "provider_event_id": provider_event_id,
+            "rail_type": rail_type,
+            "schema_version": PROVENANCE_SCHEMA_VERSION,
+            "settlement_status": "SETTLED",
+            "sku_id": sku_str,
+            "verification_method": verification_method,
+            "verified_amount": authoritative_order_amount,
+            "verified_at_utc": str(verified_at_utc).strip(),
+        }
+        seal = _compute_capability_seal(base_fields, "VERIFIED_PG_WEBHOOK_ADAPTER")
+
+        return VerifiedSettlementCapability(
+            proof_source="VERIFIED_PG_WEBHOOK_ADAPTER",
+            actor_principal=bound_actor_principal,
+            canonical_tenant_id=canonical_tenant_uuid_str,
+            credential_profile_id=profile_id,
+            event_id=event_id,
+            order_id=auth_order_id_str,
+            provider=norm_provider,
+            provider_account_id=expected_acct,
+            provider_event_id=provider_event_id,
+            rail_type=rail_type,
+            sku_id=sku_str,
+            verification_method=verification_method,
+            verified_amount=authoritative_order_amount,
+            verified_at_utc=base_fields["verified_at_utc"],
+            _mint_token=_BOUNDARY_MINT_TOKEN,
+            _capability_seal=seal,
+        )
+
+    @staticmethod
     def _parse_utc_timestamp(val: Any) -> Optional[datetime]:
         if val is None:
             return None

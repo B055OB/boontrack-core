@@ -270,12 +270,15 @@ class XenditAdapter(PaymentAdapter):
         expected_amount: Optional[int] = None,
         qr_id: Optional[str] = None,
     ) -> Dict[str, Any]:
-        """Retrieves an existing Dynamic QRIS transaction via Xendit's official QR retrieval endpoint
-        (`GET /qr_codes/{qr_id}` or `GET /qr_codes/{external_id}` with `api-version: 2022-07-31`).
+        """Retrieves an existing Dynamic QRIS transaction via Xendit QR Codes API V2
+        (`GET /qr_codes/{qr_id}` with `api-version: 2022-07-31`).
 
         Enforces strict fail-closed matching:
+        - Requires `qr_id` (V2 retrieval endpoint; never falls back to `GET /qr_codes/{order_id}`).
         - Zero fallback to `records[0]`.
-        - Exact match on `reference_id` / `external_id == reference_id` (and `qr_id` if provided).
+        - Strict consistency: if `reference_id` is present it must equal `reference_id`; if `external_id`
+          is present it must equal `reference_id`; if both are present both must match; at least one
+          identifier must be present. `id`/`qr_id` must also match `qr_id`.
         - Exact match on `amount == expected_amount` when `expected_amount` is supplied.
         - Raises RuntimeError on network timeout, 5xx, ambiguity, or reference/amount mismatch.
         """
@@ -284,9 +287,10 @@ class XenditAdapter(PaymentAdapter):
         clean_qr_id = str(qr_id or "").strip()
         if not clean_ref:
             raise ValueError("reference_id is required for provider reconciliation")
+        if not clean_qr_id:
+            raise ValueError("qr_id is required for Xendit QR Codes V2 retrieval (GET /qr_codes/{qr_id})")
 
-        lookup_id = clean_qr_id or clean_ref
-        endpoint = f"{self.api_url}/qr_codes/{urllib.parse.quote(lookup_id)}"
+        endpoint = f"{self.api_url}/qr_codes/{urllib.parse.quote(clean_qr_id)}"
         headers = {
             "Authorization": self.get_auth_header(),
             "api-version": "2022-07-31",
@@ -316,12 +320,19 @@ class XenditAdapter(PaymentAdapter):
 
         exact_matches: List[Dict[str, Any]] = []
         for rec in candidates:
-            rec_ref = str(rec.get("reference_id") or rec.get("external_id") or "").strip()
-            rec_ext = str(rec.get("external_id") or rec.get("reference_id") or "").strip()
+            raw_ref = rec.get("reference_id")
+            raw_ext = rec.get("external_id")
+            rec_ref = str(raw_ref).strip() if raw_ref is not None else ""
+            rec_ext = str(raw_ext).strip() if raw_ext is not None else ""
             rec_id = str(rec.get("id") or rec.get("qr_id") or "").strip()
-            if rec_ref != clean_ref and rec_ext != clean_ref:
+
+            if not rec_ref and not rec_ext:
                 continue
-            if clean_qr_id and rec_id != clean_qr_id:
+            if rec_ref and rec_ref != clean_ref:
+                continue
+            if rec_ext and rec_ext != clean_ref:
+                continue
+            if rec_id != clean_qr_id:
                 continue
             exact_matches.append(rec)
 

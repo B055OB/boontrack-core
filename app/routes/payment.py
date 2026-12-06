@@ -144,32 +144,19 @@ def _route_reconciled_paid_to_trusted_settlement_authority(
             http_status=403,
         )
 
-    secret_obj = selected_profile.verification_secrets[0]
-    verification_secret = mapper._resolve_secret_ref(secret_obj.secret_ref)
     raw_rec = dict(rec.get("raw_response") or {})
-    s2s_payload: Dict[str, Any] = {
-        **raw_rec,
-        "id": str(rec.get("qr_id") or raw_rec.get("id") or order_id),
-        "external_id": order_id,
-        "reference_id": order_id,
-        "business_id": str(raw_rec.get("business_id") or selected_profile.expected_provider_account_id),
-        "amount": int(settled_amount),
-        "currency": "IDR",
-        "status": "PAID",
-    }
-    capability = TrustedSettlementVerificationBoundary.verify_pg_webhook_and_issue_capability(
+    capability = TrustedSettlementVerificationBoundary.verify_authenticated_provider_reconciliation(
         provider="XENDIT",
-        verification_method="XENDIT_CALLBACK_TOKEN",
         credential_profile_id=selected_profile.credential_profile_id,
         expected_provider_account_id=selected_profile.expected_provider_account_id,
-        provider_verification_secret=verification_secret,
-        webhook_headers={"x-callback-token": verification_secret},
-        webhook_payload=s2s_payload,
+        provider_response=raw_rec,
         authoritative_order_id=order_id,
         authoritative_canonical_tenant_id=persisted_order["canonical_tenant_id"],
         authoritative_order_amount=order_expected_amount,
         authoritative_sku_id=persisted_order["sku_id"],
         verified_at_utc=datetime.now(timezone.utc).isoformat(),
+        expected_currency="IDR",
+        expected_qr_id=str(rec.get("qr_id") or "").strip() or None,
         rail_type="NATIVE_PG",
     )
     signer, verifier = _get_provenance_signer_and_verifier()
@@ -182,7 +169,7 @@ def _route_reconciled_paid_to_trusted_settlement_authority(
         capability=capability,
         signer=signer,
         verifier=verifier,
-        raw_webhook_payload=s2s_payload,
+        raw_webhook_payload=raw_rec,
         db_conn_factory=effective_conn_factory,
     )
     return str(commit_res.get("status") or "PERSISTED")
@@ -512,11 +499,25 @@ async def create_dynamic_qris_endpoint(
 
                 # 6d. INITIATING or PROVIDER_UNKNOWN without active QR -> explicit provider-side reconciliation
                 if init_state in ("INITIATING", "PROVIDER_UNKNOWN") and not has_qr:
+                    known_qr_id = str(intent_data.get("provider_ref") or intent_data.get("qr_id") or "").strip()
+                    if not known_qr_id:
+                        _close_db_conn_quietly()
+                        raise HTTPException(
+                            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                            detail={
+                                "error_code": "PAYMENT_INTENT_RECONCILIATION_REQUIRED",
+                                "message": (
+                                    f"Payment intent '{intent_id_str}' is in '{init_state}' without a recorded "
+                                    "provider qr_id; fail-closed to prevent duplicate QRIS issuance."
+                                ),
+                            },
+                        )
                     if hasattr(adapter, "reconcile_dynamic_qris_by_reference"):
                         try:
                             rec = await adapter.reconcile_dynamic_qris_by_reference(
                                 order_id,
                                 expected_amount=int(Decimal(str(expected_intent_amount))),
+                                qr_id=known_qr_id,
                             )
                         except Exception as rec_err:
                             logger.error(f"[PAYMENT_LIFECYCLE] Provider reconciliation failed for '{order_id}': {rec_err}")
