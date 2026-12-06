@@ -9,16 +9,20 @@ Invariants:
 - Verifies webhook callbacks in constant-time using instance-resolved self.callback_token.
 """
 
+import asyncio
 from decimal import Decimal
+import json
 import os
 import hmac
 import base64
+import subprocess
+import sys
 import urllib.parse
 import logging
 from typing import Dict, Any, Optional, List
 import httpx
 
-from app.core.security.provenance_authority import mint_authenticated_provider_retrieval_proof
+from app.core.security.provenance_authority import AuthenticatedProviderRetrievalProof
 from app.services.payment.base import (
     PaymentAdapter,
     PaymentConfigurationError,
@@ -291,33 +295,50 @@ class XenditAdapter(PaymentAdapter):
         if not clean_qr_id:
             raise ValueError("qr_id is required for Xendit QR Codes V2 retrieval (GET /qr_codes/{qr_id})")
 
-        endpoint = f"{self.api_url}/qr_codes/{urllib.parse.quote(clean_qr_id)}"
-        headers = {
-            "Authorization": self.get_auth_header(),
-            "api-version": "2022-07-31",
-        }
-        async with httpx.AsyncClient(timeout=15.0) as client:
-            resp = await client.get(endpoint, headers=headers)
+        signer_url = os.getenv("XENDIT_S2S_SIGNER_URL", "").strip()
+        if signer_url:
+            async with httpx.AsyncClient(timeout=15.0) as client:
+                s_resp = await client.post(
+                    signer_url,
+                    json={"qr_id": clean_qr_id, "api_url": self.api_url},
+                )
+            if s_resp.status_code != 200:
+                raise RuntimeError(
+                    f"Xendit S2S signer endpoint failed ({s_resp.status_code}): {s_resp.text}"
+                )
+            worker_res = s_resp.json()
+        else:
+            worker_env = dict(os.environ)
+            worker_env["XENDIT_API_URL"] = self.api_url
+            worker_env["XENDIT_SECRET_KEY"] = self.secret_key
+            proc_input = json.dumps({"qr_id": clean_qr_id, "api_url": self.api_url})
+            proc = await asyncio.to_thread(
+                subprocess.run,
+                [sys.executable, "-m", "app.services.payment.xendit_s2s_signer_worker"],
+                input=proc_input,
+                capture_output=True,
+                text=True,
+                timeout=20,
+                env=worker_env,
+            )
+            if proc.returncode != 0:
+                raise RuntimeError(
+                    f"Xendit S2S signer worker failed (rc={proc.returncode}): {proc.stderr.strip()}"
+                )
+            worker_res = json.loads(proc.stdout)
 
-        if resp.status_code == 404:
+        worker_http_status = int(worker_res.get("http_status") or 0)
+        if worker_http_status == 404 or not worker_res.get("found"):
             return {"found": False, "status": "NOT_FOUND", "reference_id": clean_ref}
-        if resp.status_code != 200:
+        if worker_http_status != 200:
             raise RuntimeError(
-                f"Xendit QR reconciliation lookup failed ({resp.status_code}): {resp.text}"
+                f"Xendit QR reconciliation lookup failed ({worker_http_status}): {worker_res.get('error', '')}"
             )
 
-        body = resp.json()
-        candidates: List[Dict[str, Any]] = []
-        if isinstance(body, dict):
-            if isinstance(body.get("data"), list):
-                candidates = [r for r in body["data"] if isinstance(r, dict)]
-            elif any(k in body for k in ("id", "qr_id", "qr_string", "reference_id", "external_id")):
-                candidates = [body]
-        elif isinstance(body, list):
-            candidates = [r for r in body if isinstance(r, dict)]
-
-        if not candidates:
-            return {"found": False, "status": "NOT_FOUND", "reference_id": clean_ref}
+        raw_payload = worker_res.get("raw_payload")
+        if not isinstance(raw_payload, dict):
+            raise RuntimeError("XENDIT_RECONCILIATION_INVALID_PAYLOAD: Worker returned non-dict raw_payload")
+        candidates: List[Dict[str, Any]] = [raw_payload]
 
         exact_matches: List[Dict[str, Any]] = []
         for rec in candidates:
@@ -390,15 +411,17 @@ class XenditAdapter(PaymentAdapter):
         )
         exp = str(matched.get("expires_at") or matched.get("expired_at") or "")
         resolved_qr_id = str(matched.get("id") or matched.get("qr_id") or clean_qr_id)
-        retrieval_proof = mint_authenticated_provider_retrieval_proof(
-            provider="XENDIT",
-            adapter_origin="XenditAdapter.reconcile_dynamic_qris_by_reference",
-            request_method="GET",
-            request_path=f"/qr_codes/{clean_qr_id}",
-            api_version="2022-07-31",
-            http_status=resp.status_code,
-            qr_id=resolved_qr_id,
+        retrieval_proof = AuthenticatedProviderRetrievalProof(
+            provider=str(worker_res.get("provider") or "XENDIT"),
+            adapter_origin=str(worker_res.get("adapter_origin") or "xendit_s2s_signer_worker"),
+            request_method=str(worker_res.get("request_method") or "GET"),
+            request_path=str(worker_res.get("request_path") or f"/qr_codes/{resolved_qr_id}"),
+            api_version=str(worker_res.get("api_version") or "2022-07-31"),
+            http_status=worker_http_status,
+            qr_id=str(worker_res.get("qr_id") or resolved_qr_id),
             raw_payload=matched,
+            signer_key_id=str(worker_res.get("signer_key_id") or ""),
+            signature=str(worker_res.get("signature") or ""),
         )
         return {
             "found": True,

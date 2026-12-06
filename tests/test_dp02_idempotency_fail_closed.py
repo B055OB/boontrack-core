@@ -18,14 +18,20 @@ Proves all 4 mandatory CCC DP-02 requirements:
 from __future__ import annotations
 
 import asyncio
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import json
+import subprocess
 import threading
 import uuid
+from contextlib import contextmanager
 from datetime import datetime, timezone
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import httpx
 import pytest
+from cryptography.hazmat.primitives import serialization
+from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 
 from app.main import app
 from app.routes import payment as payment_route
@@ -261,6 +267,67 @@ def _mock_auth_ctx(tenant: str = "onlineboost") -> MagicMock:
     )
 
 
+def _generate_ed25519_keypair_hex() -> Tuple[str, str]:
+    priv = Ed25519PrivateKey.generate()
+    priv_hex = priv.private_bytes(
+        encoding=serialization.Encoding.Raw,
+        format=serialization.PrivateFormat.Raw,
+        encryption_algorithm=serialization.NoEncryption(),
+    ).hex()
+    pub_hex = priv.public_key().public_bytes(
+        encoding=serialization.Encoding.Raw,
+        format=serialization.PublicFormat.Raw,
+    ).hex()
+    return priv_hex, pub_hex
+
+
+@contextmanager
+def _mock_xendit_qr_http_server(status_code: int, response_body: Dict[str, Any]):
+    recorded_paths: List[str] = []
+
+    class _Handler(BaseHTTPRequestHandler):
+        def do_GET(self):
+            recorded_paths.append(self.path)
+            payload_bytes = json.dumps(response_body).encode("utf-8")
+            self.send_response(status_code)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(payload_bytes)))
+            self.end_headers()
+            self.wfile.write(payload_bytes)
+
+        def log_message(self, format, *args):
+            return
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), _Handler)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        base_url = f"http://127.0.0.1:{server.server_port}"
+        yield base_url, recorded_paths
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=2)
+
+
+@contextmanager
+def _isolated_worker_subprocess_patch(priv_hex: str):
+    """Injects XENDIT_S2S_SIGNER_PRIVATE_KEY ONLY into the isolated child worker env;
+    the API process os.environ never holds the private key.
+    """
+    real_run = subprocess.run
+
+    def _wrapped_run(*args, **kwargs):
+        child_env = dict(kwargs.get("env") or {})
+        child_env["XENDIT_S2S_SIGNER_PRIVATE_KEY"] = priv_hex
+        child_env["XENDIT_S2S_SIGNER_KEY_ID"] = "xendit-s2s-test-v1"
+        kwargs["env"] = child_env
+        return real_run(*args, **kwargs)
+
+    with patch("app.services.payment.gateway_xendit.subprocess.run", side_effect=_wrapped_run):
+        yield
+
+
 # =============================================================================
 # 1. DB Outage on Create Intent -> Fail-Closed (0 Provider Calls)
 # =============================================================================
@@ -448,30 +515,15 @@ async def test_dp02_3_ambiguous_timeout_reconciles_existing_qris_without_duplica
     store = _InProcessDurableIntentStore()
     order_id = f"ORD-DP02-TMO-{uuid.uuid4().hex[:8]}"
     idemp_key = f"ik-dp02-tmo-{uuid.uuid4().hex[:8]}"
+    priv_hex, _pub_hex = _generate_ed25519_keypair_hex()
     adapter = XenditAdapter(secret_key="xnd_development_test_secret", is_sandbox=True)
 
     post_calls = 0
-    get_urls: List[str] = []
 
     async def fake_post(url, json=None, headers=None, **kwargs):
         nonlocal post_calls
         post_calls += 1
         raise httpx.ReadTimeout("Simulated read timeout after Xendit accepted QR creation")
-
-    async def fake_get(url, headers=None, **kwargs):
-        get_urls.append(url)
-        return httpx.Response(
-            200,
-            json={
-                "id": "qr_dp02_recovered_001",
-                "reference_id": order_id,
-                "external_id": order_id,
-                "status": "ACTIVE",
-                "amount": 249000,
-                "qr_string": "00020101021254062490005802ID5909BoonTrack6304REC1",
-                "expires_at": "2026-12-07T00:00:00Z",
-            },
-        )
 
     class _FakeXenditClient:
         def __init__(self, *args, **kwargs):
@@ -486,9 +538,6 @@ async def test_dp02_3_ambiguous_timeout_reconciles_existing_qris_without_duplica
         async def post(self, url, json=None, headers=None, **kwargs):
             return await fake_post(url, json=json, headers=headers, **kwargs)
 
-        async def get(self, url, headers=None, **kwargs):
-            return await fake_get(url, headers=headers, **kwargs)
-
     mock_resolver = AsyncMock(return_value={"payment_config": {"provider": "xendit"}})
     payload_body = {
         "tenant_slug": "onlineboost",
@@ -497,48 +546,62 @@ async def test_dp02_3_ambiguous_timeout_reconciles_existing_qris_without_duplica
         "product_name": "OB-BATCH1-249K",
     }
 
-    transport = httpx.ASGITransport(app=app)
-    async with httpx.AsyncClient(transport=transport, base_url="http://testserver") as client:
-        with (
-            patch.object(payment_route, "get_db_connection", side_effect=store.connect),
-            patch("app.core.security.payment_auth_guard.verify_stage2_payment_initiation_request", return_value=_mock_auth_ctx()),
-            patch("app.services.tenant_context_resolver.tenant_context_resolver.resolve_context", mock_resolver),
-            patch("app.services.payment.factory.PaymentAdapterFactory.resolve", return_value=adapter),
-            patch("app.services.payment.gateway_xendit.httpx.AsyncClient", _FakeXenditClient),
-        ):
-            # Request 1: ambiguous timeout -> 502, intent saved as PROVIDER_UNKNOWN without qr_id
-            resp1 = await client.post("/api/v1/payments/qris/create", headers={"Idempotency-Key": idemp_key}, json=payload_body)
-            assert resp1.status_code == 502
-            assert store.intents_by_key[idemp_key]["initiation_state"] == STATE_PROVIDER_UNKNOWN
+    with _mock_xendit_qr_http_server(
+        200,
+        {
+            "id": "qr_dp02_recovered_001",
+            "reference_id": order_id,
+            "external_id": order_id,
+            "status": "ACTIVE",
+            "amount": 249000,
+            "qr_string": "00020101021254062490005802ID5909BoonTrack6304REC1",
+            "expires_at": "2026-12-07T00:00:00Z",
+        },
+    ) as (mock_api_url, get_paths):
+        adapter.api_url = mock_api_url
+        transport = httpx.ASGITransport(app=app)
+        async with httpx.AsyncClient(transport=transport, base_url="http://testserver") as client:
+            with (
+                patch.object(payment_route, "get_db_connection", side_effect=store.connect),
+                patch("app.core.security.payment_auth_guard.verify_stage2_payment_initiation_request", return_value=_mock_auth_ctx()),
+                patch("app.services.tenant_context_resolver.tenant_context_resolver.resolve_context", mock_resolver),
+                patch("app.services.payment.factory.PaymentAdapterFactory.resolve", return_value=adapter),
+                patch("app.services.payment.gateway_xendit.httpx.AsyncClient", _FakeXenditClient),
+                _isolated_worker_subprocess_patch(priv_hex),
+            ):
+                # Request 1: ambiguous timeout -> 502, intent saved as PROVIDER_UNKNOWN without qr_id
+                resp1 = await client.post("/api/v1/payments/qris/create", headers={"Idempotency-Key": idemp_key}, json=payload_body)
+                assert resp1.status_code == 502
+                assert store.intents_by_key[idemp_key]["initiation_state"] == STATE_PROVIDER_UNKNOWN
 
-            # Request 2 (without qr_id): MUST fail closed 503 PAYMENT_INTENT_RECONCILIATION_REQUIRED (0 GETs, 0 extra POSTs)
-            resp2_no_qrid = await client.post("/api/v1/payments/qris/create", headers={"Idempotency-Key": idemp_key}, json=payload_body)
-            assert resp2_no_qrid.status_code == 503
-            assert resp2_no_qrid.json()["detail"]["error_code"] == "PAYMENT_INTENT_RECONCILIATION_REQUIRED"
-            assert len(get_urls) == 0
-            assert post_calls == 1
+                # Request 2 (without qr_id): MUST fail closed 503 PAYMENT_INTENT_RECONCILIATION_REQUIRED (0 GETs, 0 extra POSTs)
+                resp2_no_qrid = await client.post("/api/v1/payments/qris/create", headers={"Idempotency-Key": idemp_key}, json=payload_body)
+                assert resp2_no_qrid.status_code == 503
+                assert resp2_no_qrid.json()["detail"]["error_code"] == "PAYMENT_INTENT_RECONCILIATION_REQUIRED"
+                assert len(get_paths) == 0
+                assert post_calls == 1
 
-            # Now record qr_id in outbox -> Request 3 reconciles via GET /qr_codes/{qr_id} and recovers QRIS #1
-            svc = PaymentIntentLifecycleService()
-            c = store.connect()
-            svc.mark_provider_result(
-                idempotency_key=idemp_key,
-                success=False,
-                is_timeout_or_5xx=True,
-                provider_ref="qr_dp02_recovered_001",
-                db_conn=c,
-            )
-            c.commit()
-            c.close()
+                # Now record qr_id in outbox -> Request 3 reconciles via isolated worker GET /qr_codes/{qr_id}
+                svc = PaymentIntentLifecycleService()
+                c = store.connect()
+                svc.mark_provider_result(
+                    idempotency_key=idemp_key,
+                    success=False,
+                    is_timeout_or_5xx=True,
+                    provider_ref="qr_dp02_recovered_001",
+                    db_conn=c,
+                )
+                c.commit()
+                c.close()
 
-            resp3 = await client.post("/api/v1/payments/qris/create", headers={"Idempotency-Key": idemp_key}, json=payload_body)
-            assert resp3.status_code == 200
-            assert resp3.json()["qr_string"] == "00020101021254062490005802ID5909BoonTrack6304REC1"
-            assert store.intents_by_key[idemp_key]["initiation_state"] == STATE_ACTIVE
+                resp3 = await client.post("/api/v1/payments/qris/create", headers={"Idempotency-Key": idemp_key}, json=payload_body)
+                assert resp3.status_code == 200
+                assert resp3.json()["qr_string"] == "00020101021254062490005802ID5909BoonTrack6304REC1"
+                assert store.intents_by_key[idemp_key]["initiation_state"] == STATE_ACTIVE
 
     assert post_calls == 1
-    assert len(get_urls) == 1
-    assert get_urls[0].endswith("/qr_codes/qr_dp02_recovered_001")
+    assert len(get_paths) == 1
+    assert get_paths[0] == "/qr_codes/qr_dp02_recovered_001"
 
 
 @pytest.mark.asyncio
@@ -576,29 +639,13 @@ async def test_dp02_3b_reconcile_provider_already_paid_syncs_without_second_qris
     conn.commit()
     conn.close()
 
+    priv_hex, _pub_hex = _generate_ed25519_keypair_hex()
     post_calls = 0
 
     async def fake_post(url, json=None, headers=None, **kwargs):
         nonlocal post_calls
         post_calls += 1
         raise AssertionError("Must not call POST /qr_codes when provider already has PAID transaction")
-
-    async def fake_get(url, headers=None, **kwargs):
-        return httpx.Response(
-            200,
-            json={
-                "data": [
-                    {
-                        "id": "qr_dp02_paid_001",
-                        "reference_id": order_id,
-                        "external_id": order_id,
-                        "status": "COMPLETED",
-                        "amount": 249000,
-                        "qr_string": "00020101021254062490005802ID5909BoonTrack6304PAID",
-                    }
-                ]
-            },
-        )
 
     class _FakeXenditClient:
         def __init__(self, *args, **kwargs):
@@ -613,34 +660,44 @@ async def test_dp02_3b_reconcile_provider_already_paid_syncs_without_second_qris
         async def post(self, url, json=None, headers=None, **kwargs):
             return await fake_post(url, json=json, headers=headers, **kwargs)
 
-        async def get(self, url, headers=None, **kwargs):
-            return await fake_get(url, headers=headers, **kwargs)
-
     mock_resolver = AsyncMock(return_value={"payment_config": {"provider": "xendit"}})
-    transport = httpx.ASGITransport(app=app)
-    async with httpx.AsyncClient(transport=transport, base_url="http://testserver") as client:
-        with (
-            patch.object(payment_route, "get_db_connection", side_effect=store.connect),
-            patch("app.core.security.payment_auth_guard.verify_stage2_payment_initiation_request", return_value=_mock_auth_ctx()),
-            patch("app.services.tenant_context_resolver.tenant_context_resolver.resolve_context", mock_resolver),
-            patch("app.services.payment.factory.PaymentAdapterFactory.resolve", return_value=adapter),
-            patch("app.services.payment.gateway_xendit.httpx.AsyncClient", _FakeXenditClient),
-            patch.object(
-                payment_route,
-                "_route_reconciled_paid_to_trusted_settlement_authority",
-                return_value="PERSISTED",
-            ) as mock_settle_auth,
-        ):
-            resp = await client.post(
-                "/api/v1/payments/qris/create",
-                headers={"Idempotency-Key": idemp_key},
-                json={
-                    "tenant_slug": "onlineboost",
-                    "external_id": order_id,
-                    "amount": 249000,
-                    "product_name": "OB-BATCH1-249K",
-                },
-            )
+    with _mock_xendit_qr_http_server(
+        200,
+        {
+            "id": "qr_dp02_paid_001",
+            "reference_id": order_id,
+            "external_id": order_id,
+            "status": "COMPLETED",
+            "amount": 249000,
+            "qr_string": "00020101021254062490005802ID5909BoonTrack6304PAID",
+        },
+    ) as (mock_api_url, _get_paths):
+        adapter.api_url = mock_api_url
+        transport = httpx.ASGITransport(app=app)
+        async with httpx.AsyncClient(transport=transport, base_url="http://testserver") as client:
+            with (
+                patch.object(payment_route, "get_db_connection", side_effect=store.connect),
+                patch("app.core.security.payment_auth_guard.verify_stage2_payment_initiation_request", return_value=_mock_auth_ctx()),
+                patch("app.services.tenant_context_resolver.tenant_context_resolver.resolve_context", mock_resolver),
+                patch("app.services.payment.factory.PaymentAdapterFactory.resolve", return_value=adapter),
+                patch("app.services.payment.gateway_xendit.httpx.AsyncClient", _FakeXenditClient),
+                _isolated_worker_subprocess_patch(priv_hex),
+                patch.object(
+                    payment_route,
+                    "_route_reconciled_paid_to_trusted_settlement_authority",
+                    return_value="PERSISTED",
+                ) as mock_settle_auth,
+            ):
+                resp = await client.post(
+                    "/api/v1/payments/qris/create",
+                    headers={"Idempotency-Key": idemp_key},
+                    json={
+                        "tenant_slug": "onlineboost",
+                        "external_id": order_id,
+                        "amount": 249000,
+                        "product_name": "OB-BATCH1-249K",
+                    },
+                )
 
     assert resp.status_code == 200
     assert resp.json()["status"] == "PAID"
@@ -757,54 +814,49 @@ async def test_dp02_blocker_a_rejects_reference_and_amount_mismatch_no_records0_
     """Blocker A: XenditAdapter.reconcile_dynamic_qris_by_reference uses GET /qr_codes/{id},
     never falls back to records[0], and fails closed on reference_id or amount mismatch.
     """
+    priv_hex, _pub_hex = _generate_ed25519_keypair_hex()
     adapter = XenditAdapter(secret_key="xnd_development_test_secret", is_sandbox=True)
-    observed_urls: List[str] = []
-
-    def _make_client(response_json: Any):
-        class _Client:
-            def __init__(self, *args, **kwargs):
-                pass
-
-            async def __aenter__(self):
-                return self
-
-            async def __aexit__(self, exc_type, exc, tb):
-                return False
-
-            async def get(self, url, headers=None, **kwargs):
-                observed_urls.append(url)
-                return httpx.Response(200, json=response_json)
-
-        return _Client
 
     # 1. Missing qr_id must fail closed
     with pytest.raises(ValueError, match="qr_id is required"):
         await adapter.reconcile_dynamic_qris_by_reference("ORD-TARGET-01", expected_amount=249000)
 
     # 2. Mismatched reference_id/external_id in list must NOT fall back to records[0]
-    with patch(
-        "app.services.payment.gateway_xendit.httpx.AsyncClient",
-        _make_client({"data": [{"id": "qr_other", "reference_id": "ORD-OTHER", "external_id": "ORD-OTHER", "amount": 249000, "status": "ACTIVE"}]}),
+    with (
+        _mock_xendit_qr_http_server(
+            200,
+            {"data": [{"id": "qr_other", "reference_id": "ORD-OTHER", "external_id": "ORD-OTHER", "amount": 249000, "status": "ACTIVE"}]},
+        ) as (mock_api_url, observed_paths),
+        _isolated_worker_subprocess_patch(priv_hex),
     ):
+        adapter.api_url = mock_api_url
         with pytest.raises(RuntimeError, match="XENDIT_RECONCILIATION_REFERENCE_MISMATCH"):
             await adapter.reconcile_dynamic_qris_by_reference("ORD-TARGET-01", expected_amount=249000, qr_id="qr_other")
 
-    assert observed_urls[-1].endswith("/qr_codes/qr_other")
-    assert "?reference_id=" not in observed_urls[-1]
+    assert observed_paths[-1] == "/qr_codes/qr_other"
+    assert "?reference_id=" not in observed_paths[-1]
 
     # 3. Blocker B: Contradictory reference_id vs external_id must be rejected
-    with patch(
-        "app.services.payment.gateway_xendit.httpx.AsyncClient",
-        _make_client({"id": "qr_contradict", "reference_id": "ORD-TARGET-01", "external_id": "ORD-OTHER-99", "amount": 249000, "status": "ACTIVE"}),
+    with (
+        _mock_xendit_qr_http_server(
+            200,
+            {"id": "qr_contradict", "reference_id": "ORD-TARGET-01", "external_id": "ORD-OTHER-99", "amount": 249000, "status": "ACTIVE"},
+        ) as (mock_api_url, _),
+        _isolated_worker_subprocess_patch(priv_hex),
     ):
+        adapter.api_url = mock_api_url
         with pytest.raises(RuntimeError, match="XENDIT_RECONCILIATION_REFERENCE_MISMATCH"):
             await adapter.reconcile_dynamic_qris_by_reference("ORD-TARGET-01", expected_amount=249000, qr_id="qr_contradict")
 
     # 4. Mismatched amount must fail closed
-    with patch(
-        "app.services.payment.gateway_xendit.httpx.AsyncClient",
-        _make_client({"id": "qr_amt_bad", "reference_id": "ORD-TARGET-02", "external_id": "ORD-TARGET-02", "amount": 1000, "status": "ACTIVE"}),
+    with (
+        _mock_xendit_qr_http_server(
+            200,
+            {"id": "qr_amt_bad", "reference_id": "ORD-TARGET-02", "external_id": "ORD-TARGET-02", "amount": 1000, "status": "ACTIVE"},
+        ) as (mock_api_url, _),
+        _isolated_worker_subprocess_patch(priv_hex),
     ):
+        adapter.api_url = mock_api_url
         with pytest.raises(RuntimeError, match="XENDIT_RECONCILIATION_AMOUNT_MISMATCH"):
             await adapter.reconcile_dynamic_qris_by_reference("ORD-TARGET-02", expected_amount=249000, qr_id="qr_amt_bad")
 
@@ -911,62 +963,40 @@ async def test_dp02_blocker_b_settled_amount_validation_and_safe_recovery_on_aut
 
 @pytest.mark.asyncio
 async def test_dp02_blocker_c_authenticated_provider_reconciliation_no_spoof_no_fallback():
-    """P0-1 & P0 Blocker B:
-    - Direct AuthenticatedProviderRetrievalProof(...) construction is forbidden (PermissionError).
-    - Calling mint_authenticated_provider_retrieval_proof(...) outside gateway_xendit is forbidden (PermissionError).
-    - S2S reconciliation obtains proof exclusively via XenditAdapter.reconcile_dynamic_qris_by_reference()
-      and validates currency/business_id without local fallbacks.
+    """P0-1 Process-Isolated Asymmetric Ed25519 Signer & Negative Security Tests:
+    1. API process modules (provenance_authority, gateway_xendit, payment) hold ZERO private keys,
+       ZERO HMAC signing secrets, and ZERO mint functions.
+    2. In-process forged AuthenticatedProviderRetrievalProof is rejected with UNTRUSTED_S2S_RETRIEVAL_PROOF.
+    3. Tampering 1 byte in raw_payload or metadata after worker signing is rejected with UNTRUSTED_S2S_RETRIEVAL_PROOF.
+    4. Real isolated worker subprocess signs with Ed25519 private key -> public-key-only boundary verifies
+       and issues capability (and still enforces currency/business_id without local fallbacks).
     """
+    from app.core.security import provenance_authority
     from app.core.security.provenance_authority import (
         AuthenticatedProviderRetrievalProof,
         SettlementProvenanceError,
         TrustedSettlementVerificationBoundary,
-        mint_authenticated_provider_retrieval_proof,
     )
+    from app.services.payment import gateway_xendit
 
-    # 0a. Direct constructor call must be rejected
-    with pytest.raises(PermissionError, match="DIRECT_PROOF_CONSTRUCTION_FORBIDDEN"):
-        AuthenticatedProviderRetrievalProof(
-            provider="XENDIT",
-            adapter_origin="XenditAdapter.reconcile_dynamic_qris_by_reference",
-            request_method="GET",
-            request_path="/qr_codes/qr_s2s_001",
-            api_version="2022-07-31",
-            http_status=200,
-            qr_id="qr_s2s_001",
-            raw_payload={"id": "qr_s2s_001"},
-        )
+    # Negative Test 1: Inspect dir() of API process modules for zero signing keys / minters
+    for mod in (provenance_authority, gateway_xendit, payment_route):
+        attrs = dir(mod)
+        assert "_S2S_RETRIEVAL_PROOF_MINT_CAPABILITY" not in attrs
+        assert "_S2S_RETRIEVAL_PROOF_HMAC_KEY" not in attrs
+        assert "_compute_s2s_retrieval_proof_seal" not in attrs
+        assert "mint_authenticated_provider_retrieval_proof" not in attrs
+        assert not any("S2S_SIGNER_PRIVATE_KEY" in a for a in attrs)
 
-    # 0b. Calling minter outside app.services.payment.gateway_xendit must be rejected
-    with pytest.raises(PermissionError, match="UNAUTHORIZED_S2S_PROOF_MINTER"):
-        mint_authenticated_provider_retrieval_proof(
-            provider="XENDIT",
-            adapter_origin="XenditAdapter.reconcile_dynamic_qris_by_reference",
-            request_method="GET",
-            request_path="/qr_codes/qr_s2s_001",
-            api_version="2022-07-31",
-            http_status=200,
-            qr_id="qr_s2s_001",
-            raw_payload={"id": "qr_s2s_001"},
-        )
-
+    priv_hex, pub_hex = _generate_ed25519_keypair_hex()
     adapter = XenditAdapter(secret_key="xnd_development_test_secret", is_sandbox=True)
 
-    async def _reconcile_with_payload(payload: Dict[str, Any]) -> AuthenticatedProviderRetrievalProof:
-        class _Client:
-            def __init__(self, *args, **kwargs):
-                pass
-
-            async def __aenter__(self):
-                return self
-
-            async def __aexit__(self, exc_type, exc, tb):
-                return False
-
-            async def get(self, url, headers=None, **kwargs):
-                return httpx.Response(200, json=payload)
-
-        with patch("app.services.payment.gateway_xendit.httpx.AsyncClient", _Client):
+    async def _reconcile_via_isolated_worker(payload: Dict[str, Any]) -> AuthenticatedProviderRetrievalProof:
+        with (
+            _mock_xendit_qr_http_server(200, payload) as (mock_api_url, _),
+            _isolated_worker_subprocess_patch(priv_hex),
+        ):
+            adapter.api_url = mock_api_url
             rec = await adapter.reconcile_dynamic_qris_by_reference(
                 "ORD-DP02-S2S-001",
                 expected_amount=249000,
@@ -986,9 +1016,10 @@ async def test_dp02_blocker_c_authenticated_provider_reconciliation_no_spoof_no_
         verified_at_utc="2026-12-06T12:00:00+00:00",
         expected_currency="IDR",
         expected_qr_id="qr_s2s_001",
+        s2s_reconcile_public_key=pub_hex,
     )
 
-    # 0c. Plain dict without AuthenticatedProviderRetrievalProof must be rejected
+    # Negative Test 2a: Plain dict without AuthenticatedProviderRetrievalProof must be rejected
     with pytest.raises(SettlementProvenanceError, match="AuthenticatedProviderRetrievalProof"):
         TrustedSettlementVerificationBoundary.verify_authenticated_provider_reconciliation(
             retrieval_proof={
@@ -1003,8 +1034,67 @@ async def test_dp02_blocker_c_authenticated_provider_reconciliation_no_spoof_no_
             **common,
         )
 
+    # Negative Test 2b: In-process forged AuthenticatedProviderRetrievalProof must be rejected
+    forged_proof = AuthenticatedProviderRetrievalProof(
+        provider="XENDIT",
+        adapter_origin="xendit_s2s_signer_worker",
+        request_method="GET",
+        request_path="/qr_codes/qr_s2s_001",
+        api_version="2022-07-31",
+        http_status=200,
+        qr_id="qr_s2s_001",
+        raw_payload={
+            "id": "qr_s2s_001",
+            "reference_id": "ORD-DP02-S2S-001",
+            "external_id": "ORD-DP02-S2S-001",
+            "status": "COMPLETED",
+            "amount": 249000,
+            "currency": "IDR",
+            "business_id": "biz_acct_001",
+        },
+        signer_key_id="forged-key",
+        signature="AAAA" * 21,
+    )
+    with pytest.raises(SettlementProvenanceError) as exc_forged:
+        TrustedSettlementVerificationBoundary.verify_authenticated_provider_reconciliation(
+            retrieval_proof=forged_proof,
+            **common,
+        )
+    assert exc_forged.value.error_code == "UNTRUSTED_S2S_RETRIEVAL_PROOF"
+
+    # Negative Test 3: Tampering 1 byte in raw_payload or metadata after worker signing must be rejected
+    valid_proof = await _reconcile_via_isolated_worker({
+        "id": "qr_s2s_001",
+        "reference_id": "ORD-DP02-S2S-001",
+        "external_id": "ORD-DP02-S2S-001",
+        "status": "COMPLETED",
+        "amount": 249000,
+        "currency": "IDR",
+        "business_id": "biz_acct_001",
+    })
+    tampered_payload = dict(valid_proof.raw_payload)
+    tampered_payload["amount"] = 249001
+    tampered_proof = AuthenticatedProviderRetrievalProof(
+        provider=valid_proof.provider,
+        adapter_origin=valid_proof.adapter_origin,
+        request_method=valid_proof.request_method,
+        request_path=valid_proof.request_path,
+        api_version=valid_proof.api_version,
+        http_status=valid_proof.http_status,
+        qr_id=valid_proof.qr_id,
+        raw_payload=tampered_payload,
+        signer_key_id=valid_proof.signer_key_id,
+        signature=valid_proof.signature,
+    )
+    with pytest.raises(SettlementProvenanceError) as exc_tampered:
+        TrustedSettlementVerificationBoundary.verify_authenticated_provider_reconciliation(
+            retrieval_proof=tampered_proof,
+            **common,
+        )
+    assert exc_tampered.value.error_code == "UNTRUSTED_S2S_RETRIEVAL_PROOF"
+
     # 1. Missing currency from provider response must fail closed (no local 'IDR' fallback)
-    proof_no_curr = await _reconcile_with_payload({
+    proof_no_curr = await _reconcile_via_isolated_worker({
         "id": "qr_s2s_001",
         "reference_id": "ORD-DP02-S2S-001",
         "external_id": "ORD-DP02-S2S-001",
@@ -1019,7 +1109,7 @@ async def test_dp02_blocker_c_authenticated_provider_reconciliation_no_spoof_no_
         )
 
     # 2. Mismatched business_id must fail closed
-    proof_bad_biz = await _reconcile_with_payload({
+    proof_bad_biz = await _reconcile_via_isolated_worker({
         "id": "qr_s2s_001",
         "reference_id": "ORD-DP02-S2S-001",
         "external_id": "ORD-DP02-S2S-001",
@@ -1034,18 +1124,9 @@ async def test_dp02_blocker_c_authenticated_provider_reconciliation_no_spoof_no_
             **common,
         )
 
-    # 3. Valid complete provider response from XenditAdapter issues S2S capability
-    proof_valid = await _reconcile_with_payload({
-        "id": "qr_s2s_001",
-        "reference_id": "ORD-DP02-S2S-001",
-        "external_id": "ORD-DP02-S2S-001",
-        "status": "COMPLETED",
-        "amount": 249000,
-        "currency": "IDR",
-        "business_id": "biz_acct_001",
-    })
+    # 3. Valid worker-signed proof issues S2S capability using public-key-only verification
     cap = TrustedSettlementVerificationBoundary.verify_authenticated_provider_reconciliation(
-        retrieval_proof=proof_valid,
+        retrieval_proof=valid_proof,
         **common,
     )
     assert cap.proof_source == "VERIFIED_PG_S2S_RECONCILIATION_ADAPTER"
@@ -1093,8 +1174,8 @@ async def test_dp02_p0_blocker_a_known_qrid_404_fails_closed_zero_second_qris():
     conn.commit()
     conn.close()
 
+    priv_hex, _pub_hex = _generate_ed25519_keypair_hex()
     post_calls = 0
-    get_urls: List[str] = []
 
     class _Fake404Client:
         def __init__(self, *args, **kwargs):
@@ -1111,35 +1192,37 @@ async def test_dp02_p0_blocker_a_known_qrid_404_fails_closed_zero_second_qris():
             post_calls += 1
             raise AssertionError("Must NEVER call POST /qr_codes when reconciliation returns 404")
 
-        async def get(self, url, headers=None, **kwargs):
-            get_urls.append(url)
-            return httpx.Response(404, json={"error_code": "QR_CODE_NOT_FOUND", "message": "Not found"})
-
     mock_resolver = AsyncMock(return_value={"payment_config": {"provider": "xendit"}})
-    transport = httpx.ASGITransport(app=app)
-    async with httpx.AsyncClient(transport=transport, base_url="http://testserver") as client:
-        with (
-            patch.object(payment_route, "get_db_connection", side_effect=store.connect),
-            patch("app.core.security.payment_auth_guard.verify_stage2_payment_initiation_request", return_value=_mock_auth_ctx()),
-            patch("app.services.tenant_context_resolver.tenant_context_resolver.resolve_context", mock_resolver),
-            patch("app.services.payment.factory.PaymentAdapterFactory.resolve", return_value=adapter),
-            patch("app.services.payment.gateway_xendit.httpx.AsyncClient", _Fake404Client),
-        ):
-            resp = await client.post(
-                "/api/v1/payments/qris/create",
-                headers={"Idempotency-Key": idemp_key},
-                json={
-                    "tenant_slug": "onlineboost",
-                    "external_id": order_id,
-                    "amount": 249000,
-                    "product_name": "OB-BATCH1-249K",
-                },
-            )
+    with _mock_xendit_qr_http_server(
+        404,
+        {"error_code": "QR_CODE_NOT_FOUND", "message": "Not found"},
+    ) as (mock_api_url, get_paths):
+        adapter.api_url = mock_api_url
+        transport = httpx.ASGITransport(app=app)
+        async with httpx.AsyncClient(transport=transport, base_url="http://testserver") as client:
+            with (
+                patch.object(payment_route, "get_db_connection", side_effect=store.connect),
+                patch("app.core.security.payment_auth_guard.verify_stage2_payment_initiation_request", return_value=_mock_auth_ctx()),
+                patch("app.services.tenant_context_resolver.tenant_context_resolver.resolve_context", mock_resolver),
+                patch("app.services.payment.factory.PaymentAdapterFactory.resolve", return_value=adapter),
+                patch("app.services.payment.gateway_xendit.httpx.AsyncClient", _Fake404Client),
+                _isolated_worker_subprocess_patch(priv_hex),
+            ):
+                resp = await client.post(
+                    "/api/v1/payments/qris/create",
+                    headers={"Idempotency-Key": idemp_key},
+                    json={
+                        "tenant_slug": "onlineboost",
+                        "external_id": order_id,
+                        "amount": 249000,
+                        "product_name": "OB-BATCH1-249K",
+                    },
+                )
 
     assert resp.status_code == 503
     assert resp.json()["detail"]["error_code"] == "PAYMENT_INTENT_RECONCILIATION_REQUIRED"
-    assert len(get_urls) == 1
-    assert get_urls[0].endswith("/qr_codes/qr_dp02_404_001")
+    assert len(get_paths) == 1
+    assert get_paths[0] == "/qr_codes/qr_dp02_404_001"
     assert post_calls == 0
 
 
@@ -1182,6 +1265,7 @@ async def test_dp02_p0_2_unsupported_or_empty_provider_status_fails_closed(bad_s
     conn.commit()
     conn.close()
 
+    priv_hex, _pub_hex = _generate_ed25519_keypair_hex()
     post_calls = 0
 
     class _FakeBadStatusClient:
@@ -1199,44 +1283,46 @@ async def test_dp02_p0_2_unsupported_or_empty_provider_status_fails_closed(bad_s
             post_calls += 1
             raise AssertionError("Must NEVER call POST /qr_codes on inconclusive provider status")
 
-        async def get(self, url, headers=None, **kwargs):
-            payload: Dict[str, Any] = {
-                "id": qr_id,
-                "reference_id": order_id,
-                "external_id": order_id,
-                "amount": 249000,
-                "qr_string": "00020101021254062490005802ID5909BoonTrack6304BADS",
-            }
-            if bad_status is not None:
-                payload["status"] = bad_status
-            return httpx.Response(200, json=payload)
-
-    with patch("app.services.payment.gateway_xendit.httpx.AsyncClient", _FakeBadStatusClient):
-        rec = await adapter.reconcile_dynamic_qris_by_reference(order_id, expected_amount=249000, qr_id=qr_id)
-    assert rec["found"] is False
-    assert rec["inconclusive_status"] is True
-    assert rec["error"].startswith("UNSUPPORTED_PROVIDER_STATUS:")
+    bad_payload: Dict[str, Any] = {
+        "id": qr_id,
+        "reference_id": order_id,
+        "external_id": order_id,
+        "amount": 249000,
+        "qr_string": "00020101021254062490005802ID5909BoonTrack6304BADS",
+    }
+    if bad_status is not None:
+        bad_payload["status"] = bad_status
 
     mock_resolver = AsyncMock(return_value={"payment_config": {"provider": "xendit"}})
-    transport = httpx.ASGITransport(app=app)
-    async with httpx.AsyncClient(transport=transport, base_url="http://testserver") as client:
-        with (
-            patch.object(payment_route, "get_db_connection", side_effect=store.connect),
-            patch("app.core.security.payment_auth_guard.verify_stage2_payment_initiation_request", return_value=_mock_auth_ctx()),
-            patch("app.services.tenant_context_resolver.tenant_context_resolver.resolve_context", mock_resolver),
-            patch("app.services.payment.factory.PaymentAdapterFactory.resolve", return_value=adapter),
-            patch("app.services.payment.gateway_xendit.httpx.AsyncClient", _FakeBadStatusClient),
-        ):
-            resp = await client.post(
-                "/api/v1/payments/qris/create",
-                headers={"Idempotency-Key": idemp_key},
-                json={
-                    "tenant_slug": "onlineboost",
-                    "external_id": order_id,
-                    "amount": 249000,
-                    "product_name": "OB-BATCH1-249K",
-                },
-            )
+    with (
+        _mock_xendit_qr_http_server(200, bad_payload) as (mock_api_url, _),
+        _isolated_worker_subprocess_patch(priv_hex),
+    ):
+        adapter.api_url = mock_api_url
+        rec = await adapter.reconcile_dynamic_qris_by_reference(order_id, expected_amount=249000, qr_id=qr_id)
+        assert rec["found"] is False
+        assert rec["inconclusive_status"] is True
+        assert rec["error"].startswith("UNSUPPORTED_PROVIDER_STATUS:")
+
+        transport = httpx.ASGITransport(app=app)
+        async with httpx.AsyncClient(transport=transport, base_url="http://testserver") as client:
+            with (
+                patch.object(payment_route, "get_db_connection", side_effect=store.connect),
+                patch("app.core.security.payment_auth_guard.verify_stage2_payment_initiation_request", return_value=_mock_auth_ctx()),
+                patch("app.services.tenant_context_resolver.tenant_context_resolver.resolve_context", mock_resolver),
+                patch("app.services.payment.factory.PaymentAdapterFactory.resolve", return_value=adapter),
+                patch("app.services.payment.gateway_xendit.httpx.AsyncClient", _FakeBadStatusClient),
+            ):
+                resp = await client.post(
+                    "/api/v1/payments/qris/create",
+                    headers={"Idempotency-Key": idemp_key},
+                    json={
+                        "tenant_slug": "onlineboost",
+                        "external_id": order_id,
+                        "amount": 249000,
+                        "product_name": "OB-BATCH1-249K",
+                    },
+                )
 
     assert resp.status_code == 503
     assert resp.json()["detail"]["error_code"] == "PAYMENT_INTENT_RECONCILIATION_REQUIRED"

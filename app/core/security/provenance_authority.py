@@ -34,8 +34,9 @@ TRUST BOUNDARY & THREAT MODEL DISCLOSURE:
 
 from __future__ import annotations
 
+import base64
 import copy
-from dataclasses import InitVar, dataclass, field
+from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal
 import hashlib
@@ -44,8 +45,6 @@ import json
 import logging
 import math
 import os
-import secrets
-import sys
 from types import MappingProxyType
 
 logger = logging.getLogger("PROVENANCE_AUTHORITY")
@@ -331,10 +330,6 @@ def _compute_capability_seal(fields_without_key: Mapping[str, Any], proof_source
     return hashlib.sha256(canonicalize_rfc8785(payload)).hexdigest()
 
 
-_S2S_RETRIEVAL_PROOF_MINT_CAPABILITY = object()
-_S2S_RETRIEVAL_PROOF_HMAC_KEY = secrets.token_bytes(32)
-
-
 def _freeze_mapping_deep(value: Any) -> Any:
     if isinstance(value, Mapping):
         return MappingProxyType({str(k): _freeze_mapping_deep(v) for k, v in value.items()})
@@ -353,7 +348,7 @@ def _unfreeze_mapping_deep(value: Any) -> Any:
     return value
 
 
-def _compute_s2s_retrieval_proof_seal(
+def build_s2s_retrieval_proof_signing_bytes(
     *,
     provider: str,
     adapter_origin: str,
@@ -362,26 +357,56 @@ def _compute_s2s_retrieval_proof_seal(
     api_version: str,
     http_status: int,
     qr_id: str,
+    signer_key_id: str,
     raw_payload: Mapping[str, Any],
-) -> str:
-    canonical_bytes = canonicalize_rfc8785(
+) -> bytes:
+    """Builds canonical RFC 8785 bytes for Ed25519 signing/verification of S2S provider GET proofs."""
+    return canonicalize_rfc8785(
         {
-            "provider": provider,
-            "adapter_origin": adapter_origin,
-            "request_method": request_method,
-            "request_path": request_path,
-            "api_version": api_version,
-            "http_status": http_status,
-            "qr_id": qr_id,
+            "provider": str(provider),
+            "adapter_origin": str(adapter_origin),
+            "request_method": str(request_method),
+            "request_path": str(request_path),
+            "api_version": str(api_version),
+            "http_status": int(http_status),
+            "qr_id": str(qr_id),
+            "signer_key_id": str(signer_key_id),
             "raw_payload": _unfreeze_mapping_deep(raw_payload),
         }
     )
-    return hmac.new(_S2S_RETRIEVAL_PROOF_HMAC_KEY, canonical_bytes, hashlib.sha256).hexdigest()
+
+
+def _load_s2s_reconcile_ed25519_public_key(raw_key: Optional[str]) -> Ed25519PublicKey:
+    """Loads an Ed25519 public key (hex, base64url/base64, or PEM) for S2S proof verification."""
+    key_str = str(raw_key or "").strip()
+    if not key_str:
+        raise SettlementProvenanceError(
+            "XENDIT_S2S_RECONCILE_PUBLIC_KEY is not configured; fail-closed S2S proof verification.",
+            error_code="UNTRUSTED_S2S_RETRIEVAL_PROOF",
+            http_status=403,
+        )
+    try:
+        if key_str.startswith("-----BEGIN "):
+            loaded = serialization.load_pem_public_key(key_str.encode("utf-8"))
+            if not isinstance(loaded, Ed25519PublicKey):
+                raise ValueError("PEM public key is not Ed25519")
+            return loaded
+        if len(key_str) == 64:
+            return Ed25519PublicKey.from_public_bytes(bytes.fromhex(key_str))
+        padded = key_str + "=" * (-len(key_str) % 4)
+        pub_bytes = base64.urlsafe_b64decode(padded.encode("ascii"))
+        return Ed25519PublicKey.from_public_bytes(pub_bytes)
+    except Exception as exc:
+        raise SettlementProvenanceError(
+            f"Invalid XENDIT_S2S_RECONCILE_PUBLIC_KEY: {exc}",
+            error_code="UNTRUSTED_S2S_RETRIEVAL_PROOF",
+            http_status=403,
+        ) from exc
 
 
 @dataclass(frozen=True)
 class AuthenticatedProviderRetrievalProof:
-    """Structured, sealed evidence produced exclusively by an authenticated S2S provider GET adapter."""
+    """Asymmetric Ed25519-signed evidence produced by the isolated S2S signer worker."""
 
     provider: str
     adapter_origin: str
@@ -391,70 +416,14 @@ class AuthenticatedProviderRetrievalProof:
     http_status: int
     qr_id: str
     raw_payload: Mapping[str, Any]
-    _mint_capability: InitVar[Optional[object]] = None
-    _integrity_seal: str = field(default="", repr=False, compare=False)
+    signer_key_id: str = ""
+    signature: str = ""
 
-    def __post_init__(self, _mint_capability: Optional[object] = None) -> None:
-        if _mint_capability is not _S2S_RETRIEVAL_PROOF_MINT_CAPABILITY:
-            raise PermissionError("DIRECT_PROOF_CONSTRUCTION_FORBIDDEN")
+    def __post_init__(self) -> None:
         if not isinstance(self.raw_payload, Mapping):
             raise TypeError("raw_payload must be a Mapping")
         frozen_payload = _freeze_mapping_deep(dict(self.raw_payload))
         object.__setattr__(self, "raw_payload", frozen_payload)
-        expected_seal = _compute_s2s_retrieval_proof_seal(
-            provider=self.provider,
-            adapter_origin=self.adapter_origin,
-            request_method=self.request_method,
-            request_path=self.request_path,
-            api_version=self.api_version,
-            http_status=self.http_status,
-            qr_id=self.qr_id,
-            raw_payload=self.raw_payload,
-        )
-        if not self._integrity_seal or not hmac.compare_digest(self._integrity_seal, expected_seal):
-            raise PermissionError("INVALID_S2S_RETRIEVAL_PROOF_SEAL")
-
-
-def mint_authenticated_provider_retrieval_proof(
-    *,
-    provider: str,
-    adapter_origin: str,
-    request_method: str,
-    request_path: str,
-    api_version: str,
-    http_status: int,
-    qr_id: str,
-    raw_payload: Mapping[str, Any],
-) -> AuthenticatedProviderRetrievalProof:
-    """Internal minter restricted exclusively to `app.services.payment.gateway_xendit`."""
-    caller_module = sys._getframe(1).f_globals.get("__name__")
-    if caller_module != "app.services.payment.gateway_xendit":
-        raise PermissionError("UNAUTHORIZED_S2S_PROOF_MINTER")
-    if not isinstance(raw_payload, Mapping):
-        raise TypeError("raw_payload must be a Mapping")
-    payload_copy = copy.deepcopy(dict(raw_payload))
-    seal = _compute_s2s_retrieval_proof_seal(
-        provider=provider,
-        adapter_origin=adapter_origin,
-        request_method=request_method,
-        request_path=request_path,
-        api_version=api_version,
-        http_status=http_status,
-        qr_id=qr_id,
-        raw_payload=payload_copy,
-    )
-    return AuthenticatedProviderRetrievalProof(
-        provider=provider,
-        adapter_origin=adapter_origin,
-        request_method=request_method,
-        request_path=request_path,
-        api_version=api_version,
-        http_status=http_status,
-        qr_id=qr_id,
-        raw_payload=payload_copy,
-        _mint_capability=_S2S_RETRIEVAL_PROOF_MINT_CAPABILITY,
-        _integrity_seal=seal,
-    )
 
 
 @dataclass(frozen=True)
@@ -944,6 +913,7 @@ class TrustedSettlementVerificationBoundary:
         expected_currency: str = "IDR",
         expected_qr_id: Optional[str] = None,
         rail_type: str = "NATIVE_PG",
+        s2s_reconcile_public_key: Optional[str] = None,
     ) -> VerifiedSettlementCapability:
         """Validates an authenticated server-to-server provider API GET retrieval proof
         (`AuthenticatedProviderRetrievalProof`) and issues a `VerifiedSettlementCapability`
@@ -978,12 +948,14 @@ class TrustedSettlementVerificationBoundary:
             )
         if (
             str(retrieval_proof.provider or "").strip().upper() != norm_provider
-            or retrieval_proof.adapter_origin != "XenditAdapter.reconcile_dynamic_qris_by_reference"
+            or retrieval_proof.adapter_origin != "xendit_s2s_signer_worker"
             or retrieval_proof.request_method != "GET"
             or retrieval_proof.api_version != "2022-07-31"
             or retrieval_proof.http_status != 200
             or not str(retrieval_proof.qr_id or "").strip()
             or retrieval_proof.request_path != f"/qr_codes/{str(retrieval_proof.qr_id).strip()}"
+            or not str(retrieval_proof.signer_key_id or "").strip()
+            or not str(retrieval_proof.signature or "").strip()
             or not isinstance(retrieval_proof.raw_payload, Mapping)
         ):
             raise SettlementProvenanceError(
@@ -992,7 +964,13 @@ class TrustedSettlementVerificationBoundary:
                 http_status=403,
             )
 
-        expected_seal = _compute_s2s_retrieval_proof_seal(
+        raw_pub_key = (
+            s2s_reconcile_public_key
+            if s2s_reconcile_public_key is not None
+            else os.getenv("XENDIT_S2S_RECONCILE_PUBLIC_KEY", "")
+        )
+        pub_key = _load_s2s_reconcile_ed25519_public_key(raw_pub_key)
+        signing_bytes = build_s2s_retrieval_proof_signing_bytes(
             provider=retrieval_proof.provider,
             adapter_origin=retrieval_proof.adapter_origin,
             request_method=retrieval_proof.request_method,
@@ -1000,16 +978,20 @@ class TrustedSettlementVerificationBoundary:
             api_version=retrieval_proof.api_version,
             http_status=retrieval_proof.http_status,
             qr_id=retrieval_proof.qr_id,
+            signer_key_id=retrieval_proof.signer_key_id,
             raw_payload=retrieval_proof.raw_payload,
         )
-        if not retrieval_proof._integrity_seal or not hmac.compare_digest(
-            retrieval_proof._integrity_seal, expected_seal
-        ):
+        try:
+            sig_str = str(retrieval_proof.signature).strip()
+            sig_padded = sig_str + "=" * (-len(sig_str) % 4)
+            sig_bytes = base64.urlsafe_b64decode(sig_padded.encode("ascii"))
+            pub_key.verify(sig_bytes, signing_bytes)
+        except Exception as sig_err:
             raise SettlementProvenanceError(
-                "AuthenticatedProviderRetrievalProof HMAC integrity seal verification failed.",
+                f"AuthenticatedProviderRetrievalProof Ed25519 signature verification failed: {sig_err}",
                 error_code="UNTRUSTED_S2S_RETRIEVAL_PROOF",
                 http_status=403,
-            )
+            ) from sig_err
 
         provider_response = retrieval_proof.raw_payload
 
