@@ -149,7 +149,7 @@ def _route_reconciled_paid_to_trusted_settlement_authority(
         provider="XENDIT",
         credential_profile_id=selected_profile.credential_profile_id,
         expected_provider_account_id=selected_profile.expected_provider_account_id,
-        provider_response=raw_rec,
+        retrieval_proof=rec.get("retrieval_proof"),
         authoritative_order_id=order_id,
         authoritative_canonical_tenant_id=persisted_order["canonical_tenant_id"],
         authoritative_order_amount=order_expected_amount,
@@ -686,6 +686,21 @@ async def create_dynamic_qris_endpoint(
                                         "message": f"Provider transaction for '{order_id}' is '{prov_status}'.",
                                     },
                                 )
+
+                    # Fail-closed: ANY non-conclusive reconciliation outcome (including found=False / HTTP 404,
+                    # empty response, unknown status, ACTIVE without QR, or adapter without reconciliation)
+                    # MUST NEVER fall through to create_dynamic_qris().
+                    _close_db_conn_quietly()
+                    raise HTTPException(
+                        status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                        detail={
+                            "error_code": "PAYMENT_INTENT_RECONCILIATION_REQUIRED",
+                            "message": (
+                                f"Reconciliation for '{order_id}' (state='{init_state}', qr_id='{known_qr_id}') "
+                                "did not confirm an active QR or settled payment; fail-closed to prevent duplicate QRIS."
+                            ),
+                        },
+                    )
     except HTTPException:
         _close_db_conn_quietly()
         raise

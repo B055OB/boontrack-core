@@ -18,6 +18,7 @@ import logging
 from typing import Dict, Any, Optional, List
 import httpx
 
+from app.core.security.provenance_authority import AuthenticatedProviderRetrievalProof
 from app.services.payment.base import (
     PaymentAdapter,
     PaymentConfigurationError,
@@ -379,10 +380,21 @@ class XenditAdapter(PaymentAdapter):
             else ""
         )
         exp = str(matched.get("expires_at") or matched.get("expired_at") or "")
+        resolved_qr_id = str(matched.get("id") or matched.get("qr_id") or clean_qr_id)
+        retrieval_proof = AuthenticatedProviderRetrievalProof(
+            provider="XENDIT",
+            adapter_origin="XenditAdapter.reconcile_dynamic_qris_by_reference",
+            request_method="GET",
+            request_path=f"/qr_codes/{clean_qr_id}",
+            api_version="2022-07-31",
+            http_status=resp.status_code,
+            qr_id=resolved_qr_id,
+            raw_payload=matched,
+        )
         return {
             "found": True,
             "status": norm_status,
-            "qr_id": str(matched.get("id") or matched.get("qr_id") or clean_ref),
+            "qr_id": resolved_qr_id,
             "qr_string": qr_string,
             "qr_code_url": qr_code_url,
             "amount": parsed_amount,
@@ -390,6 +402,7 @@ class XenditAdapter(PaymentAdapter):
             "expired_at": exp,
             "external_id": str(matched.get("external_id") or matched.get("reference_id") or clean_ref),
             "raw_response": matched,
+            "retrieval_proof": retrieval_proof,
         }
 
     async def check_status(self, transaction_id: str) -> TransactionStatusResponse:

@@ -910,14 +910,28 @@ async def test_dp02_blocker_b_settled_amount_validation_and_safe_recovery_on_aut
 
 
 def test_dp02_blocker_c_authenticated_provider_reconciliation_no_spoof_no_fallback():
-    """Blocker C: TrustedSettlementVerificationBoundary.verify_authenticated_provider_reconciliation
-    validates S2S provider GET response without x-callback-token spoofing and without local
-    currency/business_id fallbacks.
+    """P0 Blocker B: TrustedSettlementVerificationBoundary.verify_authenticated_provider_reconciliation
+    requires an AuthenticatedProviderRetrievalProof (rejecting plain dicts), validates S2S provider GET
+    without x-callback-token spoofing or local currency/business_id fallbacks, and mints capability
+    with dedicated S2S provenance identity.
     """
     from app.core.security.provenance_authority import (
+        AuthenticatedProviderRetrievalProof,
         SettlementProvenanceError,
         TrustedSettlementVerificationBoundary,
     )
+
+    def _make_proof(payload: Dict[str, Any], qr_id: str = "qr_s2s_001") -> AuthenticatedProviderRetrievalProof:
+        return AuthenticatedProviderRetrievalProof(
+            provider="XENDIT",
+            adapter_origin="XenditAdapter.reconcile_dynamic_qris_by_reference",
+            request_method="GET",
+            request_path=f"/qr_codes/{qr_id}",
+            api_version="2022-07-31",
+            http_status=200,
+            qr_id=qr_id,
+            raw_payload=payload,
+        )
 
     tenant_uuid = str(uuid.uuid4())
     common = dict(
@@ -933,24 +947,39 @@ def test_dp02_blocker_c_authenticated_provider_reconciliation_no_spoof_no_fallba
         expected_qr_id="qr_s2s_001",
     )
 
+    # 0. Plain dict without AuthenticatedProviderRetrievalProof must be rejected
+    with pytest.raises(SettlementProvenanceError, match="AuthenticatedProviderRetrievalProof"):
+        TrustedSettlementVerificationBoundary.verify_authenticated_provider_reconciliation(
+            retrieval_proof={
+                "id": "qr_s2s_001",
+                "reference_id": "ORD-DP02-S2S-001",
+                "external_id": "ORD-DP02-S2S-001",
+                "status": "COMPLETED",
+                "amount": 249000,
+                "currency": "IDR",
+                "business_id": "biz_acct_001",
+            },
+            **common,
+        )
+
     # 1. Missing currency from provider response must fail closed (no local 'IDR' fallback)
     with pytest.raises(SettlementProvenanceError, match="missing mandatory currency"):
         TrustedSettlementVerificationBoundary.verify_authenticated_provider_reconciliation(
-            provider_response={
+            retrieval_proof=_make_proof({
                 "id": "qr_s2s_001",
                 "reference_id": "ORD-DP02-S2S-001",
                 "external_id": "ORD-DP02-S2S-001",
                 "status": "COMPLETED",
                 "amount": 249000,
                 "business_id": "biz_acct_001",
-            },
+            }),
             **common,
         )
 
     # 2. Mismatched business_id must fail closed
     with pytest.raises(SettlementProvenanceError, match="business_id"):
         TrustedSettlementVerificationBoundary.verify_authenticated_provider_reconciliation(
-            provider_response={
+            retrieval_proof=_make_proof({
                 "id": "qr_s2s_001",
                 "reference_id": "ORD-DP02-S2S-001",
                 "external_id": "ORD-DP02-S2S-001",
@@ -958,13 +987,13 @@ def test_dp02_blocker_c_authenticated_provider_reconciliation_no_spoof_no_fallba
                 "amount": 249000,
                 "currency": "IDR",
                 "business_id": "biz_acct_WRONG",
-            },
+            }),
             **common,
         )
 
-    # 3. Valid complete provider response issues S2S capability cleanly
+    # 3. Valid complete provider response with AuthenticatedProviderRetrievalProof issues S2S capability
     cap = TrustedSettlementVerificationBoundary.verify_authenticated_provider_reconciliation(
-        provider_response={
+        retrieval_proof=_make_proof({
             "id": "qr_s2s_001",
             "reference_id": "ORD-DP02-S2S-001",
             "external_id": "ORD-DP02-S2S-001",
@@ -972,10 +1001,99 @@ def test_dp02_blocker_c_authenticated_provider_reconciliation_no_spoof_no_fallba
             "amount": 249000,
             "currency": "IDR",
             "business_id": "biz_acct_001",
-        },
+        }),
         **common,
     )
+    assert cap.proof_source == "VERIFIED_PG_S2S_RECONCILIATION_ADAPTER"
+    assert cap.verification_method == "XENDIT_AUTHENTICATED_API_RECONCILIATION"
     assert cap.actor_principal == "pg_s2s_reconcile:xendit:prof_xendit_sbx"
     assert cap.event_id == "s2s_reconcile:qr_s2s_001"
     assert cap.provider_event_id == "qr_s2s_001"
     assert cap.verified_amount == 249000
+
+
+@pytest.mark.asyncio
+async def test_dp02_p0_blocker_a_known_qrid_404_fails_closed_zero_second_qris():
+    """P0 Blocker A: Intent in INITIATING/PROVIDER_UNKNOWN with known qr_id -> GET /qr_codes/{qr_id}
+    returns HTTP 404 (found: False) -> endpoint MUST fail-closed (HTTP 503 PAYMENT_INTENT_RECONCILIATION_REQUIRED)
+    and NEVER fall through to create_dynamic_qris() (0 POST /qr_codes calls).
+    """
+    store = _InProcessDurableIntentStore()
+    svc = PaymentIntentLifecycleService()
+    order_id = f"ORD-DP02-404-{uuid.uuid4().hex[:8]}"
+    idemp_key = f"ik-dp02-404-{uuid.uuid4().hex[:8]}"
+    adapter = XenditAdapter(secret_key="xnd_development_test_secret", is_sandbox=True)
+
+    conn = store.connect()
+    seeded_req = payment_route.CreateDynamicQRISRequest(
+        tenant_slug="onlineboost",
+        external_id=order_id,
+        amount=249000,
+        product_name="OB-BATCH1-249K",
+    )
+    svc.initiate_or_reconcile_intent(
+        tenant_id="onlineboost",
+        order_id=order_id,
+        amount=249000,
+        idempotency_key=idemp_key,
+        request_payload=seeded_req.model_dump(),
+        db_conn=conn,
+    )
+    svc.mark_provider_result(
+        idempotency_key=idemp_key,
+        success=False,
+        is_timeout_or_5xx=True,
+        provider_ref="qr_dp02_404_001",
+        db_conn=conn,
+    )
+    conn.commit()
+    conn.close()
+
+    post_calls = 0
+    get_urls: List[str] = []
+
+    class _Fake404Client:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, exc_type, exc, tb):
+            return False
+
+        async def post(self, url, json=None, headers=None, **kwargs):
+            nonlocal post_calls
+            post_calls += 1
+            raise AssertionError("Must NEVER call POST /qr_codes when reconciliation returns 404")
+
+        async def get(self, url, headers=None, **kwargs):
+            get_urls.append(url)
+            return httpx.Response(404, json={"error_code": "QR_CODE_NOT_FOUND", "message": "Not found"})
+
+    mock_resolver = AsyncMock(return_value={"payment_config": {"provider": "xendit"}})
+    transport = httpx.ASGITransport(app=app)
+    async with httpx.AsyncClient(transport=transport, base_url="http://testserver") as client:
+        with (
+            patch.object(payment_route, "get_db_connection", side_effect=store.connect),
+            patch("app.core.security.payment_auth_guard.verify_stage2_payment_initiation_request", return_value=_mock_auth_ctx()),
+            patch("app.services.tenant_context_resolver.tenant_context_resolver.resolve_context", mock_resolver),
+            patch("app.services.payment.factory.PaymentAdapterFactory.resolve", return_value=adapter),
+            patch("app.services.payment.gateway_xendit.httpx.AsyncClient", _Fake404Client),
+        ):
+            resp = await client.post(
+                "/api/v1/payments/qris/create",
+                headers={"Idempotency-Key": idemp_key},
+                json={
+                    "tenant_slug": "onlineboost",
+                    "external_id": order_id,
+                    "amount": 249000,
+                    "product_name": "OB-BATCH1-249K",
+                },
+            )
+
+    assert resp.status_code == 503
+    assert resp.json()["detail"]["error_code"] == "PAYMENT_INTENT_RECONCILIATION_REQUIRED"
+    assert len(get_urls) == 1
+    assert get_urls[0].endswith("/qr_codes/qr_dp02_404_001")
+    assert post_calls == 0

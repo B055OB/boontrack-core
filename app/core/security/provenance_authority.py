@@ -106,12 +106,13 @@ STAGE3_NATIVE_PG_ALLOWED_PROVIDERS: FrozenSet[str] = frozenset(
 STAGE3_NATIVE_PG_ALLOWED_VERIFICATION_METHODS: FrozenSet[str] = frozenset(
     {
         "XENDIT_CALLBACK_TOKEN",
+        "XENDIT_AUTHENTICATED_API_RECONCILIATION",
         "MIDTRANS_SHA512",
         "DUITKU_CALLBACK_HMAC_SHA256",
     }
 )
 STAGE3_NATIVE_PG_PROVIDER_METHOD_MAP: Mapping[str, FrozenSet[str]] = {
-    "XENDIT": frozenset({"XENDIT_CALLBACK_TOKEN"}),
+    "XENDIT": frozenset({"XENDIT_CALLBACK_TOKEN", "XENDIT_AUTHENTICATED_API_RECONCILIATION"}),
     "MIDTRANS": frozenset({"MIDTRANS_SHA512"}),
     "DUITKU": frozenset({"DUITKU_CALLBACK_HMAC_SHA256"}),
 }
@@ -136,6 +137,7 @@ ALLOWED_VERIFICATION_METHODS: FrozenSet[str] = STAGE3_NATIVE_PG_ALLOWED_VERIFICA
 ALLOWED_PROOF_SOURCES: FrozenSet[str] = frozenset(
     {
         "VERIFIED_PG_WEBHOOK_ADAPTER",
+        "VERIFIED_PG_S2S_RECONCILIATION_ADAPTER",
         "VERIFIED_MAKER_CHECKER_AUTHORITY",
     }
 )
@@ -323,6 +325,20 @@ def _compute_capability_seal(fields_without_key: Mapping[str, Any], proof_source
     payload = dict(fields_without_key)
     payload["_proof_source"] = proof_source
     return hashlib.sha256(canonicalize_rfc8785(payload)).hexdigest()
+
+
+@dataclass(frozen=True)
+class AuthenticatedProviderRetrievalProof:
+    """Structured evidence produced exclusively by an authenticated S2S provider GET adapter."""
+
+    provider: str
+    adapter_origin: str
+    request_method: str
+    request_path: str
+    api_version: str
+    http_status: int
+    qr_id: str
+    raw_payload: Mapping[str, Any]
 
 
 @dataclass(frozen=True)
@@ -803,7 +819,7 @@ class TrustedSettlementVerificationBoundary:
         provider: str,
         credential_profile_id: str,
         expected_provider_account_id: str,
-        provider_response: Mapping[str, Any],
+        retrieval_proof: Any,
         authoritative_order_id: str,
         authoritative_canonical_tenant_id: str,
         authoritative_order_amount: int,
@@ -813,9 +829,10 @@ class TrustedSettlementVerificationBoundary:
         expected_qr_id: Optional[str] = None,
         rail_type: str = "NATIVE_PG",
     ) -> VerifiedSettlementCapability:
-        """Validates an authenticated server-to-server provider API GET response (retrieved via
-        Core's provider Secret API Key) and issues a `VerifiedSettlementCapability` without
-        synthesizing or spoofing webhook callback tokens or fallback fields.
+        """Validates an authenticated server-to-server provider API GET retrieval proof
+        (`AuthenticatedProviderRetrievalProof`) and issues a `VerifiedSettlementCapability`
+        with dedicated S2S provenance (`VERIFIED_PG_S2S_RECONCILIATION_ADAPTER` /
+        `XENDIT_AUTHENTICATED_API_RECONCILIATION`). Rejects plain mappings or unauthenticated payloads.
         """
         if rail_type in LOCKED_RAIL_TYPES:
             raise SettlementProvenanceError(
@@ -837,11 +854,29 @@ class TrustedSettlementVerificationBoundary:
                 http_status=403,
             )
 
-        if not isinstance(provider_response, Mapping):
+        if not isinstance(retrieval_proof, AuthenticatedProviderRetrievalProof):
             raise SettlementProvenanceError(
-                "provider_response must be a mapping.",
-                error_code="PROVENANCE_INVALID_PAYLOAD",
+                "verify_authenticated_provider_reconciliation requires an AuthenticatedProviderRetrievalProof; plain mappings are rejected.",
+                error_code="UNTRUSTED_S2S_RETRIEVAL_PROOF",
+                http_status=403,
             )
+        if (
+            str(retrieval_proof.provider or "").strip().upper() != norm_provider
+            or retrieval_proof.adapter_origin != "XenditAdapter.reconcile_dynamic_qris_by_reference"
+            or retrieval_proof.request_method != "GET"
+            or retrieval_proof.api_version != "2022-07-31"
+            or retrieval_proof.http_status != 200
+            or not str(retrieval_proof.qr_id or "").strip()
+            or retrieval_proof.request_path != f"/qr_codes/{str(retrieval_proof.qr_id).strip()}"
+            or not isinstance(retrieval_proof.raw_payload, Mapping)
+        ):
+            raise SettlementProvenanceError(
+                "AuthenticatedProviderRetrievalProof failed S2S retrieval metadata validation.",
+                error_code="UNTRUSTED_S2S_RETRIEVAL_PROOF",
+                http_status=403,
+            )
+
+        provider_response = retrieval_proof.raw_payload
 
         profile_id = str(credential_profile_id or "").strip()
         expected_acct = str(expected_provider_account_id or "").strip()
@@ -939,7 +974,8 @@ class TrustedSettlementVerificationBoundary:
 
         event_id = f"s2s_reconcile:{qr_id}"
         provider_event_id = qr_id
-        verification_method = "XENDIT_CALLBACK_TOKEN" if norm_provider == "XENDIT" else sorted(STAGE3_NATIVE_PG_PROVIDER_METHOD_MAP[norm_provider])[0]
+        verification_method = "XENDIT_AUTHENTICATED_API_RECONCILIATION"
+        proof_source = "VERIFIED_PG_S2S_RECONCILIATION_ADAPTER"
         bound_actor_principal = f"pg_s2s_reconcile:{norm_provider.lower()}:{profile_id}"
 
         base_fields = {
@@ -960,10 +996,10 @@ class TrustedSettlementVerificationBoundary:
             "verified_amount": authoritative_order_amount,
             "verified_at_utc": str(verified_at_utc).strip(),
         }
-        seal = _compute_capability_seal(base_fields, "VERIFIED_PG_WEBHOOK_ADAPTER")
+        seal = _compute_capability_seal(base_fields, proof_source)
 
         return VerifiedSettlementCapability(
-            proof_source="VERIFIED_PG_WEBHOOK_ADAPTER",
+            proof_source=proof_source,
             actor_principal=bound_actor_principal,
             canonical_tenant_id=canonical_tenant_uuid_str,
             credential_profile_id=profile_id,
