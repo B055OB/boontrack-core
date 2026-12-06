@@ -209,6 +209,7 @@ class XenditService:
         callback_url: Optional[str] = None,
         customer_phone: Optional[str] = None,
         metadata: Optional[Dict[str, Any]] = None,
+        idempotency_key: Optional[str] = None,
     ) -> Dict[str, Any]:
         """Creates a Dynamic QRIS code via Xendit API without local DANA Bisnis generator."""
         app_domain = os.getenv("APP_DOMAIN", "https://api.boontrack.com").rstrip("/")
@@ -224,10 +225,16 @@ class XenditService:
         }
 
         endpoint = f"{self.api_url}/qr_codes"
+        resolved_idemp_key = str(
+            idempotency_key
+            or (metadata or {}).get("idempotency_key")
+            or external_id
+        ).strip()
         headers = {
             "Authorization": self.get_auth_header(),
             "Content-Type": "application/json",
             "api-version": "2022-07-31",
+            "Idempotency-Key": resolved_idemp_key,
         }
 
         logger.info(f"[XENDIT] Calling POST {endpoint} with payload: {payload}")

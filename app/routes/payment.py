@@ -289,95 +289,262 @@ async def create_dynamic_qris_endpoint(
             detail="DIRECT_TENANT_RAIL_DISABLED: Manual transfer and static QRIS checkout are disabled.",
         )
 
-    # 6. Terminal 2 Cross-Account Integration (PaymentIntentLifecycleService) (DEF-03)
-    lifecycle_svc = None
+    # 6. Terminal 2 Cross-Account Integration (PaymentIntentLifecycleService) (DEF-03 / DP-02)
     try:
-        from app.services.payment_intent_lifecycle import PaymentIntentLifecycleService
+        from app.services.payment_intent_lifecycle import (
+            PaymentIntentLifecycleService,
+            PaymentIntentStoreError,
+        )
         if callable(PaymentIntentLifecycleService):
-            try:
-                lifecycle_svc = PaymentIntentLifecycleService()
-            except Exception:
-                lifecycle_svc = PaymentIntentLifecycleService
+            lifecycle_svc = PaymentIntentLifecycleService()
         else:
             lifecycle_svc = PaymentIntentLifecycleService
-    except ImportError:
-        lifecycle_svc = None
+    except Exception as lc_init_err:
+        logger.error(f"[PAYMENT_LIFECYCLE] Durable intent service unavailable: {lc_init_err}")
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail={
+                "error_code": "PAYMENT_INTENT_STORE_UNAVAILABLE",
+                "message": f"Durable payment intent service unavailable: {lc_init_err}",
+            },
+        )
 
     idempotency_key = (
         req_headers.get("idempotency-key")
         or req_headers.get("x-idempotency-key")
         or order_id
     )
+    effective_idempotency_key = str(idempotency_key).strip()
     intent_data = None
     intent_id = None
     db_conn = None
 
-    if lifecycle_svc is not None and hasattr(lifecycle_svc, "initiate_or_reconcile_intent"):
-        try:
-            db_conn = get_db_connection()
-        except Exception as db_open_err:
-            logger.debug(f"[PAYMENT_LIFECYCLE] DB connection optional/skipped: {db_open_err}")
-            db_conn = None
+    if lifecycle_svc is None or not hasattr(lifecycle_svc, "initiate_or_reconcile_intent"):
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail={
+                "error_code": "PAYMENT_INTENT_STORE_UNAVAILABLE",
+                "message": "Durable payment intent lifecycle service is not configured.",
+            },
+        )
 
-        try:
-            payload_dict = payload.dict() if hasattr(payload, "dict") else payload.model_dump()
-            intent_data = lifecycle_svc.initiate_or_reconcile_intent(
-                tenant_id=target_tenant,
-                order_id=order_id,
-                amount=authoritative_amount,
-                idempotency_key=idempotency_key,
-                request_payload=payload_dict,
-                total_amount=authoritative_amount,
-                db_conn=db_conn,
-            )
-            if db_conn:
-                try:
-                    db_conn.commit()
-                except Exception:
-                    pass
+    try:
+        db_conn = get_db_connection()
+    except Exception as db_open_err:
+        logger.error(f"[PAYMENT_LIFECYCLE] Durable intent store DB connection failed: {db_open_err}")
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail={
+                "error_code": "PAYMENT_INTENT_STORE_UNAVAILABLE",
+                "message": f"Durable payment intent store unavailable: {db_open_err}",
+            },
+        )
 
-            if isinstance(intent_data, dict):
-                intent_id = intent_data.get("id") or intent_data.get("intent_id")
-                # If intent was already reconciled and active, return existing QR payload directly
-                has_qr = bool(intent_data.get("qr_string") or intent_data.get("qr_image_url"))
-                is_active = (
-                    intent_data.get("status") in ("ACTIVE", "PENDING")
-                    or intent_data.get("initiation_state") in ("ACTIVE", "INITIATING")
-                )
-                if has_qr and is_active and intent_data.get("is_reused"):
-                    if db_conn:
-                        try:
-                            db_conn.close()
-                        except Exception:
-                            pass
-                    intent_id_str = str(intent_id) if intent_id else None
+    if db_conn is None:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail={
+                "error_code": "PAYMENT_INTENT_STORE_UNAVAILABLE",
+                "message": "Durable payment intent store connection returned None.",
+            },
+        )
+
+    def _close_db_conn_quietly() -> None:
+        if db_conn:
+            try:
+                db_conn.close()
+            except Exception:
+                pass
+
+    try:
+        payload_dict = payload.dict() if hasattr(payload, "dict") else payload.model_dump()
+        intent_data = lifecycle_svc.initiate_or_reconcile_intent(
+            tenant_id=target_tenant,
+            order_id=order_id,
+            amount=authoritative_amount,
+            idempotency_key=effective_idempotency_key,
+            request_payload=payload_dict,
+            total_amount=authoritative_amount,
+            db_conn=db_conn,
+        )
+        try:
+            db_conn.commit()
+        except Exception as commit_err:
+            try:
+                db_conn.rollback()
+            except Exception:
+                pass
+            raise PaymentIntentStoreError(f"Failed to commit payment intent: {commit_err}") from commit_err
+
+        if isinstance(intent_data, dict):
+            intent_id = intent_data.get("id") or intent_data.get("intent_id")
+            effective_idempotency_key = str(intent_data.get("idempotency_key") or effective_idempotency_key).strip()
+            intent_id_str = str(intent_id) if intent_id else None
+            init_state = str(intent_data.get("initiation_state") or "").upper()
+            intent_status = str(intent_data.get("status") or "").upper()
+            has_qr = bool(intent_data.get("qr_string") or intent_data.get("qr_image_url"))
+            is_reused = bool(intent_data.get("is_reused"))
+
+            if is_reused:
+                # 6a. Active intent with existing QR -> immediate idempotent replay
+                if has_qr and (intent_status in ("ACTIVE", "PENDING") or init_state in ("ACTIVE", "INITIATING")):
+                    _close_db_conn_quietly()
                     return CreateDynamicQRISResponse(
                         status="ACTIVE",
                         external_id=order_id,
                         amount=intent_data.get("amount", authoritative_amount),
-                        qr_string=intent_data.get("qr_string") or "",
-                        qr_code_url=intent_data.get("qr_image_url", intent_data.get("qr_code_url", "")),
+                        qr_string=str(intent_data.get("qr_string") or ""),
+                        qr_code_url=str(intent_data.get("qr_image_url") or intent_data.get("qr_code_url") or ""),
                         expired_at=str(intent_data.get("expires_at", "") or ""),
                         tenant_id=target_tenant,
                         payment_intent_id=intent_id_str,
                         intent_id=intent_id_str,
                     )
-        except HTTPException:
-            if db_conn:
-                try:
-                    db_conn.close()
-                except Exception:
-                    pass
-            raise
-        except Exception as lc_err:
-            logger.error(f"[PAYMENT_LIFECYCLE] Intent initiation error: {lc_err}", exc_info=True)
-            if isinstance(lc_err, (TypeError, ValueError)):
-                if db_conn:
-                    try:
-                        db_conn.close()
-                    except Exception:
-                        pass
-                raise
+
+                # 6b. Already settled -> return without creating a second QRIS
+                if init_state == "PAID" or intent_status == "SETTLED":
+                    _close_db_conn_quietly()
+                    return CreateDynamicQRISResponse(
+                        status="PAID",
+                        external_id=order_id,
+                        amount=intent_data.get("amount", authoritative_amount),
+                        qr_string=str(intent_data.get("qr_string") or ""),
+                        qr_code_url=str(intent_data.get("qr_image_url") or intent_data.get("qr_code_url") or ""),
+                        expired_at=str(intent_data.get("expires_at", "") or ""),
+                        tenant_id=target_tenant,
+                        payment_intent_id=intent_id_str,
+                        intent_id=intent_id_str,
+                    )
+
+                # 6c. Terminal non-active states -> fail-closed 409
+                if init_state in ("EXPIRED", "CANCELLED", "QUARANTINED_LATE_SETTLEMENT"):
+                    _close_db_conn_quietly()
+                    raise HTTPException(
+                        status_code=status.HTTP_409_CONFLICT,
+                        detail={
+                            "error_code": f"PAYMENT_INTENT_{init_state}",
+                            "message": f"Payment intent '{intent_id_str}' is in terminal state '{init_state}'.",
+                        },
+                    )
+
+                # 6d. INITIATING or PROVIDER_UNKNOWN without active QR -> explicit provider-side reconciliation
+                if init_state in ("INITIATING", "PROVIDER_UNKNOWN") and not has_qr:
+                    if hasattr(adapter, "reconcile_dynamic_qris_by_reference"):
+                        try:
+                            rec = await adapter.reconcile_dynamic_qris_by_reference(order_id)
+                        except Exception as rec_err:
+                            logger.error(f"[PAYMENT_LIFECYCLE] Provider reconciliation failed for '{order_id}': {rec_err}")
+                            _close_db_conn_quietly()
+                            raise HTTPException(
+                                status_code=status.HTTP_502_BAD_GATEWAY,
+                                detail={
+                                    "error_code": "PROVIDER_RECONCILIATION_FAILED",
+                                    "message": f"Unable to reconcile existing intent '{order_id}' with provider: {rec_err}",
+                                },
+                            )
+
+                        if isinstance(rec, dict) and rec.get("found"):
+                            prov_status = str(rec.get("status") or "").upper()
+                            rec_exp_val = rec.get("expires_at") or rec.get("expired_at")
+                            rec_exp_dt = None
+                            if isinstance(rec_exp_val, str) and rec_exp_val:
+                                try:
+                                    rec_exp_dt = datetime.fromisoformat(rec_exp_val.replace("Z", "+00:00"))
+                                except Exception:
+                                    rec_exp_dt = None
+
+                            if prov_status == "ACTIVE" and (rec.get("qr_string") or rec.get("qr_code_url")):
+                                lifecycle_svc.reconcile_intent_status(
+                                    idempotency_key=effective_idempotency_key,
+                                    external_provider_status="ACTIVE",
+                                    provider_ref=rec.get("qr_id") or order_id,
+                                    qr_string=rec.get("qr_string") or "",
+                                    qr_image_url=rec.get("qr_code_url") or "",
+                                    expires_at=rec_exp_dt,
+                                    db_conn=db_conn,
+                                )
+                                db_conn.commit()
+                                _close_db_conn_quietly()
+                                return CreateDynamicQRISResponse(
+                                    status="ACTIVE",
+                                    external_id=order_id,
+                                    amount=rec.get("amount") or intent_data.get("amount", authoritative_amount),
+                                    qr_string=rec.get("qr_string") or "",
+                                    qr_code_url=rec.get("qr_code_url") or "",
+                                    expired_at=str(rec_exp_val or ""),
+                                    tenant_id=target_tenant,
+                                    payment_intent_id=intent_id_str,
+                                    intent_id=intent_id_str,
+                                )
+
+                            if prov_status == "PAID":
+                                lifecycle_svc.reconcile_intent_status(
+                                    idempotency_key=effective_idempotency_key,
+                                    external_provider_status="PAID",
+                                    provider_ref=rec.get("qr_id") or order_id,
+                                    settled_amount=rec.get("amount") or authoritative_amount,
+                                    qr_string=rec.get("qr_string") or None,
+                                    qr_image_url=rec.get("qr_code_url") or None,
+                                    expires_at=rec_exp_dt,
+                                    db_conn=db_conn,
+                                )
+                                db_conn.commit()
+                                _close_db_conn_quietly()
+                                return CreateDynamicQRISResponse(
+                                    status="PAID",
+                                    external_id=order_id,
+                                    amount=rec.get("amount") or intent_data.get("amount", authoritative_amount),
+                                    qr_string=rec.get("qr_string") or "",
+                                    qr_code_url=rec.get("qr_code_url") or "",
+                                    expired_at=str(rec_exp_val or ""),
+                                    tenant_id=target_tenant,
+                                    payment_intent_id=intent_id_str,
+                                    intent_id=intent_id_str,
+                                )
+
+                            if prov_status in ("EXPIRED", "CANCELLED"):
+                                lifecycle_svc.reconcile_intent_status(
+                                    idempotency_key=effective_idempotency_key,
+                                    external_provider_status=prov_status,
+                                    provider_ref=rec.get("qr_id") or order_id,
+                                    db_conn=db_conn,
+                                )
+                                db_conn.commit()
+                                _close_db_conn_quietly()
+                                raise HTTPException(
+                                    status_code=status.HTTP_409_CONFLICT,
+                                    detail={
+                                        "error_code": f"PAYMENT_INTENT_{prov_status}",
+                                        "message": f"Provider transaction for '{order_id}' is '{prov_status}'.",
+                                    },
+                                )
+    except HTTPException:
+        _close_db_conn_quietly()
+        raise
+    except (TypeError, ValueError) as lc_val_err:
+        _close_db_conn_quietly()
+        logger.error(f"[PAYMENT_LIFECYCLE] Invalid intent initiation parameters: {lc_val_err}", exc_info=True)
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail={
+                "error_code": "INVALID_PAYMENT_INTENT_REQUEST",
+                "message": str(lc_val_err),
+            },
+        )
+    except Exception as lc_err:
+        try:
+            db_conn.rollback()
+        except Exception:
+            pass
+        _close_db_conn_quietly()
+        logger.error(f"[PAYMENT_LIFECYCLE] Durable intent initiation failed (fail-closed): {lc_err}", exc_info=True)
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail={
+                "error_code": "PAYMENT_INTENT_STORE_UNAVAILABLE",
+                "message": f"Durable payment intent persistence failed: {lc_err}",
+            },
+        )
 
     # 7. Execute Dynamic QRIS via XenditAdapter (using instance-resolved self.secret_key)
     try:
@@ -390,6 +557,7 @@ async def create_dynamic_qris_endpoint(
                 "product_name": payload.product_name or "Modul Praktis CPM 24 Jam",
                 "customer_name": payload.customer_name,
                 "sku": sku,
+                "idempotency_key": effective_idempotency_key,
                 **(payload.metadata or {}),
             },
         )
@@ -398,7 +566,7 @@ async def create_dynamic_qris_endpoint(
         if lifecycle_svc is not None and hasattr(lifecycle_svc, "mark_provider_result"):
             try:
                 lifecycle_svc.mark_provider_result(
-                    idempotency_key=idempotency_key,
+                    idempotency_key=effective_idempotency_key,
                     success=False,
                     is_timeout_or_5xx=True,
                     error_message=str(prov_err),
@@ -412,11 +580,7 @@ async def create_dynamic_qris_endpoint(
                         pass
             except Exception as mark_err:
                 logger.warning(f"[PAYMENT_LIFECYCLE] mark_provider_result error on provider failure: {mark_err}")
-        if db_conn:
-            try:
-                db_conn.close()
-            except Exception:
-                pass
+        _close_db_conn_quietly()
         raise HTTPException(
             status_code=status.HTTP_502_BAD_GATEWAY,
             detail=f"Payment gateway error: {str(prov_err)}",
@@ -436,7 +600,7 @@ async def create_dynamic_qris_endpoint(
                 exp_dt = exp_val
 
             res_intent = lifecycle_svc.mark_provider_result(
-                idempotency_key=idempotency_key,
+                idempotency_key=effective_idempotency_key,
                 success=True,
                 provider_ref=res.get("qr_id") or res.get("id") or order_id,
                 qr_string=res.get("qr_string", ""),
@@ -448,16 +612,31 @@ async def create_dynamic_qris_endpoint(
             if db_conn:
                 try:
                     db_conn.commit()
-                except Exception:
-                    pass
+                except Exception as commit_err:
+                    try:
+                        db_conn.rollback()
+                    except Exception:
+                        pass
+                    raise PaymentIntentStoreError(f"Failed to commit provider result: {commit_err}") from commit_err
             if isinstance(res_intent, dict) and not intent_id:
                 intent_id = res_intent.get("id") or res_intent.get("intent_id")
         except HTTPException:
+            _close_db_conn_quietly()
             raise
         except Exception as mark_err:
-            logger.error(f"[PAYMENT_LIFECYCLE] mark_provider_result error: {mark_err}", exc_info=True)
-            if isinstance(mark_err, (TypeError, ValueError)):
-                raise
+            try:
+                db_conn.rollback()
+            except Exception:
+                pass
+            _close_db_conn_quietly()
+            logger.error(f"[PAYMENT_LIFECYCLE] mark_provider_result error (fail-closed): {mark_err}", exc_info=True)
+            raise HTTPException(
+                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                detail={
+                    "error_code": "PAYMENT_INTENT_STORE_UNAVAILABLE",
+                    "message": f"Failed to persist payment intent result: {mark_err}",
+                },
+            )
 
     if db_conn:
         try:
