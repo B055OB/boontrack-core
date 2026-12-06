@@ -9,6 +9,7 @@ Invariants:
 - Verifies webhook callbacks in constant-time using instance-resolved self.callback_token.
 """
 
+from decimal import Decimal
 import os
 import hmac
 import base64
@@ -106,10 +107,16 @@ class XenditAdapter(PaymentAdapter):
             resolved_callback = f"{app_domain}/api/v1/payments/xendit/callback"
 
             endpoint = f"{self.api_url}/qr_codes"
+            idempotency_key = str(
+                meta.get("idempotency_key")
+                or meta.get("effective_idempotency_key")
+                or request.order_id
+            ).strip()
             headers = {
                 "Authorization": self.get_auth_header(),
                 "Content-Type": "application/json",
                 "api-version": "2022-07-31",
+                "Idempotency-Key": idempotency_key,
             }
             payload = {
                 "reference_id": str(request.order_id),
@@ -159,9 +166,15 @@ class XenditAdapter(PaymentAdapter):
             # Standalone Invoice path (if payment method is explicitly INVOICE)
             app_domain = os.getenv("APP_DOMAIN", "https://boontrack.com").rstrip("/")
             endpoint = f"{self.api_url}/v2/invoices"
+            idempotency_key = str(
+                meta.get("idempotency_key")
+                or meta.get("effective_idempotency_key")
+                or request.order_id
+            ).strip()
             headers = {
                 "Authorization": self.get_auth_header(),
                 "Content-Type": "application/json",
+                "Idempotency-Key": idempotency_key,
             }
             inv_payload: Dict[str, Any] = {
                 "external_id": str(request.order_id),
@@ -213,6 +226,7 @@ class XenditAdapter(PaymentAdapter):
         customer_phone: Optional[str] = None,
         metadata: Optional[Dict[str, Any]] = None,
         callback_url: Optional[str] = None,
+        idempotency_key: Optional[str] = None,
     ) -> Dict[str, Any]:
         """Convenience method matching the Xendit dynamic QRIS contract using instance credentials."""
         req = TransactionRequest(
@@ -222,7 +236,12 @@ class XenditAdapter(PaymentAdapter):
             customer_phone=str(customer_phone or ""),
             description=(metadata or {}).get("product_name") or "Dynamic QRIS",
             payment_method="DYNAMIC_QRIS",
-            metadata={"tenant_id": tenant_id, "tenant_slug": tenant_id, **(metadata or {})},
+            metadata={
+                "tenant_id": tenant_id,
+                "tenant_slug": tenant_id,
+                **(metadata or {}),
+                **({"idempotency_key": str(idempotency_key).strip()} if idempotency_key else {}),
+            },
         )
         tx_resp = await self.create_transaction(req)
         raw = getattr(tx_resp, "raw_response", {}) or {}
@@ -242,6 +261,124 @@ class XenditAdapter(PaymentAdapter):
             "expires_at": exp,
             "invoice_url": tx_resp.payment_url or "",
             "web_pay_url": tx_resp.payment_url or "",
+        }
+
+    async def reconcile_dynamic_qris_by_reference(
+        self,
+        reference_id: str,
+        *,
+        expected_amount: Optional[int] = None,
+        qr_id: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        """Retrieves an existing Dynamic QRIS transaction via Xendit's official QR retrieval endpoint
+        (`GET /qr_codes/{qr_id}` or `GET /qr_codes/{external_id}` with `api-version: 2022-07-31`).
+
+        Enforces strict fail-closed matching:
+        - Zero fallback to `records[0]`.
+        - Exact match on `reference_id` / `external_id == reference_id` (and `qr_id` if provided).
+        - Exact match on `amount == expected_amount` when `expected_amount` is supplied.
+        - Raises RuntimeError on network timeout, 5xx, ambiguity, or reference/amount mismatch.
+        """
+        self._assert_sandbox_only()
+        clean_ref = str(reference_id or "").strip()
+        clean_qr_id = str(qr_id or "").strip()
+        if not clean_ref:
+            raise ValueError("reference_id is required for provider reconciliation")
+
+        lookup_id = clean_qr_id or clean_ref
+        endpoint = f"{self.api_url}/qr_codes/{urllib.parse.quote(lookup_id)}"
+        headers = {
+            "Authorization": self.get_auth_header(),
+            "api-version": "2022-07-31",
+        }
+        async with httpx.AsyncClient(timeout=15.0) as client:
+            resp = await client.get(endpoint, headers=headers)
+
+        if resp.status_code == 404:
+            return {"found": False, "status": "NOT_FOUND", "reference_id": clean_ref}
+        if resp.status_code != 200:
+            raise RuntimeError(
+                f"Xendit QR reconciliation lookup failed ({resp.status_code}): {resp.text}"
+            )
+
+        body = resp.json()
+        candidates: List[Dict[str, Any]] = []
+        if isinstance(body, dict):
+            if isinstance(body.get("data"), list):
+                candidates = [r for r in body["data"] if isinstance(r, dict)]
+            elif any(k in body for k in ("id", "qr_id", "qr_string", "reference_id", "external_id")):
+                candidates = [body]
+        elif isinstance(body, list):
+            candidates = [r for r in body if isinstance(r, dict)]
+
+        if not candidates:
+            return {"found": False, "status": "NOT_FOUND", "reference_id": clean_ref}
+
+        exact_matches: List[Dict[str, Any]] = []
+        for rec in candidates:
+            rec_ref = str(rec.get("reference_id") or rec.get("external_id") or "").strip()
+            rec_ext = str(rec.get("external_id") or rec.get("reference_id") or "").strip()
+            rec_id = str(rec.get("id") or rec.get("qr_id") or "").strip()
+            if rec_ref != clean_ref and rec_ext != clean_ref:
+                continue
+            if clean_qr_id and rec_id != clean_qr_id:
+                continue
+            exact_matches.append(rec)
+
+        if len(exact_matches) == 0:
+            raise RuntimeError(
+                f"XENDIT_RECONCILIATION_REFERENCE_MISMATCH: Provider record did not match reference_id '{clean_ref}'."
+            )
+        if len(exact_matches) > 1:
+            raise RuntimeError(
+                f"XENDIT_RECONCILIATION_AMBIGUOUS: Multiple ({len(exact_matches)}) provider records matched '{clean_ref}'."
+            )
+
+        matched = exact_matches[0]
+        raw_amount = matched.get("amount")
+        if raw_amount is None or isinstance(raw_amount, bool):
+            if expected_amount is not None:
+                raise RuntimeError(
+                    f"XENDIT_RECONCILIATION_AMOUNT_MISSING: Provider record for '{clean_ref}' has invalid amount {raw_amount!r}."
+                )
+            parsed_amount: Optional[int] = None
+        else:
+            parsed_decimal = Decimal(str(raw_amount))
+            if expected_amount is not None and parsed_decimal != Decimal(str(expected_amount)):
+                raise RuntimeError(
+                    f"XENDIT_RECONCILIATION_AMOUNT_MISMATCH: Provider amount {parsed_decimal} != expected {expected_amount}."
+                )
+            parsed_amount = int(parsed_decimal)
+
+        raw_status = str(matched.get("status") or "ACTIVE").strip().upper()
+        if raw_status in _PAID_STATUSES:
+            norm_status = "PAID"
+        elif raw_status in ("INACTIVE", "EXPIRED"):
+            norm_status = "EXPIRED"
+        elif raw_status in ("CANCELLED", "CANCELED", "FAILED"):
+            norm_status = "CANCELLED"
+        else:
+            norm_status = "ACTIVE"
+
+        qr_string = str(matched.get("qr_string") or "").strip()
+        encoded_qr = urllib.parse.quote(qr_string) if qr_string else ""
+        qr_code_url = matched.get("qr_code_url") or (
+            f"https://api.qrserver.com/v1/create-qr-code/?size=600x600&margin=16&format=png&data={encoded_qr}"
+            if qr_string
+            else ""
+        )
+        exp = str(matched.get("expires_at") or matched.get("expired_at") or "")
+        return {
+            "found": True,
+            "status": norm_status,
+            "qr_id": str(matched.get("id") or matched.get("qr_id") or clean_ref),
+            "qr_string": qr_string,
+            "qr_code_url": qr_code_url,
+            "amount": parsed_amount,
+            "expires_at": exp,
+            "expired_at": exp,
+            "external_id": str(matched.get("external_id") or matched.get("reference_id") or clean_ref),
+            "raw_response": matched,
         }
 
     async def check_status(self, transaction_id: str) -> TransactionStatusResponse:
