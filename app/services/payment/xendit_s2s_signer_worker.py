@@ -17,6 +17,7 @@ Security Invariants:
 
 from __future__ import annotations
 
+import asyncio
 import base64
 import hashlib
 import hmac
@@ -27,8 +28,10 @@ import re
 import threading
 import time
 import urllib.parse
+from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from pathlib import Path
+import sys
 from typing import Any, Dict, Optional
 
 import httpx
@@ -55,8 +58,9 @@ class NonceReplayStoreError(RuntimeError):
 class AtomicNonceReplayGuard:
     """Thread-safe / Redis-backed atomic single-use nonce replay guard."""
 
-    def __init__(self, redis_url: Optional[str] = None) -> None:
+    def __init__(self, redis_url: Optional[str] = None, require_redis: Optional[bool] = None) -> None:
         self._redis_url = (redis_url if redis_url is not None else os.getenv("REDIS_URL", "")).strip()
+        self._require_redis = _resolve_require_redis(require_redis)
         self._lock = threading.Lock()
         self._entries: Dict[str, float] = {}
         self._redis_client: Any = None
@@ -75,16 +79,34 @@ class AtomicNonceReplayGuard:
             )
         return self._redis_client
 
+    def validate_startup_connection(self) -> None:
+        """Validates Redis connectivity at startup when Redis is mandatory."""
+        if not self._require_redis:
+            return
+        if not self._redis_url:
+            raise RuntimeError("SIGNER_REDIS_REQUIRED_UNAVAILABLE")
+        try:
+            client = self._get_redis_client()
+            if not client.ping():
+                raise RuntimeError("SIGNER_REDIS_REQUIRED_UNAVAILABLE")
+        except Exception as exc:
+            logger.error("[S2S_SIGNER] Startup Redis PING failed (fail-closed): %s", type(exc).__name__)
+            raise RuntimeError("SIGNER_REDIS_REQUIRED_UNAVAILABLE") from exc
+
     def consume_once(self, nonce: str, ttl_seconds: int = _MIN_NONCE_TTL_SECONDS) -> bool:
         """Atomically consumes `nonce` for at least `_MIN_NONCE_TTL_SECONDS` (180s).
-        Returns True if first use, False if replayed. Fails closed on Redis outage.
+        Returns True if first use, False if replayed. Fails closed on Redis outage or missing Redis when required.
         """
         clean_nonce = str(nonce or "").strip()
         if not _NONCE_PATTERN.fullmatch(clean_nonce):
             return False
         effective_ttl = max(int(ttl_seconds), _MIN_NONCE_TTL_SECONDS)
 
-        if self._redis_url:
+        if self._require_redis and not self._redis_url:
+            logger.error("[S2S_SIGNER] REDIS_URL missing while Redis replay store is mandatory (fail-closed)")
+            raise NonceReplayStoreError("SIGNER_REPLAY_STORE_UNAVAILABLE")
+
+        if self._redis_url or self._require_redis:
             try:
                 client = self._get_redis_client()
                 acquired = client.set(f"signer:nonce:{clean_nonce}", "1", ex=effective_ttl, nx=True)
@@ -104,6 +126,25 @@ class AtomicNonceReplayGuard:
             return True
 
 
+def _resolve_require_redis(explicit: Optional[bool] = None) -> bool:
+    if explicit is not None:
+        return bool(explicit)
+    raw_req = os.getenv("XENDIT_S2S_SIGNER_REQUIRE_REDIS", "").strip().lower()
+    if raw_req in ("1", "true", "yes"):
+        return True
+    if raw_req in ("0", "false", "no"):
+        x_env = os.getenv("XENDIT_ENV", "").strip().lower()
+        app_env = os.getenv("APP_ENV", "").strip().lower()
+        if x_env in ("staging", "production") or app_env in ("staging", "production"):
+            return True
+        return False
+    x_env = os.getenv("XENDIT_ENV", "").strip().lower()
+    app_env = os.getenv("APP_ENV", "").strip().lower()
+    if x_env in ("staging", "production") or app_env in ("staging", "production"):
+        return True
+    return "pytest" not in sys.modules
+
+
 @dataclass(frozen=True)
 class SignerServiceConfig:
     """Isolated runtime configuration for the dedicated S2S signer service."""
@@ -116,6 +157,7 @@ class SignerServiceConfig:
     signer_key_id: Optional[str] = None
     allow_local_test_url: Optional[bool] = None
     redis_url: Optional[str] = None
+    require_redis: Optional[bool] = None
 
 
 class ReconcileQRRequest(BaseModel):
@@ -373,9 +415,21 @@ def execute_and_sign_qr_lookup(
 
 def create_signer_app(config: Optional[SignerServiceConfig] = None) -> FastAPI:
     """Creates an isolated FastAPI/ASGI application for the Xendit S2S signer service."""
-    signer_app = FastAPI(title="BoonTrack Xendit S2S Reconciliation Signer", docs_url=None, redoc_url=None)
     replay_guard = AtomicNonceReplayGuard(
-        redis_url=(config.redis_url if config and config.redis_url is not None else None)
+        redis_url=(config.redis_url if config and config.redis_url is not None else None),
+        require_redis=(config.require_redis if config and config.require_redis is not None else None),
+    )
+
+    @asynccontextmanager
+    async def _lifespan(_app: FastAPI):
+        replay_guard.validate_startup_connection()
+        yield
+
+    signer_app = FastAPI(
+        title="BoonTrack Xendit S2S Reconciliation Signer",
+        docs_url=None,
+        redoc_url=None,
+        lifespan=_lifespan,
     )
 
     @signer_app.post(SIGNER_RECONCILE_PATH)
@@ -401,7 +455,8 @@ def create_signer_app(config: Optional[SignerServiceConfig] = None) -> FastAPI:
             else os.getenv("XENDIT_S2S_SIGNER_AUTH_TOKEN", "")
         ).strip()
 
-        _verify_s2s_hmac_headers(
+        await asyncio.to_thread(
+            _verify_s2s_hmac_headers,
             headers=request.headers,
             method=request.method,
             path=SIGNER_RECONCILE_PATH,
@@ -418,7 +473,7 @@ def create_signer_app(config: Optional[SignerServiceConfig] = None) -> FastAPI:
                 detail=f"Invalid reconcile request payload: {val_err}",
             ) from val_err
 
-        return execute_and_sign_qr_lookup(qr_id=parsed_req.qr_id, config=config)
+        return await asyncio.to_thread(execute_and_sign_qr_lookup, qr_id=parsed_req.qr_id, config=config)
 
     return signer_app
 

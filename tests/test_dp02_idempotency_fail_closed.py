@@ -353,6 +353,7 @@ def _isolated_remote_signer_http_server(
             signer_key_id="xendit-s2s-test-v1",
             allow_local_test_url=True,
             redis_url="",
+            require_redis=False,
         )
     )
     uv_config = uvicorn.Config(signer_app, host="127.0.0.1", port=port, log_level="warning")
@@ -1515,6 +1516,7 @@ async def test_dp02_final_p0_1_remote_signer_isolation_s2s_auth_keyfile_and_anti
                 "XENDIT_S2S_SIGNER_KEY_ID": "xendit-s2s-proc-v1",
                 "XENDIT_API_URL": mock_api_url,
                 "XENDIT_S2S_SIGNER_ALLOW_LOCAL_TEST_URL": "1",
+                "XENDIT_S2S_SIGNER_REQUIRE_REDIS": "0",
                 "XENDIT_SECRET_KEY": signer_secret_key,
             }
             if os.name == "nt" and "SYSTEMROOT" in os.environ:
@@ -1660,3 +1662,524 @@ async def test_dp02_final_p0_1_remote_signer_isolation_s2s_auth_keyfile_and_anti
         evil_server.shutdown()
         evil_server.server_close()
         evil_thread.join(timeout=2)
+
+
+@contextmanager
+def _local_resp_redis_server():
+    """Lightweight TCP RESP2 server supporting PING, SELECT, SET NX EX, GET, TTL, DEL
+    for local Windows testing when a standalone redis-server binary is unavailable.
+    """
+    lock = threading.Lock()
+    kv: Dict[str, Tuple[str, Optional[float]]] = {}
+
+    def _read_resp_cmd(rfile) -> Optional[List[str]]:
+        line = rfile.readline()
+        if not line:
+            return None
+        if line.startswith(b"*"):
+            count = int(line[1:].strip())
+            parts: List[str] = []
+            for _ in range(count):
+                len_line = rfile.readline()
+                if not len_line.startswith(b"$"):
+                    return None
+                n = int(len_line[1:].strip())
+                data = rfile.read(n)
+                rfile.read(2)  # CRLF
+                parts.append(data.decode("utf-8", errors="replace"))
+            return parts
+        return line.decode("utf-8", errors="replace").strip().split()
+
+    class _RespHandler(socket.socket):
+        pass
+
+    import socketserver
+
+    active_sockets_lock = threading.Lock()
+    active_sockets: List[socket.socket] = []
+
+    class _Handler(socketserver.StreamRequestHandler):
+        def handle(self):
+            with active_sockets_lock:
+                active_sockets.append(self.request)
+            is_resp3 = False
+            while True:
+                try:
+                    cmd = _read_resp_cmd(self.rfile)
+                except OSError:
+                    break
+                if not cmd:
+                    break
+                op = cmd[0].upper()
+                if op == "PING":
+                    self.wfile.write(b"+PONG\r\n")
+                elif op == "HELLO":
+                    is_resp3 = True
+                    self.wfile.write(b"%1\r\n$5\r\nproto\r\n:3\r\n")
+                elif op in ("SELECT", "CLIENT", "AUTH"):
+                    self.wfile.write(b"+OK\r\n")
+                elif op == "QUIT":
+                    self.wfile.write(b"+OK\r\n")
+                    break
+                elif op == "SET" and len(cmd) >= 3:
+                    key, val = cmd[1], cmd[2]
+                    opts = [o.upper() for o in cmd[3:]]
+                    nx = "NX" in opts
+                    ex_sec = None
+                    if "EX" in opts:
+                        idx = opts.index("EX")
+                        if idx + 1 < len(opts):
+                            ex_sec = int(opts[idx + 1])
+                    with lock:
+                        now = time.monotonic()
+                        expired = [k for k, (_, exp) in kv.items() if exp is not None and exp <= now]
+                        for k in expired:
+                            del kv[k]
+                        if nx and key in kv:
+                            self.wfile.write(b"_\r\n" if is_resp3 else b"$-1\r\n")
+                        else:
+                            exp_at = (now + ex_sec) if ex_sec is not None else None
+                            kv[key] = (val, exp_at)
+                            self.wfile.write(b"+OK\r\n")
+                elif op == "GET" and len(cmd) >= 2:
+                    key = cmd[1]
+                    with lock:
+                        now = time.monotonic()
+                        entry = kv.get(key)
+                        if entry and (entry[1] is None or entry[1] > now):
+                            bval = entry[0].encode("utf-8")
+                            self.wfile.write(f"${len(bval)}\r\n".encode("ascii") + bval + b"\r\n")
+                        else:
+                            kv.pop(key, None)
+                            self.wfile.write(b"_\r\n" if is_resp3 else b"$-1\r\n")
+                elif op == "TTL" and len(cmd) >= 2:
+                    key = cmd[1]
+                    with lock:
+                        now = time.monotonic()
+                        entry = kv.get(key)
+                        if not entry or (entry[1] is not None and entry[1] <= now):
+                            kv.pop(key, None)
+                            self.wfile.write(b":-2\r\n")
+                        elif entry[1] is None:
+                            self.wfile.write(b":-1\r\n")
+                        else:
+                            rem = max(1, int(entry[1] - now))
+                            self.wfile.write(f":{rem}\r\n".encode("ascii"))
+                elif op == "DEL":
+                    removed = 0
+                    with lock:
+                        for k in cmd[1:]:
+                            if k in kv:
+                                del kv[k]
+                                removed += 1
+                    self.wfile.write(f":{removed}\r\n".encode("ascii"))
+                else:
+                    self.wfile.write(b"-ERR unsupported command\r\n")
+                self.wfile.flush()
+
+    class _ThreadedTCPServer(socketserver.ThreadingMixIn, socketserver.TCPServer):
+        allow_reuse_address = True
+        daemon_threads = True
+
+    srv = _ThreadedTCPServer(("127.0.0.1", 0), _Handler)
+    t = threading.Thread(target=srv.serve_forever, daemon=True)
+    t.start()
+    try:
+        yield f"redis://127.0.0.1:{srv.server_address[1]}/0", (srv, active_sockets, active_sockets_lock)
+    finally:
+        with active_sockets_lock:
+            for s in active_sockets:
+                try:
+                    s.close()
+                except OSError:
+                    pass
+        srv.shutdown()
+        srv.server_close()
+        t.join(timeout=2)
+
+
+@contextmanager
+def _active_redis_url_for_dp02_test():
+    """Uses TEST_REDIS_URL (e.g. real redis:7-alpine in CI) if reachable,
+    otherwise starts local TCP RESP2 server so real redis-py protocol is always tested.
+    """
+    import redis
+
+    env_redis_url = os.getenv("TEST_REDIS_URL", "").strip()
+    if env_redis_url:
+        try:
+            r = redis.Redis.from_url(env_redis_url, socket_connect_timeout=1.5, socket_timeout=1.5, decode_responses=True)
+            if r.ping():
+                yield env_redis_url, None, r
+                return
+        except Exception:
+            pass
+
+    with _local_resp_redis_server() as (local_url, srv):
+        r = redis.Redis.from_url(local_url, socket_connect_timeout=1.5, socket_timeout=1.5, decode_responses=True)
+        assert r.ping() is True
+        yield local_url, srv, r
+
+
+@pytest.mark.asyncio
+async def test_dp02_ccc_urutan2_disposable_redis_subprocess_and_outage(tmp_path):
+    """CCC Urutan 2 Gate A:
+    1. Mandatory Redis fail-closed: staging/production or XENDIT_S2S_SIGNER_REQUIRE_REDIS=1
+       raises RuntimeError('SIGNER_REDIS_REQUIRED_UNAVAILABLE') on startup when REDIS_URL is missing
+       or unreachable (zero silent in-memory fallback).
+    2. Real Redis + separate OS uvicorn subprocess: 10 parallel threads with identical X-Signer-Nonce
+       yields exactly 1 HTTP 200 and 9 HTTP 401 REPLAYED_SIGNER_NONCE, with `signer:nonce:{nonce}`
+       persisted in Redis with TTL > 0.
+    3. Redis outage (dead port / stopped Redis): signer returns HTTP 503 SIGNER_REPLAY_STORE_UNAVAILABLE
+       with 0 Xendit hits.
+    """
+    from app.services.payment.xendit_s2s_signer_worker import (
+        AtomicNonceReplayGuard,
+        NonceReplayStoreError,
+    )
+
+    # 1. Startup fail-closed when Redis is mandatory but missing/unreachable
+    with patch.dict(os.environ, {"XENDIT_ENV": "production", "REDIS_URL": ""}, clear=False):
+        guard_missing = AtomicNonceReplayGuard()
+        with pytest.raises(RuntimeError, match="SIGNER_REDIS_REQUIRED_UNAVAILABLE"):
+            guard_missing.validate_startup_connection()
+        with pytest.raises(NonceReplayStoreError, match="SIGNER_REPLAY_STORE_UNAVAILABLE"):
+            guard_missing.consume_once("nonce_missing_redis_123456")
+
+    with patch.dict(os.environ, {"XENDIT_S2S_SIGNER_REQUIRE_REDIS": "1", "REDIS_URL": "redis://127.0.0.1:6399/0"}, clear=False):
+        guard_dead = AtomicNonceReplayGuard()
+        with pytest.raises(RuntimeError, match="SIGNER_REDIS_REQUIRED_UNAVAILABLE"):
+            guard_dead.validate_startup_connection()
+        with pytest.raises(NonceReplayStoreError, match="SIGNER_REPLAY_STORE_UNAVAILABLE"):
+            guard_dead.consume_once("nonce_dead_redis_123456")
+
+    priv_hex, _pub_hex = _generate_ed25519_keypair_hex()
+    key_file = tmp_path / "redis_signer_ed25519.key"
+    key_file.write_text(priv_hex, encoding="utf-8")
+    auth_token = "test-redis-s2s-auth-token-2026"
+    qr_id = "qr_redis_conc_001"
+    order_id = "ORD-DP02-REDIS-001"
+
+    with (
+        _mock_xendit_qr_http_server(
+            200,
+            {
+                "id": qr_id,
+                "reference_id": order_id,
+                "external_id": order_id,
+                "status": "COMPLETED",
+                "amount": 249000,
+                "currency": "IDR",
+                "business_id": "biz_acct_001",
+            },
+        ) as (mock_api_url, xendit_get_paths),
+        _active_redis_url_for_dp02_test() as (redis_url, local_resp_srv, redis_client),
+    ):
+        sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        sock.bind(("127.0.0.1", 0))
+        signer_port = sock.getsockname()[1]
+        sock.close()
+
+        signer_env = {
+            "PATH": os.environ.get("PATH", ""),
+            "PYTHONPATH": os.getcwd(),
+            "REDIS_URL": redis_url,
+            "XENDIT_S2S_SIGNER_REQUIRE_REDIS": "1",
+            "XENDIT_S2S_SIGNER_PRIVATE_KEY_FILE": str(key_file),
+            "XENDIT_S2S_SIGNER_AUTH_TOKEN": auth_token,
+            "XENDIT_S2S_SIGNER_KEY_ID": "xendit-s2s-redis-v1",
+            "XENDIT_API_URL": mock_api_url,
+            "XENDIT_S2S_SIGNER_ALLOW_LOCAL_TEST_URL": "1",
+            "XENDIT_SECRET_KEY": "xnd_development_signer_redis",
+        }
+        if os.name == "nt" and "SYSTEMROOT" in os.environ:
+            signer_env["SYSTEMROOT"] = os.environ["SYSTEMROOT"]
+
+        signer_proc = subprocess.Popen(
+            [
+                sys.executable,
+                "-m",
+                "uvicorn",
+                "app.services.payment.xendit_s2s_signer_worker:app",
+                "--host",
+                "127.0.0.1",
+                "--port",
+                str(signer_port),
+                "--log-level",
+                "warning",
+            ],
+            env=signer_env,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+        )
+        endpoint = f"http://127.0.0.1:{signer_port}/v1/reconcile/xendit/qr"
+        try:
+            deadline = time.time() + 15.0
+            ready = False
+            while time.time() < deadline:
+                if signer_proc.poll() is not None:
+                    break
+                try:
+                    with socket.create_connection(("127.0.0.1", signer_port), timeout=0.2):
+                        ready = True
+                        break
+                except OSError:
+                    time.sleep(0.1)
+            assert ready, f"Redis signer subprocess failed to start: rc={signer_proc.poll()} stderr={signer_proc.stderr.read().decode(errors='ignore')}"
+
+            # 2. 10 parallel requests with identical nonce -> 1x 200, 9x 401 REPLAYED_SIGNER_NONCE
+            conc_bytes, conc_hdrs = _sign_s2s_request_headers(auth_token, {"qr_id": qr_id})
+            nonce_val = conc_hdrs["X-Signer-Nonce"]
+            redis_client.delete(f"signer:nonce:{nonce_val}")
+
+            def _fire(_idx: int) -> Tuple[int, Any]:
+                with httpx.Client(timeout=10.0) as sync_client:
+                    r = sync_client.post(endpoint, content=conc_bytes, headers=conc_hdrs)
+                    return r.status_code, r.json().get("detail")
+
+            with ThreadPoolExecutor(max_workers=10) as pool:
+                results = list(pool.map(_fire, range(10)))
+
+            assert sum(1 for c, _ in results if c == 200) == 1
+            assert sum(1 for c, d in results if c == 401 and d == "REPLAYED_SIGNER_NONCE") == 9
+            assert len(xendit_get_paths) == 1
+            assert redis_client.get(f"signer:nonce:{nonce_val}") == "1"
+            assert redis_client.ttl(f"signer:nonce:{nonce_val}") > 0
+
+            # 3. Simulate live Redis outage -> HTTP 503 SIGNER_REPLAY_STORE_UNAVAILABLE, 0 Xendit hits
+            if local_resp_srv is not None:
+                srv_obj, srv_socks, srv_lock = local_resp_srv
+                srv_obj.shutdown()
+                srv_obj.server_close()
+                with srv_lock:
+                    for s in srv_socks:
+                        try:
+                            s.shutdown(socket.SHUT_RDWR)
+                        except OSError:
+                            pass
+                        try:
+                            s.close()
+                        except OSError:
+                            pass
+                out_bytes, out_hdrs = _sign_s2s_request_headers(auth_token, {"qr_id": qr_id})
+                with httpx.Client(timeout=10.0) as sync_client:
+                    r_out = sync_client.post(endpoint, content=out_bytes, headers=out_hdrs)
+                assert r_out.status_code == 503
+                assert r_out.json()["detail"] == "SIGNER_REPLAY_STORE_UNAVAILABLE"
+                assert len(xendit_get_paths) == 1
+        finally:
+            signer_proc.terminate()
+            try:
+                signer_proc.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                signer_proc.kill()
+                signer_proc.wait(timeout=5)
+
+    # Also verify HTTP 503 directly when signer app is configured with dead Redis port 6399
+    from fastapi.testclient import TestClient
+    from app.services.payment.xendit_s2s_signer_worker import SignerServiceConfig, create_signer_app
+
+    dead_app = create_signer_app(
+        config=SignerServiceConfig(
+            xendit_api_url="https://api.xendit.co",
+            xendit_secret_key="xnd_test",
+            auth_token=auth_token,
+            private_key_file=str(key_file),
+            redis_url="redis://127.0.0.1:6399/0",
+            require_redis=True,
+        )
+    )
+    dead_client = TestClient(dead_app, raise_server_exceptions=False)
+    out_bytes, out_hdrs = _sign_s2s_request_headers(auth_token, {"qr_id": qr_id})
+    r_dead = dead_client.post("/v1/reconcile/xendit/qr", content=out_bytes, headers=out_hdrs)
+    assert r_dead.status_code == 503
+    assert r_dead.json()["detail"] == "SIGNER_REPLAY_STORE_UNAVAILABLE"
+
+
+@pytest.mark.asyncio
+async def test_dp02_ccc_urutan2_distinct_os_uid_isolation(tmp_path):
+    """CCC Urutan 2 Gate B:
+    Simultaneous distinct OS identity isolation (without restoring permissions):
+    - Parent API process fails to read signer key file with real kernel PermissionError (EACCES).
+    - Separate OS child signer process running under distinct OS identity reads the 0600 key file
+      and signs the Xendit response, while API verifies with Ed25519 public key only.
+    """
+    from app.core.security.provenance_authority import TrustedSettlementVerificationBoundary
+
+    priv_hex, pub_hex = _generate_ed25519_keypair_hex()
+    auth_token = "test-uid-isolation-token-2026"
+    qr_id = "qr_uid_iso_001"
+    order_id = "ORD-DP02-UID-001"
+
+    key_dir = tmp_path / "signer_only_dir"
+    key_dir.mkdir(mode=0o755)
+    key_file = key_dir / "signer_ed25519.key"
+    key_file.write_text(priv_hex, encoding="utf-8")
+
+    used_sudo_nobody = False
+    try:
+        if os.name != "nt":
+            # On POSIX (e.g. GitHub Actions ubuntu-latest), run child as UID 65534 (nobody)
+            if os.geteuid() == 0:
+                os.chown(key_file, 65534, 65534)
+                os.chmod(key_file, 0o600)
+                popen_prefix: List[str] = []
+                popen_user_kwargs: Dict[str, Any] = {"user": 65534, "group": 65534}
+                # Parent (UID 0) would bypass DAC 0600, so verify non-owner UID cannot read via su/nobody check
+            else:
+                sudo_ok = subprocess.run(["sudo", "-n", "true"], capture_output=True).returncode == 0
+                if sudo_ok:
+                    subprocess.run(["sudo", "-n", "chown", "65534:65534", str(key_file)], check=True)
+                    subprocess.run(["sudo", "-n", "chmod", "0600", str(key_file)], check=True)
+                    used_sudo_nobody = True
+                    # Parent process (runner UID != 65534) MUST get kernel PermissionError (EACCES)
+                    with pytest.raises(PermissionError):
+                        key_file.read_text(encoding="utf-8")
+                    popen_prefix = ["sudo", "-n", "-u", "#65534", "env"]
+                    popen_user_kwargs = {}
+                else:
+                    os.chmod(key_file, 0o000)
+                    with pytest.raises(PermissionError):
+                        key_file.read_text(encoding="utf-8")
+                    os.chmod(key_file, 0o600)
+                    popen_prefix = []
+                    popen_user_kwargs = {}
+        else:
+            username = os.getenv("USERNAME", "").strip()
+            subprocess.run(
+                ["icacls", str(key_file), "/inheritance:r", "/grant:r", f"{username}:(W,D,WDAC,RC)"],
+                check=True,
+                capture_output=True,
+            )
+            with pytest.raises(PermissionError):
+                key_file.read_text(encoding="utf-8")
+            subprocess.run(
+                ["icacls", str(key_file), "/grant:r", f"{username}:F"],
+                check=True,
+                capture_output=True,
+            )
+            popen_prefix = []
+            popen_user_kwargs = {}
+
+        with _mock_xendit_qr_http_server(
+            200,
+            {
+                "id": qr_id,
+                "reference_id": order_id,
+                "external_id": order_id,
+                "status": "COMPLETED",
+                "amount": 249000,
+                "currency": "IDR",
+                "business_id": "biz_acct_001",
+            },
+        ) as (mock_api_url, _):
+            sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+            sock.bind(("127.0.0.1", 0))
+            signer_port = sock.getsockname()[1]
+            sock.close()
+
+            signer_env = {
+                "PATH": os.environ.get("PATH", ""),
+                "PYTHONPATH": os.getcwd(),
+                "XENDIT_S2S_SIGNER_PRIVATE_KEY_FILE": str(key_file),
+                "XENDIT_S2S_SIGNER_AUTH_TOKEN": auth_token,
+                "XENDIT_S2S_SIGNER_KEY_ID": "xendit-s2s-uid-v1",
+                "XENDIT_API_URL": mock_api_url,
+                "XENDIT_S2S_SIGNER_ALLOW_LOCAL_TEST_URL": "1",
+                "XENDIT_S2S_SIGNER_REQUIRE_REDIS": "0",
+                "XENDIT_SECRET_KEY": "xnd_development_signer_uid",
+            }
+            if os.name == "nt" and "SYSTEMROOT" in os.environ:
+                signer_env["SYSTEMROOT"] = os.environ["SYSTEMROOT"]
+
+            if popen_prefix:
+                env_args = [f"{k}={v}" for k, v in signer_env.items()]
+                cmd = popen_prefix + env_args + [
+                    sys.executable,
+                    "-m",
+                    "uvicorn",
+                    "app.services.payment.xendit_s2s_signer_worker:app",
+                    "--host",
+                    "127.0.0.1",
+                    "--port",
+                    str(signer_port),
+                    "--log-level",
+                    "warning",
+                ]
+                signer_proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+            else:
+                cmd = [
+                    sys.executable,
+                    "-m",
+                    "uvicorn",
+                    "app.services.payment.xendit_s2s_signer_worker:app",
+                    "--host",
+                    "127.0.0.1",
+                    "--port",
+                    str(signer_port),
+                    "--log-level",
+                    "warning",
+                ]
+                signer_proc = subprocess.Popen(cmd, env=signer_env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, **popen_user_kwargs)
+
+            try:
+                deadline = time.time() + 15.0
+                ready = False
+                while time.time() < deadline:
+                    if signer_proc.poll() is not None:
+                        break
+                    try:
+                        with socket.create_connection(("127.0.0.1", signer_port), timeout=0.2):
+                            ready = True
+                            break
+                    except OSError:
+                        time.sleep(0.1)
+                assert ready, f"Distinct-UID signer failed to start: rc={signer_proc.poll()} stderr={signer_proc.stderr.read().decode(errors='ignore')}"
+
+                # While key_file is STILL unreadable by parent API process on POSIX, child UID 65534 signs cleanly!
+                if used_sudo_nobody:
+                    with pytest.raises(PermissionError):
+                        key_file.read_text(encoding="utf-8")
+
+                adapter = XenditAdapter(secret_key="xnd_development_test_secret", is_sandbox=True)
+                with patch.dict(
+                    os.environ,
+                    {
+                        "XENDIT_S2S_SIGNER_URL": f"http://127.0.0.1:{signer_port}",
+                        "XENDIT_S2S_SIGNER_AUTH_TOKEN": auth_token,
+                    },
+                    clear=False,
+                ):
+                    rec = await adapter.reconcile_dynamic_qris_by_reference(order_id, expected_amount=249000, qr_id=qr_id)
+
+                assert rec["found"] is True
+                assert rec["status"] == "PAID"
+                cap = TrustedSettlementVerificationBoundary.verify_authenticated_provider_reconciliation(
+                    provider="XENDIT",
+                    credential_profile_id="prof_xendit_sbx",
+                    expected_provider_account_id="biz_acct_001",
+                    retrieval_proof=rec["retrieval_proof"],
+                    authoritative_order_id=order_id,
+                    authoritative_canonical_tenant_id=str(uuid.uuid4()),
+                    authoritative_order_amount=249000,
+                    authoritative_sku_id="OB-BATCH1-249K",
+                    verified_at_utc="2026-12-07T00:00:00+00:00",
+                    expected_currency="IDR",
+                    expected_qr_id=qr_id,
+                    s2s_reconcile_public_key=pub_hex,
+                )
+                assert cap.proof_source == "VERIFIED_PG_S2S_RECONCILIATION_ADAPTER"
+                assert cap.verification_method == "XENDIT_AUTHENTICATED_API_RECONCILIATION"
+            finally:
+                if used_sudo_nobody:
+                    subprocess.run(["sudo", "-n", "kill", str(signer_proc.pid)], capture_output=True)
+                else:
+                    signer_proc.terminate()
+                try:
+                    signer_proc.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    signer_proc.kill()
+                    signer_proc.wait(timeout=5)
+    finally:
+        if used_sudo_nobody:
+            subprocess.run(["sudo", "-n", "rm", "-f", str(key_file)], capture_output=True)

@@ -879,6 +879,8 @@ jobs:
           }
 
       - name: Run Checkout Recovery, Academy Warm Launch & Payment Reconciliation Regression Suites
+        env:
+          TEST_REDIS_URL: redis://127.0.0.1:6379/15
         run: |
           set -o pipefail
           echo "=== Checkout Recovery Regression Suite (Tested on $(git rev-parse HEAD)) ===" | tee /tmp/checkout_regression.log
