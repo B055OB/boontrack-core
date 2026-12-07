@@ -22,6 +22,7 @@ import logging
 import os
 import uuid
 from datetime import datetime, timezone
+from decimal import Decimal
 from typing import Any, Dict, Optional, Union
 
 from fastapi import HTTPException
@@ -77,29 +78,43 @@ def compute_request_fingerprint(payload: Union[Dict[str, Any], str, bytes]) -> s
     return hashlib.sha256(raw_bytes).hexdigest()
 
 
+class PaymentIntentStoreError(RuntimeError):
+    """Raised when the durable payment intent store (PostgreSQL) is unavailable or fails."""
+
+
 class PaymentIntentLifecycleService:
     """Core service managing payment_intents idempotency, lifecycle states,
     and durable payment_outbox_events.
+
+    Fail-closed invariant:
+    - Never falls back to in-memory storage when PostgreSQL is unavailable.
     """
 
     def __init__(self, in_memory_mode: bool = False, db_pool: Optional[Any] = None):
-        self._in_memory_mode = in_memory_mode
+        if in_memory_mode:
+            raise PaymentIntentStoreError(
+                "IN_MEMORY_MODE_PROHIBITED: PaymentIntentLifecycleService requires a durable PostgreSQL store."
+            )
+        self._in_memory_mode = False
         self._db_pool = db_pool
-        self._mock_intents: Dict[str, Dict[str, Any]] = {}
-        self._mock_outbox: list[Dict[str, Any]] = []
 
     def _get_connection(self):
-        """Resolves database connection or returns None if unconfigured/mock."""
-        if self._in_memory_mode:
-            return None
+        """Resolves a durable database connection or fails closed."""
         if self._db_pool is not None:
             return self._db_pool
         try:
             from app.core.database import get_db_connection
-            return get_db_connection()
+            conn = get_db_connection()
         except Exception as e:
-            logger.debug(f"[PaymentIntentLifecycle] DB connection not available ({e}); using memory fallback.")
-            return None
+            logger.error(f"[PaymentIntentLifecycle] DB connection unavailable ({e}); failing closed.")
+            raise PaymentIntentStoreError(
+                f"DURABLE_INTENT_STORE_UNAVAILABLE: Unable to acquire database connection ({e})."
+            ) from e
+        if conn is None:
+            raise PaymentIntentStoreError(
+                "DURABLE_INTENT_STORE_UNAVAILABLE: Database connection factory returned None."
+            )
+        return conn
 
     def initiate_or_reconcile_intent(
         self,
@@ -177,160 +192,193 @@ class PaymentIntentLifecycleService:
                     synth_payload[opt_k] = v
             computed_fingerprint = compute_request_fingerprint(synth_payload)
 
-        conn = db if db is not None else (db_conn if db_conn is not None else (kwargs.get("db") or kwargs.get("db_conn") or self._get_connection()))
-        owns_conn = db is None and db_conn is None and "db" not in kwargs and "db_conn" not in kwargs and conn is not None
+        explicit_conn = db if db is not None else (db_conn if db_conn is not None else (kwargs.get("db") or kwargs.get("db_conn")))
+        owns_conn = explicit_conn is None
+        conn = explicit_conn if explicit_conn is not None else self._get_connection()
+        if conn is None:
+            raise PaymentIntentStoreError(
+                "DURABLE_INTENT_STORE_UNAVAILABLE: Database connection is required for payment intent initiation."
+            )
 
-        if conn is not None:
-            try:
-                with conn.cursor() as cur:
-                    # 1. Check existing intent by idempotency_key
-                    cur.execute(
-                        """
-                        SELECT id, tenant_id, order_id, amount, total_amount, qr_string,
-                               qr_image_url, status, initiation_state, request_fingerprint,
-                               expires_at, created_at
-                        FROM public.payment_intents
-                        WHERE idempotency_key = %s
-                        FOR UPDATE;
-                        """,
-                        (clean_idempotency_key,),
-                    )
-                    row = cur.fetchone()
+        def _row_to_intent_dict(row_tuple: tuple, is_reused: bool) -> Dict[str, Any]:
+            (
+                intent_id_val,
+                t_id,
+                o_id,
+                amt,
+                tot_amt,
+                qr_str,
+                qr_url,
+                status_val,
+                init_state,
+                stored_fp,
+                exp_at,
+                _created_at,
+                stored_idemp_key,
+            ) = row_tuple
 
-                    if row:
-                        intent_id, t_id, o_id, amt, tot_amt, qr_str, qr_url, status, init_state, stored_fp, exp_at, created_at = row
-
-                        # Conflict check: same key + different payload fingerprint -> 409 Conflict
-                        if stored_fp and stored_fp != computed_fingerprint:
-                            logger.warning(
-                                f"[PaymentIntentLifecycle] Idempotency conflict for key '{clean_idempotency_key}': "
-                                f"stored fp '{stored_fp}' != incoming fp '{computed_fingerprint}'"
-                            )
-                            raise HTTPException(
-                                status_code=409,
-                                detail=f"Idempotency conflict: request fingerprint mismatch for key '{clean_idempotency_key}'."
-                            )
-
-                        logger.info(
-                            f"[PaymentIntentLifecycle] Idempotent intent match for key '{clean_idempotency_key}'. "
-                            f"Current state: '{init_state}'."
-                        )
-                        return {
-                            "id": str(intent_id),
-                            "intent_id": str(intent_id),
-                            "payment_intent_id": str(intent_id),
-                            "tenant_id": t_id,
-                            "order_id": o_id,
-                            "amount": amt,
-                            "total_amount": tot_amt,
-                            "qr_string": qr_str,
-                            "qr_image_url": qr_url,
-                            "status": status,
-                            "initiation_state": init_state,
-                            "request_fingerprint": stored_fp,
-                            "expires_at": exp_at.isoformat() if exp_at else None,
-                            "idempotency_key": clean_idempotency_key,
-                            "is_reused": True,
-                        }
-
-                    # 2. No existing intent: insert new intent in INITIATING state
-                    intent_id = str(uuid.uuid4())
-                    cur.execute(
-                        """
-                        INSERT INTO public.payment_intents (
-                            id, tenant_id, order_id, amount, total_amount,
-                            idempotency_key, request_fingerprint, initiation_state, status
-                        ) VALUES (
-                            %s, %s, %s, %s, %s, %s, %s, %s, %s
-                        )
-                        RETURNING id, created_at;
-                        """,
-                        (
-                            intent_id,
-                            clean_tenant_id,
-                            clean_order_id,
-                            int(effective_amount),
-                            int(effective_total_amount),
-                            clean_idempotency_key,
-                            computed_fingerprint,
-                            STATE_INITIATING,
-                            "PENDING",
-                        ),
-                    )
-                    inserted = cur.fetchone()
-                    if owns_conn:
-                        conn.commit()
-
-                    logger.info(
-                        f"[PaymentIntentLifecycle] Created new intent '{intent_id}' in state '{STATE_INITIATING}' "
-                        f"for key '{clean_idempotency_key}'."
-                    )
-                    return {
-                        "id": str(intent_id),
-                        "intent_id": str(intent_id),
-                        "payment_intent_id": str(intent_id),
-                        "tenant_id": clean_tenant_id,
-                        "order_id": clean_order_id,
-                        "amount": int(effective_amount),
-                        "total_amount": int(effective_total_amount),
-                        "qr_string": None,
-                        "qr_image_url": None,
-                        "status": "PENDING",
-                        "initiation_state": STATE_INITIATING,
-                        "request_fingerprint": computed_fingerprint,
-                        "expires_at": None,
-                        "idempotency_key": clean_idempotency_key,
-                        "is_reused": False,
-                    }
-            except HTTPException:
-                if owns_conn and not conn.closed:
-                    conn.rollback()
-                raise
-            except Exception as e:
-                if owns_conn and not conn.closed:
-                    conn.rollback()
-                logger.error(f"[PaymentIntentLifecycle] DB error during initiate_or_reconcile: {e}")
-                raise
-            finally:
-                if owns_conn and not conn.closed:
-                    conn.close()
-
-        # In-memory fallback
-        existing = self._mock_intents.get(clean_idempotency_key)
-        if existing:
-            if existing.get("request_fingerprint") != computed_fingerprint:
+            if stored_fp and stored_fp != computed_fingerprint:
+                logger.warning(
+                    f"[PaymentIntentLifecycle] Idempotency conflict for key '{clean_idempotency_key}': "
+                    f"stored fp '{stored_fp}' != incoming fp '{computed_fingerprint}'"
+                )
                 raise HTTPException(
                     status_code=409,
                     detail=f"Idempotency conflict: request fingerprint mismatch for key '{clean_idempotency_key}'."
                 )
+
+            resolved_provider_ref: Optional[str] = None
+            if is_reused and init_state in (STATE_INITIATING, STATE_PROVIDER_UNKNOWN) and not qr_str and not qr_url:
+                try:
+                    cur.execute("SAVEPOINT sp_lookup_provider_ref;")
+                    cur.execute(
+                        """
+                        SELECT payload->>'provider_ref'
+                        FROM public.payment_outbox_events
+                        WHERE payment_intent_id = %s
+                          AND payload->>'provider_ref' IS NOT NULL
+                        ORDER BY created_at DESC
+                        LIMIT 1;
+                        """,
+                        (str(intent_id_val),),
+                    )
+                    pref_row = cur.fetchone()
+                    if pref_row and pref_row[0]:
+                        resolved_provider_ref = str(pref_row[0]).strip()
+                    cur.execute("RELEASE SAVEPOINT sp_lookup_provider_ref;")
+                except Exception:
+                    try:
+                        cur.execute("ROLLBACK TO SAVEPOINT sp_lookup_provider_ref;")
+                    except Exception:
+                        pass
+
+            logger.info(
+                f"[PaymentIntentLifecycle] Idempotent intent match for key '{stored_idemp_key or clean_idempotency_key}' "
+                f"(tenant={t_id}, order={o_id}). Current state: '{init_state}'."
+            )
             return {
-                **existing,
-                "id": str(existing.get("id")),
-                "intent_id": str(existing.get("id")),
-                "payment_intent_id": str(existing.get("id")),
-                "is_reused": True,
+                "id": str(intent_id_val),
+                "intent_id": str(intent_id_val),
+                "payment_intent_id": str(intent_id_val),
+                "tenant_id": t_id,
+                "order_id": o_id,
+                "amount": amt,
+                "total_amount": tot_amt,
+                "qr_string": qr_str,
+                "qr_image_url": qr_url,
+                "provider_ref": resolved_provider_ref,
+                "status": status_val,
+                "initiation_state": init_state,
+                "request_fingerprint": stored_fp,
+                "expires_at": exp_at.isoformat() if exp_at else None,
+                "idempotency_key": stored_idemp_key or clean_idempotency_key,
+                "is_reused": is_reused,
             }
 
-        new_intent_id = str(uuid.uuid4())
-        new_intent = {
-            "id": new_intent_id,
-            "intent_id": new_intent_id,
-            "payment_intent_id": new_intent_id,
-            "tenant_id": clean_tenant_id,
-            "order_id": clean_order_id,
-            "amount": int(effective_amount),
-            "total_amount": int(effective_total_amount),
-            "qr_string": None,
-            "qr_image_url": None,
-            "status": "PENDING",
-            "initiation_state": STATE_INITIATING,
-            "request_fingerprint": computed_fingerprint,
-            "expires_at": None,
-            "idempotency_key": clean_idempotency_key,
-            "is_reused": False,
-        }
-        self._mock_intents[clean_idempotency_key] = new_intent
-        return new_intent
+        select_sql = """
+            SELECT id, tenant_id, order_id, amount, total_amount, qr_string,
+                   qr_image_url, status, initiation_state, request_fingerprint,
+                   expires_at, created_at, idempotency_key
+            FROM public.payment_intents
+            WHERE idempotency_key = %s
+               OR (tenant_id = %s AND order_id = %s)
+            ORDER BY CASE WHEN idempotency_key = %s THEN 0 ELSE 1 END
+            LIMIT 1
+            FOR UPDATE;
+        """
+        select_params = (
+            clean_idempotency_key,
+            clean_tenant_id,
+            clean_order_id,
+            clean_idempotency_key,
+        )
+
+        try:
+            with conn.cursor() as cur:
+                # 1. Check existing intent by idempotency_key or (tenant_id, order_id)
+                cur.execute(select_sql, select_params)
+                row = cur.fetchone()
+                if row:
+                    return _row_to_intent_dict(row, is_reused=True)
+
+                # 2. No existing intent: insert new intent in INITIATING state (race-safe)
+                intent_id = str(uuid.uuid4())
+                cur.execute(
+                    """
+                    INSERT INTO public.payment_intents (
+                        id, tenant_id, order_id, amount, total_amount,
+                        idempotency_key, request_fingerprint, initiation_state, status
+                    ) VALUES (
+                        %s, %s, %s, %s, %s, %s, %s, %s, %s
+                    )
+                    ON CONFLICT DO NOTHING
+                    RETURNING id, created_at;
+                    """,
+                    (
+                        intent_id,
+                        clean_tenant_id,
+                        clean_order_id,
+                        int(effective_amount),
+                        int(effective_total_amount),
+                        clean_idempotency_key,
+                        computed_fingerprint,
+                        STATE_INITIATING,
+                        "PENDING",
+                    ),
+                )
+                inserted = cur.fetchone()
+                if not inserted:
+                    # Concurrent writer committed first on idempotency_key or (tenant_id, order_id)
+                    cur.execute(select_sql, select_params)
+                    raced_row = cur.fetchone()
+                    if raced_row:
+                        return _row_to_intent_dict(raced_row, is_reused=True)
+                    raise PaymentIntentStoreError(
+                        "DURABLE_INTENT_STORE_WRITE_FAILED: Concurrent insert conflict could not be resolved."
+                    )
+
+                if owns_conn:
+                    conn.commit()
+
+                logger.info(
+                    f"[PaymentIntentLifecycle] Created new intent '{intent_id}' in state '{STATE_INITIATING}' "
+                    f"for key '{clean_idempotency_key}'."
+                )
+                return {
+                    "id": str(intent_id),
+                    "intent_id": str(intent_id),
+                    "payment_intent_id": str(intent_id),
+                    "tenant_id": clean_tenant_id,
+                    "order_id": clean_order_id,
+                    "amount": int(effective_amount),
+                    "total_amount": int(effective_total_amount),
+                    "qr_string": None,
+                    "qr_image_url": None,
+                    "status": "PENDING",
+                    "initiation_state": STATE_INITIATING,
+                    "request_fingerprint": computed_fingerprint,
+                    "expires_at": None,
+                    "idempotency_key": clean_idempotency_key,
+                    "is_reused": False,
+                }
+        except HTTPException:
+            if owns_conn and not conn.closed:
+                conn.rollback()
+            raise
+        except PaymentIntentStoreError:
+            if owns_conn and not conn.closed:
+                conn.rollback()
+            raise
+        except Exception as e:
+            if owns_conn and not conn.closed:
+                conn.rollback()
+            logger.error(f"[PaymentIntentLifecycle] DB error during initiate_or_reconcile: {e}")
+            raise PaymentIntentStoreError(
+                f"DURABLE_INTENT_STORE_ERROR: Failed to initiate or reconcile payment intent ({e})."
+            ) from e
+        finally:
+            if owns_conn and not conn.closed:
+                conn.close()
 
     def mark_provider_result(
         self,
@@ -366,115 +414,93 @@ class PaymentIntentLifecycleService:
             new_status = "FAILED"
             outbox_type = "PAYMENT_INTENT_CANCELLED"
 
-        conn = db_conn or self._get_connection()
-        owns_conn = db_conn is None and conn is not None
+        owns_conn = db_conn is None
+        conn = db_conn if db_conn is not None else self._get_connection()
+        if conn is None:
+            raise PaymentIntentStoreError(
+                "DURABLE_INTENT_STORE_UNAVAILABLE: Database connection is required for mark_provider_result."
+            )
 
-        if conn is not None:
-            try:
-                with conn.cursor() as cur:
-                    cur.execute(
-                        """
-                        UPDATE public.payment_intents
-                        SET initiation_state = %s,
-                            status = %s,
-                            qr_string = COALESCE(%s, qr_string),
-                            qr_image_url = COALESCE(%s, qr_image_url),
-                            expires_at = COALESCE(%s, expires_at),
-                            updated_at = CURRENT_TIMESTAMP
-                        WHERE idempotency_key = %s
-                        RETURNING id, tenant_id, order_id, amount, total_amount, qr_string,
-                                  qr_image_url, status, initiation_state, request_fingerprint,
-                                  expires_at;
-                        """,
-                        (
-                            new_state,
-                            new_status,
-                            qr_string,
-                            qr_image_url,
-                            expires_at,
-                            clean_key,
-                        ),
-                    )
-                    row = cur.fetchone()
-                    if not row:
-                        raise ValueError(f"No payment_intent found for idempotency_key '{clean_key}'")
+        try:
+            with conn.cursor() as cur:
+                cur.execute(
+                    """
+                    UPDATE public.payment_intents
+                    SET initiation_state = %s,
+                        status = %s,
+                        qr_string = COALESCE(%s, qr_string),
+                        qr_image_url = COALESCE(%s, qr_image_url),
+                        expires_at = COALESCE(%s, expires_at),
+                        updated_at = CURRENT_TIMESTAMP
+                    WHERE idempotency_key = %s
+                    RETURNING id, tenant_id, order_id, amount, total_amount, qr_string,
+                              qr_image_url, status, initiation_state, request_fingerprint,
+                              expires_at;
+                    """,
+                    (
+                        new_state,
+                        new_status,
+                        qr_string,
+                        qr_image_url,
+                        expires_at,
+                        clean_key,
+                    ),
+                )
+                row = cur.fetchone()
+                if not row:
+                    raise ValueError(f"No payment_intent found for idempotency_key '{clean_key}'")
 
-                    intent_id, t_id, o_id, amt, tot_amt, q_str, q_url, stat, st, fp, exp = row
+                intent_id, t_id, o_id, amt, tot_amt, q_str, q_url, stat, st, fp, exp = row
 
-                    # Write outbox event
-                    self._record_outbox_event(
-                        aggregate_id=str(o_id),
-                        event_type=outbox_type,
-                        payload={
-                            "intent_id": str(intent_id),
-                            "order_id": str(o_id),
-                            "tenant_id": str(t_id),
-                            "idempotency_key": clean_key,
-                            "initiation_state": new_state,
-                            "provider_ref": provider_ref,
-                            "error_code": error_code,
-                            "error_message": error_message,
-                            "raw_response": raw_response or {},
-                        },
-                        conn=conn,
-                    )
-
-                    if owns_conn:
-                        conn.commit()
-
-                    return {
-                        "id": str(intent_id),
+                # Write outbox event
+                self._record_outbox_event(
+                    aggregate_id=str(o_id),
+                    event_type=outbox_type,
+                    payload={
                         "intent_id": str(intent_id),
-                        "payment_intent_id": str(intent_id),
-                        "tenant_id": t_id,
-                        "order_id": o_id,
-                        "amount": amt,
-                        "total_amount": tot_amt,
-                        "qr_string": q_str,
-                        "qr_image_url": q_url,
-                        "status": stat,
-                        "initiation_state": st,
-                        "request_fingerprint": fp,
-                        "expires_at": exp.isoformat() if exp else None,
+                        "order_id": str(o_id),
+                        "tenant_id": str(t_id),
                         "idempotency_key": clean_key,
-                    }
-            except Exception as e:
-                if owns_conn and not conn.closed:
-                    conn.rollback()
-                logger.error(f"[PaymentIntentLifecycle] DB error in mark_provider_result: {e}")
-                raise
-            finally:
-                if owns_conn and not conn.closed:
-                    conn.close()
+                        "initiation_state": new_state,
+                        "provider_ref": provider_ref,
+                        "error_code": error_code,
+                        "error_message": error_message,
+                        "raw_response": raw_response or {},
+                    },
+                    conn=conn,
+                )
 
-        # In-memory fallback
-        intent = self._mock_intents.get(clean_key)
-        if not intent:
-            raise ValueError(f"No payment_intent found for idempotency_key '{clean_key}'")
+                if owns_conn:
+                    conn.commit()
 
-        intent["initiation_state"] = new_state
-        intent["status"] = new_status
-        if qr_string:
-            intent["qr_string"] = qr_string
-        if qr_image_url:
-            intent["qr_image_url"] = qr_image_url
-        if expires_at:
-            intent["expires_at"] = expires_at.isoformat() if isinstance(expires_at, datetime) else str(expires_at)
-
-        self._mock_outbox.append({
-            "event_id": f"evt_{uuid.uuid4().hex}",
-            "aggregate_id": intent["order_id"],
-            "event_type": outbox_type,
-            "payload": {
-                "intent_id": intent["id"],
-                "idempotency_key": clean_key,
-                "initiation_state": new_state,
-                "provider_ref": provider_ref,
-            },
-        })
-        intent["intent_id"] = str(intent.get("id"))
-        intent["payment_intent_id"] = str(intent.get("id"))
-        return intent
+                return {
+                    "id": str(intent_id),
+                    "intent_id": str(intent_id),
+                    "payment_intent_id": str(intent_id),
+                    "tenant_id": t_id,
+                    "order_id": o_id,
+                    "amount": amt,
+                    "total_amount": tot_amt,
+                    "qr_string": q_str,
+                    "qr_image_url": q_url,
+                    "status": stat,
+                    "initiation_state": st,
+                    "request_fingerprint": fp,
+                    "expires_at": exp.isoformat() if exp else None,
+                    "idempotency_key": clean_key,
+                }
+        except ValueError:
+            if owns_conn and not conn.closed:
+                conn.rollback()
+            raise
+        except Exception as e:
+            if owns_conn and not conn.closed:
+                conn.rollback()
+            logger.error(f"[PaymentIntentLifecycle] DB error in mark_provider_result: {e}")
+            raise
+        finally:
+            if owns_conn and not conn.closed:
+                conn.close()
 
     def reconcile_intent_status(
         self,
@@ -482,150 +508,249 @@ class PaymentIntentLifecycleService:
         external_provider_status: Optional[str] = None,
         provider_ref: Optional[str] = None,
         settled_amount: Optional[int] = None,
+        qr_string: Optional[str] = None,
+        qr_image_url: Optional[str] = None,
+        expires_at: Optional[datetime] = None,
         db_conn: Optional[Any] = None,
+        *,
+        require_settled_amount: bool = False,
     ) -> Dict[str, Any]:
         """Reconciles intent state based on external provider feedback or late settlement.
 
         Handles:
-        - Provider confirms ACTIVE QR -> ACTIVE
+        - Provider confirms ACTIVE QR -> ACTIVE (persisting recovered QR fields if provided)
         - Provider confirms PAID / SETTLED -> PAID
-        - Late settlement on an already EXPIRED intent -> QUARANTINED_LATE_SETTLEMENT
+        - Late settlement on an already EXPIRED / CANCELLED intent -> QUARANTINED_LATE_SETTLEMENT
         - Provider confirms EXPIRED -> EXPIRED
         - Provider confirms CANCELLED / NOT_FOUND -> CANCELLED
         """
         clean_key = str(idempotency_key).strip()
         norm_status = (external_provider_status or "").strip().upper()
 
-        conn = db_conn or self._get_connection()
-        owns_conn = db_conn is None and conn is not None
+        owns_conn = db_conn is None
+        conn = db_conn if db_conn is not None else self._get_connection()
+        if conn is None:
+            raise PaymentIntentStoreError(
+                "DURABLE_INTENT_STORE_UNAVAILABLE: Database connection is required for reconcile_intent_status."
+            )
 
-        if conn is not None:
-            try:
-                with conn.cursor() as cur:
-                    cur.execute(
-                        """
-                        SELECT id, tenant_id, order_id, amount, total_amount, qr_string,
-                               qr_image_url, status, initiation_state, request_fingerprint,
-                               expires_at
-                        FROM public.payment_intents
-                        WHERE idempotency_key = %s
-                        FOR UPDATE;
-                        """,
-                        (clean_key,),
-                    )
-                    row = cur.fetchone()
-                    if not row:
-                        raise ValueError(f"No payment_intent found for idempotency_key '{clean_key}'")
+        try:
+            with conn.cursor() as cur:
+                cur.execute(
+                    """
+                    SELECT id, tenant_id, order_id, amount, total_amount, qr_string,
+                           qr_image_url, status, initiation_state, request_fingerprint,
+                           expires_at
+                    FROM public.payment_intents
+                    WHERE idempotency_key = %s
+                    FOR UPDATE;
+                    """,
+                    (clean_key,),
+                )
+                row = cur.fetchone()
+                if not row:
+                    raise ValueError(f"No payment_intent found for idempotency_key '{clean_key}'")
 
-                    intent_id, t_id, o_id, amt, tot_amt, q_str, q_url, stat, current_state, fp, exp = row
+                intent_id, t_id, o_id, amt, tot_amt, q_str, q_url, stat, current_state, fp, exp = row
 
-                    if norm_status in ("PAID", "SETTLED", "COMPLETED", "LUNAS"):
-                        if current_state == STATE_EXPIRED:
-                            new_state = STATE_QUARANTINED_LATE_SETTLEMENT
-                            new_status = "QUARANTINED"
-                            outbox_type = "PAYMENT_QUARANTINED_LATE_SETTLEMENT"
-                        else:
-                            new_state = STATE_PAID
-                            new_status = "SETTLED"
-                            outbox_type = "PAYMENT_SETTLED"
-                    elif norm_status in ("ACTIVE", "PENDING"):
-                        new_state = STATE_ACTIVE
-                        new_status = "PENDING"
-                        outbox_type = "PAYMENT_INTENT_RECONCILED_ACTIVE"
-                    elif norm_status in ("EXPIRED", "KADALUARSA"):
-                        new_state = STATE_EXPIRED
-                        new_status = "EXPIRED"
-                        outbox_type = "PAYMENT_INTENT_EXPIRED"
-                    elif norm_status in ("CANCELLED", "CANCELED", "NOT_FOUND", "FAILED"):
-                        new_state = STATE_CANCELLED
-                        new_status = "FAILED"
-                        outbox_type = "PAYMENT_INTENT_CANCELLED"
+                if norm_status in ("PAID", "SETTLED", "COMPLETED", "LUNAS", "SUCCEEDED", "SUCCESS"):
+                    if require_settled_amount and (settled_amount is None or isinstance(settled_amount, bool)):
+                        raise ValueError(
+                            "RECONCILIATION_SETTLED_AMOUNT_MISSING: Provider settled_amount is required to promote PAID."
+                        )
+                    if settled_amount is not None:
+                        if isinstance(settled_amount, bool) or Decimal(str(settled_amount)) != Decimal(str(amt)):
+                            raise ValueError(
+                                f"RECONCILIATION_AMOUNT_MISMATCH: Provider settled_amount {settled_amount!r} != intent amount {amt!r}."
+                            )
+                    if current_state in (STATE_EXPIRED, STATE_CANCELLED) or str(stat or "").upper() in ("EXPIRED", "CANCELLED", "FAILED"):
+                        new_state = STATE_QUARANTINED_LATE_SETTLEMENT
+                        new_status = "QUARANTINED"
+                        outbox_type = "PAYMENT_QUARANTINED_LATE_SETTLEMENT"
                     else:
-                        new_state = current_state
-                        new_status = stat
-                        outbox_type = "PAYMENT_INTENT_CHECKED"
+                        new_state = STATE_PAID
+                        new_status = "SETTLED"
+                        outbox_type = "PAYMENT_SETTLED"
+                elif norm_status in ("ACTIVE", "PENDING"):
+                    new_state = STATE_ACTIVE
+                    new_status = "PENDING"
+                    outbox_type = "PAYMENT_INTENT_RECONCILED_ACTIVE"
+                elif norm_status in ("EXPIRED", "KADALUARSA", "INACTIVE"):
+                    new_state = STATE_EXPIRED
+                    new_status = "EXPIRED"
+                    outbox_type = "PAYMENT_INTENT_EXPIRED"
+                elif norm_status in ("CANCELLED", "CANCELED", "NOT_FOUND", "FAILED"):
+                    new_state = STATE_CANCELLED
+                    new_status = "FAILED"
+                    outbox_type = "PAYMENT_INTENT_CANCELLED"
+                else:
+                    new_state = current_state
+                    new_status = stat
+                    outbox_type = "PAYMENT_INTENT_CHECKED"
 
-                    cur.execute(
-                        """
-                        UPDATE public.payment_intents
-                        SET initiation_state = %s,
-                            status = %s,
-                            updated_at = CURRENT_TIMESTAMP
-                        WHERE idempotency_key = %s;
-                        """,
-                        (new_state, new_status, clean_key),
-                    )
+                cur.execute(
+                    """
+                    UPDATE public.payment_intents
+                    SET initiation_state = %s,
+                        status = %s,
+                        qr_string = COALESCE(%s, qr_string),
+                        qr_image_url = COALESCE(%s, qr_image_url),
+                        expires_at = COALESCE(%s, expires_at),
+                        updated_at = CURRENT_TIMESTAMP
+                    WHERE idempotency_key = %s
+                    RETURNING qr_string, qr_image_url, expires_at;
+                    """,
+                    (new_state, new_status, qr_string, qr_image_url, expires_at, clean_key),
+                )
+                updated_qr_row = cur.fetchone()
+                effective_qr_str = updated_qr_row[0] if updated_qr_row else (qr_string or q_str)
+                effective_qr_url = updated_qr_row[1] if updated_qr_row else (qr_image_url or q_url)
+                effective_exp = updated_qr_row[2] if updated_qr_row else (expires_at or exp)
 
-                    self._record_outbox_event(
-                        aggregate_id=str(o_id),
-                        event_type=outbox_type,
-                        payload={
-                            "intent_id": str(intent_id),
-                            "order_id": str(o_id),
-                            "tenant_id": str(t_id),
-                            "idempotency_key": clean_key,
-                            "previous_state": current_state,
-                            "new_state": new_state,
-                            "provider_ref": provider_ref,
-                            "settled_amount": settled_amount,
-                        },
-                        conn=conn,
-                    )
-
-                    if owns_conn:
-                        conn.commit()
-
-                    return {
-                        "id": str(intent_id),
+                self._record_outbox_event(
+                    aggregate_id=str(o_id),
+                    event_type=outbox_type,
+                    payload={
                         "intent_id": str(intent_id),
-                        "payment_intent_id": str(intent_id),
-                        "tenant_id": t_id,
-                        "order_id": o_id,
-                        "amount": amt,
-                        "total_amount": tot_amt,
-                        "qr_string": q_str,
-                        "qr_image_url": q_url,
-                        "status": new_status,
-                        "initiation_state": new_state,
-                        "request_fingerprint": fp,
-                        "expires_at": exp.isoformat() if exp else None,
+                        "order_id": str(o_id),
+                        "tenant_id": str(t_id),
                         "idempotency_key": clean_key,
-                    }
-            except Exception as e:
-                if owns_conn and not conn.closed:
-                    conn.rollback()
-                logger.error(f"[PaymentIntentLifecycle] DB error in reconcile_intent_status: {e}")
-                raise
-            finally:
-                if owns_conn and not conn.closed:
-                    conn.close()
+                        "previous_state": current_state,
+                        "new_state": new_state,
+                        "provider_ref": provider_ref,
+                        "settled_amount": settled_amount,
+                    },
+                    conn=conn,
+                )
 
-        # In-memory fallback
-        intent = self._mock_intents.get(clean_key)
-        if not intent:
-            raise ValueError(f"No payment_intent found for idempotency_key '{clean_key}'")
+                if owns_conn:
+                    conn.commit()
 
-        current_state = intent.get("initiation_state")
-        if norm_status in ("PAID", "SETTLED", "COMPLETED", "LUNAS"):
-            if current_state == STATE_EXPIRED:
-                intent["initiation_state"] = STATE_QUARANTINED_LATE_SETTLEMENT
-                intent["status"] = "QUARANTINED"
-            else:
-                intent["initiation_state"] = STATE_PAID
-                intent["status"] = "SETTLED"
-        elif norm_status in ("ACTIVE", "PENDING"):
-            intent["initiation_state"] = STATE_ACTIVE
-            intent["status"] = "PENDING"
-        elif norm_status in ("EXPIRED", "KADALUARSA"):
-            intent["initiation_state"] = STATE_EXPIRED
-            intent["status"] = "EXPIRED"
-        elif norm_status in ("CANCELLED", "NOT_FOUND", "FAILED"):
-            intent["initiation_state"] = STATE_CANCELLED
-            intent["status"] = "FAILED"
+                return {
+                    "id": str(intent_id),
+                    "intent_id": str(intent_id),
+                    "payment_intent_id": str(intent_id),
+                    "tenant_id": t_id,
+                    "order_id": o_id,
+                    "amount": amt,
+                    "total_amount": tot_amt,
+                    "qr_string": effective_qr_str,
+                    "qr_image_url": effective_qr_url,
+                    "status": new_status,
+                    "initiation_state": new_state,
+                    "request_fingerprint": fp,
+                    "expires_at": effective_exp.isoformat() if isinstance(effective_exp, datetime) else (str(effective_exp) if effective_exp else None),
+                    "idempotency_key": clean_key,
+                }
+        except ValueError:
+            if owns_conn and not conn.closed:
+                conn.rollback()
+            raise
+        except Exception as e:
+            if owns_conn and not conn.closed:
+                conn.rollback()
+            logger.error(f"[PaymentIntentLifecycle] DB error in reconcile_intent_status: {e}")
+            raise
+        finally:
+            if owns_conn and not conn.closed:
+                conn.close()
 
-        intent["intent_id"] = str(intent.get("id"))
-        intent["payment_intent_id"] = str(intent.get("id"))
-        return intent
+    def record_reconciliation_recovery_required(
+        self,
+        idempotency_key: str,
+        *,
+        provider_ref: Optional[str] = None,
+        settled_amount: Optional[int] = None,
+        reason: str = "SETTLEMENT_AUTHORITY_INCOMPLETE",
+        qr_string: Optional[str] = None,
+        qr_image_url: Optional[str] = None,
+        expires_at: Optional[datetime] = None,
+        db_conn: Optional[Any] = None,
+    ) -> Dict[str, Any]:
+        """Maintains a safe non-final initiation_state (PROVIDER_UNKNOWN) when the provider
+        reports PAID/SETTLED but atomic Core settlement authority has not yet succeeded,
+        and appends an audit outbox event for recovery.
+        """
+        clean_key = str(idempotency_key).strip()
+        owns_conn = db_conn is None
+        conn = db_conn if db_conn is not None else self._get_connection()
+        if conn is None:
+            raise PaymentIntentStoreError(
+                "DURABLE_INTENT_STORE_UNAVAILABLE: Database connection is required for record_reconciliation_recovery_required."
+            )
+
+        try:
+            with conn.cursor() as cur:
+                cur.execute(
+                    """
+                    UPDATE public.payment_intents
+                    SET initiation_state = %s,
+                        status = %s,
+                        qr_string = COALESCE(%s, qr_string),
+                        qr_image_url = COALESCE(%s, qr_image_url),
+                        expires_at = COALESCE(%s, expires_at),
+                        updated_at = CURRENT_TIMESTAMP
+                    WHERE idempotency_key = %s
+                    RETURNING id, tenant_id, order_id, amount, total_amount, qr_string,
+                              qr_image_url, status, initiation_state, request_fingerprint,
+                              expires_at;
+                    """,
+                    (
+                        STATE_PROVIDER_UNKNOWN,
+                        "PENDING",
+                        qr_string,
+                        qr_image_url,
+                        expires_at,
+                        clean_key,
+                    ),
+                )
+                row = cur.fetchone()
+                if not row:
+                    raise ValueError(f"No payment_intent found for idempotency_key '{clean_key}'")
+
+                intent_id, t_id, o_id, amt, tot_amt, q_str, q_url, stat, st, fp, exp = row
+                self._record_outbox_event(
+                    aggregate_id=str(o_id),
+                    event_type="PAYMENT_RECONCILIATION_RECOVERY_REQUIRED",
+                    payload={
+                        "intent_id": str(intent_id),
+                        "order_id": str(o_id),
+                        "tenant_id": str(t_id),
+                        "idempotency_key": clean_key,
+                        "initiation_state": STATE_PROVIDER_UNKNOWN,
+                        "recovery_status": "PROVIDER_PAID_PENDING_SETTLEMENT",
+                        "provider_ref": provider_ref,
+                        "settled_amount": settled_amount,
+                        "reason": reason,
+                    },
+                    conn=conn,
+                )
+                if owns_conn:
+                    conn.commit()
+                return {
+                    "id": str(intent_id),
+                    "intent_id": str(intent_id),
+                    "payment_intent_id": str(intent_id),
+                    "tenant_id": t_id,
+                    "order_id": o_id,
+                    "amount": amt,
+                    "total_amount": tot_amt,
+                    "qr_string": q_str,
+                    "qr_image_url": q_url,
+                    "status": stat,
+                    "initiation_state": st,
+                    "recovery_status": "PROVIDER_PAID_PENDING_SETTLEMENT",
+                    "request_fingerprint": fp,
+                    "expires_at": exp.isoformat() if exp else None,
+                    "idempotency_key": clean_key,
+                }
+        except Exception:
+            if owns_conn and not conn.closed:
+                conn.rollback()
+            raise
+        finally:
+            if owns_conn and not conn.closed:
+                conn.close()
 
     def _record_outbox_event(
         self,
@@ -640,7 +765,9 @@ class PaymentIntentLifecycleService:
         roll back the enclosing transaction.
         """
         if not conn:
-            return
+            raise PaymentIntentStoreError(
+                "DURABLE_INTENT_STORE_UNAVAILABLE: Database connection is required for _record_outbox_event."
+            )
         event_id = f"evt_{uuid.uuid4().hex}"
         tenant_id = payload.get("tenant_id")
         order_id = payload.get("order_id") or str(aggregate_id)

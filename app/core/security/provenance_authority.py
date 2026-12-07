@@ -34,6 +34,8 @@ TRUST BOUNDARY & THREAT MODEL DISCLOSURE:
 
 from __future__ import annotations
 
+import base64
+import copy
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal
@@ -43,6 +45,7 @@ import json
 import logging
 import math
 import os
+from types import MappingProxyType
 
 logger = logging.getLogger("PROVENANCE_AUTHORITY")
 from typing import Any, Callable, Dict, FrozenSet, List, Mapping, Optional, Sequence, Tuple
@@ -106,12 +109,13 @@ STAGE3_NATIVE_PG_ALLOWED_PROVIDERS: FrozenSet[str] = frozenset(
 STAGE3_NATIVE_PG_ALLOWED_VERIFICATION_METHODS: FrozenSet[str] = frozenset(
     {
         "XENDIT_CALLBACK_TOKEN",
+        "XENDIT_AUTHENTICATED_API_RECONCILIATION",
         "MIDTRANS_SHA512",
         "DUITKU_CALLBACK_HMAC_SHA256",
     }
 )
 STAGE3_NATIVE_PG_PROVIDER_METHOD_MAP: Mapping[str, FrozenSet[str]] = {
-    "XENDIT": frozenset({"XENDIT_CALLBACK_TOKEN"}),
+    "XENDIT": frozenset({"XENDIT_CALLBACK_TOKEN", "XENDIT_AUTHENTICATED_API_RECONCILIATION"}),
     "MIDTRANS": frozenset({"MIDTRANS_SHA512"}),
     "DUITKU": frozenset({"DUITKU_CALLBACK_HMAC_SHA256"}),
 }
@@ -136,6 +140,7 @@ ALLOWED_VERIFICATION_METHODS: FrozenSet[str] = STAGE3_NATIVE_PG_ALLOWED_VERIFICA
 ALLOWED_PROOF_SOURCES: FrozenSet[str] = frozenset(
     {
         "VERIFIED_PG_WEBHOOK_ADAPTER",
+        "VERIFIED_PG_S2S_RECONCILIATION_ADAPTER",
         "VERIFIED_MAKER_CHECKER_AUTHORITY",
     }
 )
@@ -323,6 +328,102 @@ def _compute_capability_seal(fields_without_key: Mapping[str, Any], proof_source
     payload = dict(fields_without_key)
     payload["_proof_source"] = proof_source
     return hashlib.sha256(canonicalize_rfc8785(payload)).hexdigest()
+
+
+def _freeze_mapping_deep(value: Any) -> Any:
+    if isinstance(value, Mapping):
+        return MappingProxyType({str(k): _freeze_mapping_deep(v) for k, v in value.items()})
+    if isinstance(value, list):
+        return tuple(_freeze_mapping_deep(item) for item in value)
+    if isinstance(value, tuple):
+        return tuple(_freeze_mapping_deep(item) for item in value)
+    return copy.deepcopy(value)
+
+
+def _unfreeze_mapping_deep(value: Any) -> Any:
+    if isinstance(value, Mapping):
+        return {str(k): _unfreeze_mapping_deep(v) for k, v in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_unfreeze_mapping_deep(item) for item in value]
+    return value
+
+
+def build_s2s_retrieval_proof_signing_bytes(
+    *,
+    provider: str,
+    adapter_origin: str,
+    request_method: str,
+    request_path: str,
+    api_version: str,
+    http_status: int,
+    qr_id: str,
+    signer_key_id: str,
+    raw_payload: Mapping[str, Any],
+) -> bytes:
+    """Builds canonical RFC 8785 bytes for Ed25519 signing/verification of S2S provider GET proofs."""
+    return canonicalize_rfc8785(
+        {
+            "provider": str(provider),
+            "adapter_origin": str(adapter_origin),
+            "request_method": str(request_method),
+            "request_path": str(request_path),
+            "api_version": str(api_version),
+            "http_status": int(http_status),
+            "qr_id": str(qr_id),
+            "signer_key_id": str(signer_key_id),
+            "raw_payload": _unfreeze_mapping_deep(raw_payload),
+        }
+    )
+
+
+def _load_s2s_reconcile_ed25519_public_key(raw_key: Optional[str]) -> Ed25519PublicKey:
+    """Loads an Ed25519 public key (hex, base64url/base64, or PEM) for S2S proof verification."""
+    key_str = str(raw_key or "").strip()
+    if not key_str:
+        raise SettlementProvenanceError(
+            "XENDIT_S2S_RECONCILE_PUBLIC_KEY is not configured; fail-closed S2S proof verification.",
+            error_code="UNTRUSTED_S2S_RETRIEVAL_PROOF",
+            http_status=403,
+        )
+    try:
+        if key_str.startswith("-----BEGIN "):
+            loaded = serialization.load_pem_public_key(key_str.encode("utf-8"))
+            if not isinstance(loaded, Ed25519PublicKey):
+                raise ValueError("PEM public key is not Ed25519")
+            return loaded
+        if len(key_str) == 64:
+            return Ed25519PublicKey.from_public_bytes(bytes.fromhex(key_str))
+        padded = key_str + "=" * (-len(key_str) % 4)
+        pub_bytes = base64.urlsafe_b64decode(padded.encode("ascii"))
+        return Ed25519PublicKey.from_public_bytes(pub_bytes)
+    except Exception as exc:
+        raise SettlementProvenanceError(
+            f"Invalid XENDIT_S2S_RECONCILE_PUBLIC_KEY: {exc}",
+            error_code="UNTRUSTED_S2S_RETRIEVAL_PROOF",
+            http_status=403,
+        ) from exc
+
+
+@dataclass(frozen=True)
+class AuthenticatedProviderRetrievalProof:
+    """Asymmetric Ed25519-signed evidence produced by the isolated S2S signer worker."""
+
+    provider: str
+    adapter_origin: str
+    request_method: str
+    request_path: str
+    api_version: str
+    http_status: int
+    qr_id: str
+    raw_payload: Mapping[str, Any]
+    signer_key_id: str = ""
+    signature: str = ""
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.raw_payload, Mapping):
+            raise TypeError("raw_payload must be a Mapping")
+        frozen_payload = _freeze_mapping_deep(dict(self.raw_payload))
+        object.__setattr__(self, "raw_payload", frozen_payload)
 
 
 @dataclass(frozen=True)
@@ -791,6 +892,242 @@ class TrustedSettlementVerificationBoundary:
             rail_type=rail_type,
             sku_id=base_fields["sku_id"],
             verification_method=norm_method,
+            verified_amount=authoritative_order_amount,
+            verified_at_utc=base_fields["verified_at_utc"],
+            _mint_token=_BOUNDARY_MINT_TOKEN,
+            _capability_seal=seal,
+        )
+
+    @staticmethod
+    def verify_authenticated_provider_reconciliation(
+        *,
+        provider: str,
+        credential_profile_id: str,
+        expected_provider_account_id: str,
+        retrieval_proof: Any,
+        authoritative_order_id: str,
+        authoritative_canonical_tenant_id: str,
+        authoritative_order_amount: int,
+        authoritative_sku_id: str,
+        verified_at_utc: str,
+        expected_currency: str = "IDR",
+        expected_qr_id: Optional[str] = None,
+        rail_type: str = "NATIVE_PG",
+        s2s_reconcile_public_key: Optional[str] = None,
+    ) -> VerifiedSettlementCapability:
+        """Validates an authenticated server-to-server provider API GET retrieval proof
+        (`AuthenticatedProviderRetrievalProof`) and issues a `VerifiedSettlementCapability`
+        with dedicated S2S provenance (`VERIFIED_PG_S2S_RECONCILIATION_ADAPTER` /
+        `XENDIT_AUTHENTICATED_API_RECONCILIATION`). Rejects plain mappings or unauthenticated payloads.
+        """
+        if rail_type in LOCKED_RAIL_TYPES:
+            raise SettlementProvenanceError(
+                f"Direct Tenant Rail ('{rail_type}') is DISABLED (EXPERIMENTAL / PENDING_REVIEW).",
+                error_code="DIRECT_TENANT_RAIL_SIGNING_LOCKED",
+                http_status=403,
+            )
+        if rail_type != "NATIVE_PG":
+            raise SettlementProvenanceError(
+                f"Invalid rail_type '{rail_type}' for provider reconciliation.",
+                error_code="PROVENANCE_INVALID_RAIL_TYPE",
+            )
+
+        norm_provider = str(provider or "").strip().upper()
+        if norm_provider not in STAGE3_NATIVE_PG_ALLOWED_PROVIDERS or norm_provider not in ALLOWED_PROVIDERS:
+            raise SettlementProvenanceError(
+                f"Unsupported provider '{norm_provider}'; allowed={sorted(STAGE3_NATIVE_PG_ALLOWED_PROVIDERS)}.",
+                error_code="PROVENANCE_INVALID_PROVIDER",
+                http_status=403,
+            )
+
+        if not isinstance(retrieval_proof, AuthenticatedProviderRetrievalProof):
+            raise SettlementProvenanceError(
+                "verify_authenticated_provider_reconciliation requires an AuthenticatedProviderRetrievalProof; plain mappings are rejected.",
+                error_code="UNTRUSTED_S2S_RETRIEVAL_PROOF",
+                http_status=403,
+            )
+        if (
+            str(retrieval_proof.provider or "").strip().upper() != norm_provider
+            or retrieval_proof.adapter_origin != "xendit_s2s_signer_worker"
+            or retrieval_proof.request_method != "GET"
+            or retrieval_proof.api_version != "2022-07-31"
+            or retrieval_proof.http_status != 200
+            or not str(retrieval_proof.qr_id or "").strip()
+            or retrieval_proof.request_path != f"/qr_codes/{str(retrieval_proof.qr_id).strip()}"
+            or not str(retrieval_proof.signer_key_id or "").strip()
+            or not str(retrieval_proof.signature or "").strip()
+            or not isinstance(retrieval_proof.raw_payload, Mapping)
+        ):
+            raise SettlementProvenanceError(
+                "AuthenticatedProviderRetrievalProof failed S2S retrieval metadata validation.",
+                error_code="UNTRUSTED_S2S_RETRIEVAL_PROOF",
+                http_status=403,
+            )
+
+        raw_pub_key = (
+            s2s_reconcile_public_key
+            if s2s_reconcile_public_key is not None
+            else os.getenv("XENDIT_S2S_RECONCILE_PUBLIC_KEY", "")
+        )
+        pub_key = _load_s2s_reconcile_ed25519_public_key(raw_pub_key)
+        signing_bytes = build_s2s_retrieval_proof_signing_bytes(
+            provider=retrieval_proof.provider,
+            adapter_origin=retrieval_proof.adapter_origin,
+            request_method=retrieval_proof.request_method,
+            request_path=retrieval_proof.request_path,
+            api_version=retrieval_proof.api_version,
+            http_status=retrieval_proof.http_status,
+            qr_id=retrieval_proof.qr_id,
+            signer_key_id=retrieval_proof.signer_key_id,
+            raw_payload=retrieval_proof.raw_payload,
+        )
+        try:
+            sig_str = str(retrieval_proof.signature).strip()
+            sig_padded = sig_str + "=" * (-len(sig_str) % 4)
+            sig_bytes = base64.urlsafe_b64decode(sig_padded.encode("ascii"))
+            pub_key.verify(sig_bytes, signing_bytes)
+        except Exception as sig_err:
+            raise SettlementProvenanceError(
+                f"AuthenticatedProviderRetrievalProof Ed25519 signature verification failed: {sig_err}",
+                error_code="UNTRUSTED_S2S_RETRIEVAL_PROOF",
+                http_status=403,
+            ) from sig_err
+
+        provider_response = retrieval_proof.raw_payload
+
+        profile_id = str(credential_profile_id or "").strip()
+        expected_acct = str(expected_provider_account_id or "").strip()
+        auth_order_id_str = str(authoritative_order_id or "").strip()
+        canonical_tenant_uuid_str = str(uuid.UUID(str(authoritative_canonical_tenant_id).strip()))
+        sku_str = str(authoritative_sku_id or "").strip()
+        norm_expected_currency = str(expected_currency or "").strip().upper()
+
+        if not profile_id or not expected_acct or not auth_order_id_str or not sku_str:
+            raise SettlementProvenanceError(
+                "Authoritative order, tenant, credential profile, and sku_id are required.",
+                error_code="PROVENANCE_MISSING_AUTHORITATIVE_CONTEXT",
+            )
+        if isinstance(authoritative_order_amount, bool) or not isinstance(authoritative_order_amount, int) or authoritative_order_amount <= 0:
+            raise SettlementProvenanceError(
+                "authoritative_order_amount must be a positive integer.",
+                error_code="PROVENANCE_INVALID_AMOUNT",
+            )
+
+        # Strict business_id validation if returned by provider (never synthesize local fallback)
+        prov_acct = str(provider_response.get("business_id") or provider_response.get("user_id") or "").strip()
+        if prov_acct and not hmac.compare_digest(prov_acct, expected_acct):
+            raise SettlementProvenanceError(
+                f"Provider business_id '{prov_acct}' does not match credential profile '{expected_acct}'.",
+                error_code="PROVIDER_ACCOUNT_BINDING_MISMATCH",
+            )
+
+        # Strict reference_id / external_id consistency
+        raw_ref = provider_response.get("reference_id")
+        raw_ext = provider_response.get("external_id")
+        rec_ref = str(raw_ref).strip() if raw_ref is not None else ""
+        rec_ext = str(raw_ext).strip() if raw_ext is not None else ""
+        if not rec_ref and not rec_ext:
+            raise SettlementProvenanceError(
+                "Provider response missing both reference_id and external_id.",
+                error_code="PROVENANCE_ORDER_MISMATCH",
+            )
+        if rec_ref and not hmac.compare_digest(rec_ref, auth_order_id_str):
+            raise SettlementProvenanceError(
+                f"Provider reference_id '{rec_ref}' does not match authoritative order '{auth_order_id_str}'.",
+                error_code="PROVENANCE_ORDER_MISMATCH",
+            )
+        if rec_ext and not hmac.compare_digest(rec_ext, auth_order_id_str):
+            raise SettlementProvenanceError(
+                f"Provider external_id '{rec_ext}' does not match authoritative order '{auth_order_id_str}'.",
+                error_code="PROVENANCE_ORDER_MISMATCH",
+            )
+
+        # Strict currency validation (must come from provider response, zero local fallback)
+        raw_currency = provider_response.get("currency")
+        if not isinstance(raw_currency, str) or not raw_currency.strip():
+            raise SettlementProvenanceError(
+                "Provider response missing mandatory currency field.",
+                error_code="PROVENANCE_INVALID_CURRENCY",
+            )
+        if raw_currency.strip().upper() != norm_expected_currency:
+            raise SettlementProvenanceError(
+                f"Provider currency '{raw_currency}' does not match expected '{norm_expected_currency}'.",
+                error_code="PROVENANCE_INVALID_CURRENCY",
+            )
+
+        # Strict status validation
+        raw_status = str(provider_response.get("status") or "").strip().upper()
+        if raw_status not in ("PAID", "SETTLED", "SUCCEEDED", "COMPLETED"):
+            raise SettlementProvenanceError(
+                f"Provider status '{raw_status}' is not a settled state.",
+                error_code="PG_WEBHOOK_NOT_SETTLED",
+            )
+
+        # Strict amount validation
+        raw_amount = provider_response.get("amount")
+        if isinstance(raw_amount, bool) or not isinstance(raw_amount, int) or raw_amount <= 0:
+            raise SettlementProvenanceError(
+                f"Provider amount must be a positive integer, got {raw_amount!r}.",
+                error_code="PROVENANCE_INVALID_AMOUNT",
+            )
+        if raw_amount != authoritative_order_amount:
+            raise SettlementProvenanceError(
+                f"Provider amount {raw_amount} does not match authoritative order amount {authoritative_order_amount}.",
+                error_code="PROVENANCE_AMOUNT_MISMATCH",
+            )
+
+        # Strict qr_id validation
+        qr_id = str(provider_response.get("id") or provider_response.get("qr_id") or "").strip()
+        if not qr_id or qr_id == auth_order_id_str:
+            raise SettlementProvenanceError(
+                "Provider response requires non-empty qr_id distinct from order_id.",
+                error_code="PROVENANCE_EMPTY_EVENT_ID",
+            )
+        if expected_qr_id and not hmac.compare_digest(qr_id, str(expected_qr_id).strip()):
+            raise SettlementProvenanceError(
+                f"Provider qr_id '{qr_id}' does not match expected qr_id '{expected_qr_id}'.",
+                error_code="PROVENANCE_EVENT_ID_MISMATCH",
+            )
+
+        event_id = f"s2s_reconcile:{qr_id}"
+        provider_event_id = qr_id
+        verification_method = "XENDIT_AUTHENTICATED_API_RECONCILIATION"
+        proof_source = "VERIFIED_PG_S2S_RECONCILIATION_ADAPTER"
+        bound_actor_principal = f"pg_s2s_reconcile:{norm_provider.lower()}:{profile_id}"
+
+        base_fields = {
+            "actor_principal": bound_actor_principal,
+            "canonical_tenant_id": canonical_tenant_uuid_str,
+            "credential_profile_id": profile_id,
+            "currency": norm_expected_currency,
+            "event_id": event_id,
+            "order_id": auth_order_id_str,
+            "provider": norm_provider,
+            "provider_account_id": expected_acct,
+            "provider_event_id": provider_event_id,
+            "rail_type": rail_type,
+            "schema_version": PROVENANCE_SCHEMA_VERSION,
+            "settlement_status": "SETTLED",
+            "sku_id": sku_str,
+            "verification_method": verification_method,
+            "verified_amount": authoritative_order_amount,
+            "verified_at_utc": str(verified_at_utc).strip(),
+        }
+        seal = _compute_capability_seal(base_fields, proof_source)
+
+        return VerifiedSettlementCapability(
+            proof_source=proof_source,
+            actor_principal=bound_actor_principal,
+            canonical_tenant_id=canonical_tenant_uuid_str,
+            credential_profile_id=profile_id,
+            event_id=event_id,
+            order_id=auth_order_id_str,
+            provider=norm_provider,
+            provider_account_id=expected_acct,
+            provider_event_id=provider_event_id,
+            rail_type=rail_type,
+            sku_id=sku_str,
+            verification_method=verification_method,
             verified_amount=authoritative_order_amount,
             verified_at_utc=base_fields["verified_at_utc"],
             _mint_token=_BOUNDARY_MINT_TOKEN,
