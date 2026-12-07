@@ -2011,9 +2011,30 @@ async def test_dp02_ccc_urutan2_distinct_os_uid_isolation(tmp_path):
     qr_id = "qr_uid_iso_001"
     order_id = "ORD-DP02-UID-001"
 
-    key_dir = tmp_path / "signer_only_dir"
-    key_dir.mkdir(mode=0o755)
-    key_file = key_dir / "signer_ed25519.key"
+    from pathlib import Path
+    import shutil
+    import tempfile
+
+    world_dir = Path(tempfile.mkdtemp(prefix="dp02_uid_"))
+    if os.name != "nt":
+        os.chmod(world_dir, 0o755)
+        app_copy = world_dir / "app"
+        shutil.copytree(
+            Path(os.getcwd()) / "app",
+            app_copy,
+            ignore=shutil.ignore_patterns("__pycache__", "*.pyc"),
+        )
+        for root, dirs, files in os.walk(app_copy):
+            os.chmod(root, 0o755)
+            for d in dirs:
+                os.chmod(os.path.join(root, d), 0o755)
+            for f in files:
+                os.chmod(os.path.join(root, f), 0o644)
+        signer_pythonpath = str(world_dir)
+    else:
+        signer_pythonpath = os.getcwd()
+
+    key_file = world_dir / "signer_ed25519.key"
     key_file.write_text(priv_hex, encoding="utf-8")
 
     used_sudo_nobody = False
@@ -2080,7 +2101,7 @@ async def test_dp02_ccc_urutan2_distinct_os_uid_isolation(tmp_path):
 
             signer_env = {
                 "PATH": os.environ.get("PATH", ""),
-                "PYTHONPATH": os.getcwd(),
+                "PYTHONPATH": signer_pythonpath,
                 "XENDIT_S2S_SIGNER_PRIVATE_KEY_FILE": str(key_file),
                 "XENDIT_S2S_SIGNER_AUTH_TOKEN": auth_token,
                 "XENDIT_S2S_SIGNER_KEY_ID": "xendit-s2s-uid-v1",
@@ -2106,7 +2127,7 @@ async def test_dp02_ccc_urutan2_distinct_os_uid_isolation(tmp_path):
                     "--log-level",
                     "warning",
                 ]
-                signer_proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+                signer_proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, cwd=str(world_dir))
             else:
                 cmd = [
                     sys.executable,
@@ -2182,4 +2203,6 @@ async def test_dp02_ccc_urutan2_distinct_os_uid_isolation(tmp_path):
                     signer_proc.wait(timeout=5)
     finally:
         if used_sudo_nobody:
-            subprocess.run(["sudo", "-n", "rm", "-f", str(key_file)], capture_output=True)
+            subprocess.run(["sudo", "-n", "rm", "-rf", str(world_dir)], capture_output=True)
+        else:
+            shutil.rmtree(world_dir, ignore_errors=True)
