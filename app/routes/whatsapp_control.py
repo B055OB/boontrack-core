@@ -2,9 +2,13 @@ import os
 import logging
 from typing import Optional, Dict, Any
 from aiohttp import web
-from fastapi import APIRouter, Depends, HTTPException, status
+from fastapi import APIRouter, Depends, HTTPException, Request, status
 from pydantic import BaseModel
 from app.services.whatsapp_service import get_or_create_evolution_session
+from app.services.whatsapp.evolution_security import (
+    is_whatsapp_non_waba_enabled,
+    verify_internal_or_hmac_caller,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -32,11 +36,36 @@ class GatewayStatusResponse(BaseModel):
     qr_image: Optional[str] = None
     capabilities: GatewayCapabilities = GatewayCapabilities()
 
-# Context Auth Helper
-async def get_authenticated_tenant_context() -> dict:
+# Context Auth Helper (Fail-Closed: NO hardcoded tenant fallback)
+async def get_authenticated_tenant_context(request: Request) -> dict:
+    target_tenant = (
+        request.query_params.get("tenant")
+        or request.query_params.get("tenant_slug")
+        or request.query_params.get("tenant_id")
+        or ""
+    ).strip().lower()
+    body_bytes = await request.body()
+    ok, http_status, code, msg, tenant_record = verify_internal_or_hmac_caller(
+        headers=request.headers,
+        target_tenant_identifier=target_tenant or None,
+        body_bytes=body_bytes,
+    )
+    if not ok or not tenant_record:
+        raise HTTPException(status_code=http_status, detail={"code": code, "error": msg})
+    if not is_whatsapp_non_waba_enabled():
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail={
+                "success": False,
+                "code": "FEATURE_COMING_SOON",
+                "status": "COMING_SOON",
+                "error": "Fitur WhatsApp Connect (Non-WABA QR) masih berstatus Coming Soon.",
+            },
+        )
     return {
-        "tenant_id": "onlineboost",
-        "plan_tier": "Pro Scale"
+        "tenant_id": str(tenant_record["id"]),
+        "tenant_slug": str(tenant_record.get("slug") or ""),
+        "plan_tier": str(tenant_record.get("tier") or "PRO_SCALE"),
     }
 
 # =====================================================================
@@ -46,11 +75,11 @@ async def get_authenticated_tenant_context() -> dict:
 async def get_tenant_whatsapp_status(
     auth_context: dict = Depends(get_authenticated_tenant_context)
 ):
-    tenant_id = auth_context.get("tenant_id", "onlineboost")
-    plan_tier = auth_context.get("plan_tier", "Pro Scale")
+    tenant_id = auth_context["tenant_id"]
+    plan_tier = auth_context.get("plan_tier", "PRO_SCALE")
 
     try:
-        session_data = await get_or_create_evolution_session(tenant_id)
+        session_data = await get_or_create_evolution_session(tenant_id=tenant_id)
         return {
             "success": True,
             "plan_tier": plan_tier,
@@ -83,9 +112,9 @@ async def get_tenant_whatsapp_status(
 async def trigger_whatsapp_reconnect(
     auth_context: dict = Depends(get_authenticated_tenant_context)
 ):
-    tenant_id = auth_context.get("tenant_id", "onlineboost")
+    tenant_id = auth_context["tenant_id"]
     try:
-        session_data = await get_or_create_evolution_session(tenant_id)
+        session_data = await get_or_create_evolution_session(tenant_id=tenant_id)
         if not session_data.get("success"):
             raise HTTPException(
                 status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
@@ -101,11 +130,31 @@ async def trigger_whatsapp_reconnect(
 # aiohttp Handlers & Registration (Runner Aktif Server Railway)
 # =====================================================================
 async def aiohttp_get_whatsapp_status(request: web.Request):
-    tenant_id = request.query.get("tenant", "onlineboost")
-    plan_tier = "Pro Scale"
+    target_tenant = (
+        request.query.get("tenant")
+        or request.query.get("tenant_slug")
+        or request.query.get("tenant_id")
+        or ""
+    ).strip().lower()
+    ok, http_status, code, msg, tenant_record = verify_internal_or_hmac_caller(
+        headers=request.headers,
+        target_tenant_identifier=target_tenant or None,
+    )
+    if not ok or not tenant_record:
+        return web.json_response({"success": False, "code": code, "error": msg}, status=http_status)
+    if not is_whatsapp_non_waba_enabled():
+        return web.json_response(
+            {"success": False, "code": "FEATURE_COMING_SOON", "status": "COMING_SOON", "error": "Feature locked."},
+            status=503,
+        )
+
+    tenant_id = str(tenant_record["id"])
+    plan_tier = str(tenant_record.get("tier") or "PRO_SCALE")
 
     try:
-        session_data = await get_or_create_evolution_session(tenant_id)
+        session_data = await get_or_create_evolution_session(tenant_id=tenant_id)
+        if not session_data.get("success") and session_data.get("status_code"):
+            return web.json_response(session_data, status=int(session_data["status_code"]))
         return web.json_response({
             "success": True,
             "plan_tier": plan_tier,
@@ -132,15 +181,38 @@ async def aiohttp_get_whatsapp_status(request: web.Request):
                 "pairing_code": True,
                 "multi_agent": True
             }
-        })
+        }, status=502)
 
 async def aiohttp_trigger_reconnect(request: web.Request):
-    tenant_id = request.query.get("tenant", "onlineboost")
+    target_tenant = (
+        request.query.get("tenant")
+        or request.query.get("tenant_slug")
+        or request.query.get("tenant_id")
+        or ""
+    ).strip().lower()
+    raw_body = await request.read()
+    ok, http_status, code, msg, tenant_record = verify_internal_or_hmac_caller(
+        headers=request.headers,
+        target_tenant_identifier=target_tenant or None,
+        body_bytes=raw_body,
+    )
+    if not ok or not tenant_record:
+        return web.json_response({"success": False, "code": code, "error": msg}, status=http_status)
+    if not is_whatsapp_non_waba_enabled():
+        return web.json_response(
+            {"success": False, "code": "FEATURE_COMING_SOON", "status": "COMING_SOON", "error": "Feature locked."},
+            status=503,
+        )
+
+    tenant_id = str(tenant_record["id"])
     try:
-        session_data = await get_or_create_evolution_session(tenant_id)
+        session_data = await get_or_create_evolution_session(tenant_id=tenant_id)
         if not session_data.get("success"):
-            return web.json_response({"success": False, "detail": "Cluster gateway tidak merespons."}, status=503)
-        return web.json_response({"success": True, "message": "Perintah reconnect berhasil dikirim ke gateway."})
+            return web.json_response(
+                session_data,
+                status=int(session_data.get("status_code") or 503),
+            )
+        return web.json_response({"success": True, "message": "Perintah reconnect berhasil dikirim ke gateway.", "data": session_data})
     except Exception as e:
         return web.json_response({"success": False, "detail": str(e)}, status=503)
 

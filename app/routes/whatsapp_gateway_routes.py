@@ -34,6 +34,13 @@ from app.services.whatsapp_service import (
     get_base64_from_media_message,
     get_supabase,
 )
+from app.services.whatsapp.evolution_security import (
+    get_canonical_evolution_instance_name,
+    is_valid_tenant_uuid,
+    is_whatsapp_non_waba_enabled,
+    verify_evolution_webhook_secret,
+    verify_internal_or_hmac_caller,
+)
 
 from app.services.ai_engine import commerce_ai_engine
 from app.services.agent_service import process_incoming_message
@@ -75,14 +82,15 @@ LOCK_WAIT_TIMEOUT = 12.0
 
 async def execute_connect_growth_session(
     resolved_tenant: str,
-    force_refresh: bool = False
+    force_refresh: bool = False,
+    tenant_id: Optional[str] = None,
 ) -> tuple[int, Dict[str, Any]]:
     """
     Eksekusi connect session WhatsApp untuk tenant secara deterministik dan idempoten:
-    1. Menggunakan in-flight lock per resolved_tenant untuk mencegah duplicate delete/create session.
-    2. Request paralel dalam 10-15 detik menggunakan hasil cache segar (< 15 detik).
-    3. Jika lock sedang ditahan dan timeout (12s), mengembalikan status IN_PROGRESS (202).
-    4. Menangani kegagalan socket tanpa melempar NameError (bebas dari variabel tak terdefinisi).
+    1. Enforces release gate WHATSAPP_NON_WABA_ENABLED === 'true' (else 503 FEATURE_COMING_SOON).
+    2. Menggunakan in-flight lock per resolved_tenant untuk mencegah duplicate delete/create session.
+    3. Request paralel dalam 10-15 detik menggunakan hasil cache segar (< 15 detik).
+    4. Jika lock sedang ditahan dan timeout (12s), mengembalikan status IN_PROGRESS (202).
     """
     clean_slug = (resolved_tenant or "").strip().lower()
     if not clean_slug:
@@ -91,11 +99,22 @@ async def execute_connect_growth_session(
             "error": "tenant_slug is required"
         }
 
+    if not is_whatsapp_non_waba_enabled():
+        return status.HTTP_503_SERVICE_UNAVAILABLE, {
+            "success": False,
+            "status": "COMING_SOON",
+            "code": "FEATURE_COMING_SOON",
+            "disconnect_reason": "FEATURE_COMING_SOON",
+            "tenant_slug": clean_slug,
+            "error": "Fitur WhatsApp Connect (Non-WABA QR) masih berstatus Coming Soon.",
+        }
+
+    cache_key = (tenant_id or clean_slug).strip().lower()
     now = time.time()
 
     # 1. Cek recent cache jika tidak force refresh
     if not force_refresh:
-        cached = _LAST_CONNECT_CACHE.get(clean_slug)
+        cached = _LAST_CONNECT_CACHE.get(cache_key)
         if cached:
             ttl = CACHE_TTL_SECONDS if cached.get("success") else ERROR_CACHE_TTL
             if (now - cached.get("timestamp", 0)) < ttl:
@@ -103,14 +122,13 @@ async def execute_connect_growth_session(
                 return cached["status_code"], cached["data"]
 
     # 2. Dapatkan lock per tenant
-    if clean_slug not in _CONNECT_LOCKS:
-        _CONNECT_LOCKS[clean_slug] = asyncio.Lock()
-    lock = _CONNECT_LOCKS[clean_slug]
+    if cache_key not in _CONNECT_LOCKS:
+        _CONNECT_LOCKS[cache_key] = asyncio.Lock()
+    lock = _CONNECT_LOCKS[cache_key]
 
     lock_acquired = False
     try:
         try:
-            # Tunggu hingga lock rilis (timeout 12s)
             await asyncio.wait_for(lock.acquire(), timeout=LOCK_WAIT_TIMEOUT)
             lock_acquired = True
         except asyncio.TimeoutError:
@@ -125,7 +143,7 @@ async def execute_connect_growth_session(
         # 3. Double-check cache setelah lock berhasil didapatkan
         now_after_lock = time.time()
         if not force_refresh:
-            cached = _LAST_CONNECT_CACHE.get(clean_slug)
+            cached = _LAST_CONNECT_CACHE.get(cache_key)
             if cached:
                 ttl = CACHE_TTL_SECONDS if cached.get("success") else ERROR_CACHE_TTL
                 if (now_after_lock - cached.get("timestamp", 0)) < ttl:
@@ -135,14 +153,23 @@ async def execute_connect_growth_session(
         # 4. Panggil get_or_create_evolution_session
         try:
             from app.services.whatsapp_service import get_or_create_evolution_session
-            evo_data = await get_or_create_evolution_session(clean_slug)
+            try:
+                evo_data = await get_or_create_evolution_session(
+                    clean_slug,
+                    tenant_id=tenant_id,
+                    force_refresh=force_refresh,
+                )
+            except TypeError:
+                evo_data = await get_or_create_evolution_session(clean_slug)
             if isinstance(evo_data, dict) and evo_data.get("success"):
                 res_data = {
                     "success": True,
-                    "tenant_slug": clean_slug,
+                    "tenant_id": evo_data.get("tenant_id") or tenant_id,
+                    "tenant_slug": evo_data.get("tenant_slug") or clean_slug,
                     "provider": evo_data.get("provider") or "EVOLUTION",
                     "mode": evo_data.get("mode") or "DEDICATED",
-                    "instance_name": evo_data.get("instance_name") or clean_slug,
+                    "instance_name": evo_data.get("instance_name"),
+                    "qr_expires_at": evo_data.get("qr_expires_at"),
                     "base64": evo_data.get("base64") or evo_data.get("qr_image"),
                     "code": evo_data.get("code") or evo_data.get("qr_raw"),
                     "qr_raw": evo_data.get("qr_raw") or evo_data.get("code"),
@@ -155,16 +182,18 @@ async def execute_connect_growth_session(
                 success_flag = True
             else:
                 err_msg = (evo_data.get("error") if isinstance(evo_data, dict) else None) or "Gagal membuat atau menghubungkan sesi di BoonTrack Gateway."
-                disc_reason = (evo_data.get("disconnect_reason") if isinstance(evo_data, dict) else None) or "GATEWAY_SESSION_PENDING"
+                disc_reason = (evo_data.get("disconnect_reason") if isinstance(evo_data, dict) else None) or (evo_data.get("code") if isinstance(evo_data, dict) else None) or "GATEWAY_SESSION_PENDING"
+                explicit_status = evo_data.get("status_code") if isinstance(evo_data, dict) else None
                 res_data = {
                     "success": False,
                     "tenant_slug": clean_slug,
-                    "status": "DEGRADED",
+                    "status": (evo_data.get("status") if isinstance(evo_data, dict) and evo_data.get("status") else "DEGRADED"),
+                    "code": (evo_data.get("code") if isinstance(evo_data, dict) else None),
                     "error": err_msg,
                     "disconnect_reason": disc_reason,
                     "detail": evo_data
                 }
-                status_code = status.HTTP_502_BAD_GATEWAY
+                status_code = int(explicit_status) if explicit_status else status.HTTP_502_BAD_GATEWAY
                 success_flag = False
         except Exception as evo_err:
             logger.error(f"[Evolution Connect Error] {evo_err}")
@@ -179,7 +208,7 @@ async def execute_connect_growth_session(
             success_flag = False
 
         # 5. Simpan ke cache
-        _LAST_CONNECT_CACHE[clean_slug] = {
+        _LAST_CONNECT_CACHE[cache_key] = {
             "timestamp": time.time(),
             "status_code": status_code,
             "success": success_flag,
@@ -203,14 +232,15 @@ async def connect_growth_session(
     slug: Optional[str] = None,
 ):
     """
-    Meminta QR code live socket Evolution API v2 (Production WhatsApp Gateway resmi).
-    Setiap merchant SaaS wajib diperlakukan sebagai mode DEDICATED dengan instance_name = tenant_slug.
-    Mendukung locking in-flight dan proteksi idempoten 10-15 detik.
+    Meminta QR code live socket Evolution API v2 (fail-closed auth + tenant UUID + release gate).
+    Mutasi force=true dilarang menggunakan GET (wajib POST/DELETE).
     """
+    raw_body = await request.body()
     body = {}
-    if request:
+    if raw_body:
         try:
-            body = await request.json()
+            import json as _json
+            body = _json.loads(raw_body.decode("utf-8"))
         except Exception:
             body = {}
 
@@ -221,6 +251,7 @@ async def connect_growth_session(
         or (body.get("tenant_slug") if isinstance(body, dict) else None)
         or (body.get("tenant") if isinstance(body, dict) else None)
         or (body.get("slug") if isinstance(body, dict) else None)
+        or (body.get("tenant_id") if isinstance(body, dict) else None)
         or ""
     ).strip().lower()
 
@@ -234,10 +265,104 @@ async def connect_growth_session(
     if isinstance(body, dict) and not force:
         force = bool(body.get("force") or body.get("force_refresh"))
 
-    status_code, response_data = await execute_connect_growth_session(resolved_tenant, force_refresh=force)
+    if request.method.upper() == "GET" and force:
+        return JSONResponse(
+            status_code=status.HTTP_405_METHOD_NOT_ALLOWED,
+            content={
+                "success": False,
+                "code": "METHOD_NOT_ALLOWED",
+                "error": "Operasi force/reload dilarang via GET. Gunakan POST atau DELETE.",
+            },
+        )
+
+    ok, http_status, code, msg, tenant_record = verify_internal_or_hmac_caller(
+        headers=request.headers,
+        target_tenant_identifier=resolved_tenant,
+        body_bytes=raw_body,
+    )
+    if not ok or not tenant_record:
+        return JSONResponse(status_code=http_status, content={"success": False, "code": code, "error": msg})
+
+    verified_tenant_uuid = str(tenant_record["id"]).strip().lower()
+    verified_slug = str(tenant_record.get("slug") or resolved_tenant).strip().lower()
+
+    if not is_whatsapp_non_waba_enabled():
+        return JSONResponse(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            content={
+                "success": False,
+                "status": "COMING_SOON",
+                "code": "FEATURE_COMING_SOON",
+                "disconnect_reason": "FEATURE_COMING_SOON",
+                "error": "Fitur WhatsApp Connect (Non-WABA QR) masih berstatus Coming Soon.",
+            },
+        )
+
+    status_code, response_data = await execute_connect_growth_session(
+        verified_slug,
+        force_refresh=force,
+        tenant_id=verified_tenant_uuid,
+    )
     if status_code == status.HTTP_200_OK:
         return response_data
     return JSONResponse(status_code=status_code, content=response_data)
+
+
+@router.post("/sessions/{tenant_slug}/disconnect", summary="Disconnect WhatsApp Growth Session (POST)")
+@router.delete("/sessions/{tenant_slug}/disconnect", summary="Disconnect WhatsApp Growth Session (DELETE)")
+@router.delete("/sessions/{tenant_slug}/connect", summary="Disconnect WhatsApp Growth Session (DELETE)")
+async def disconnect_growth_session(request: Request, tenant_slug: str):
+    """Memutuskan & logout sesi Evolution API secara aman (terautentikasi + terikat tenant UUID)."""
+    raw_body = await request.body()
+    ok, http_status, code, msg, tenant_record = verify_internal_or_hmac_caller(
+        headers=request.headers,
+        target_tenant_identifier=tenant_slug,
+        body_bytes=raw_body,
+    )
+    if not ok or not tenant_record:
+        return JSONResponse(status_code=http_status, content={"success": False, "code": code, "error": msg})
+
+    if not is_whatsapp_non_waba_enabled():
+        return JSONResponse(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            content={"success": False, "code": "FEATURE_COMING_SOON", "status": "COMING_SOON"},
+        )
+
+    verified_uuid = str(tenant_record["id"]).strip().lower()
+    verified_slug = str(tenant_record.get("slug") or tenant_slug).strip().lower()
+    canonical_instance = get_canonical_evolution_instance_name(verified_uuid)
+
+    try:
+        async with httpx.AsyncClient(timeout=10.0) as client:
+            await client.delete(
+                f"{EVOLUTION_BASE_URL}/instance/logout/{canonical_instance}",
+                headers=get_evolution_headers(),
+            )
+    except Exception as logout_err:
+        logger.warning(f"[WA Disconnect] Evolution logout note for '{canonical_instance}': {logout_err}")
+
+    try:
+        sb = get_supabase()
+        if sb:
+            sb.table("whatsapp_connections").update({
+                "status": "DISCONNECTED",
+                "is_connected": False,
+                "qr_expires_at": None,
+                "cleanup_lease_until": None,
+                "cleanup_lease_owner": None,
+                "updated_at": datetime.now(timezone.utc).isoformat(),
+            }).eq("tenant_id", verified_uuid).eq("provider", "EVOLUTION").execute()
+    except Exception as db_err:
+        logger.warning(f"[WA Disconnect] DB update note: {db_err}")
+
+    return {
+        "success": True,
+        "status": "DISCONNECTED",
+        "is_connected": False,
+        "tenant_id": verified_uuid,
+        "tenant_slug": verified_slug,
+        "instance_name": canonical_instance,
+    }
 
 
 class PairingCodePayload(BaseModel):
@@ -250,16 +375,37 @@ class PairingCodePayload(BaseModel):
 @router.post("/sessions/{tenant_slug}/pairing-code", summary="Request 8-digit WhatsApp Pairing Code")
 @router.post("/pairing-code", summary="Request 8-digit WhatsApp Pairing Code Generic")
 async def get_whatsapp_pairing_code_endpoint(
+    request: Request,
     payload: PairingCodePayload,
     tenant_slug: Optional[str] = None,
 ):
     """
-    Menghasilkan kode pairing 8 digit resmi WhatsApp via Evolution API v2 di Railway.
+    Menghasilkan kode pairing 8 digit resmi WhatsApp via Evolution API v2 (authenticated + release gated).
     """
     slug = (tenant_slug or payload.tenant or payload.tenant_slug or "").strip().lower()
     if not slug:
         return JSONResponse(status_code=400, content={"success": False, "error": "tenant_slug is required"})
-    res = await request_evolution_pairing_code(slug, payload.phone)
+
+    raw_body = await request.body()
+    ok, http_status, code, msg, tenant_record = verify_internal_or_hmac_caller(
+        headers=request.headers,
+        target_tenant_identifier=slug,
+        body_bytes=raw_body,
+    )
+    if not ok or not tenant_record:
+        return JSONResponse(status_code=http_status, content={"success": False, "code": code, "error": msg})
+
+    if not is_whatsapp_non_waba_enabled():
+        return JSONResponse(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            content={"success": False, "code": "FEATURE_COMING_SOON", "status": "COMING_SOON"},
+        )
+
+    res = await request_evolution_pairing_code(
+        str(tenant_record.get("slug") or slug),
+        payload.phone,
+        tenant_id=str(tenant_record["id"]),
+    )
     if not res.get("success"):
         return JSONResponse(
             status_code=res.get("status_code") or status.HTTP_502_BAD_GATEWAY,
@@ -268,27 +414,43 @@ async def get_whatsapp_pairing_code_endpoint(
     return res
 
 
-@router.get("/evolution/test", summary="Test Evolution API pairing & connect live")
 @router.post("/evolution/test", summary="Test Evolution API pairing & connect live")
-async def test_evolution_pairing_endpoint(phone: Optional[str] = "6281237450222", session: Optional[str] = None):
+async def test_evolution_pairing_endpoint(request: Request, phone: Optional[str] = "6281237450222", session: Optional[str] = None):
     if not session:
-        return {"success": False, "error": "session parameter is required"}
-    """
-    Diagnostic probe endpoint to test direct pairing code request to Evolution API v2 on Railway.
-    """
-    return await request_evolution_pairing_code(session, phone)
+        return JSONResponse(status_code=400, content={"success": False, "error": "session parameter is required"})
+    raw_body = await request.body()
+    ok, http_status, code, msg, tenant_record = verify_internal_or_hmac_caller(
+        headers=request.headers,
+        target_tenant_identifier=session,
+        body_bytes=raw_body,
+    )
+    if not ok or not tenant_record:
+        return JSONResponse(status_code=http_status, content={"success": False, "code": code, "error": msg})
+    if not is_whatsapp_non_waba_enabled():
+        return JSONResponse(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            content={"success": False, "code": "FEATURE_COMING_SOON", "status": "COMING_SOON"},
+        )
+    return await request_evolution_pairing_code(str(tenant_record.get("slug") or session), phone or "", tenant_id=str(tenant_record["id"]))
 
 
 @router.get("/instance/connectionState/{instance}", summary="Get Evolution API instance connection state")
 @router.get("/sessions/{instance}/connection-state", summary="Get instance connection state alias")
-async def get_evolution_instance_connection_state(instance: str):
+async def get_evolution_instance_connection_state(request: Request, instance: str):
     """
-    Validasi status koneksi socket instance WhatsApp di Evolution API v2 di Railway.
-    Status state: 'open' (terhubung), 'connecting' (dalam proses), 'close' (terputus/belum scan).
+    Validasi status koneksi socket instance WhatsApp di Evolution API v2 (authenticated + tenant UUID scoped).
     """
-    clean_instance = instance.strip()
-    if not clean_instance.startswith("tenant_") and not clean_instance.startswith("instance_"):
-        clean_instance = f"tenant_{clean_instance.replace('-', '_')}"
+    lookup = instance.strip().lower()
+    if lookup.startswith("bt_"):
+        lookup = lookup[3:]
+    ok, http_status, code, msg, tenant_record = verify_internal_or_hmac_caller(
+        headers=request.headers,
+        target_tenant_identifier=lookup,
+    )
+    if not ok or not tenant_record:
+        return JSONResponse(status_code=http_status, content={"success": False, "code": code, "error": msg})
+
+    clean_instance = get_canonical_evolution_instance_name(str(tenant_record["id"]))
 
     headers = get_evolution_headers()
     url = f"{EVOLUTION_BASE_URL}/instance/connectionState/{clean_instance}"
@@ -333,25 +495,42 @@ tenant_reconnect_router = APIRouter(tags=["Tenant WhatsApp Reconnect Legacy"])
 @tenant_reconnect_router.post("/tenant/whatsapp/reconnect", summary="Tenant WhatsApp Reconnect & Pairing Fallback")
 async def tenant_whatsapp_reconnect_legacy(request: Request):
     """
-    Legacy reconnect endpoint compatibility for frontend useTenantDashboard hook.
-    Menerima { tenant, phone } dan mengembalikan pairing_code resmi atau reconnect session data.
+    Legacy reconnect endpoint compatibility (authenticated + release gated).
     """
+    raw_body = await request.body()
     body = {}
     try:
-        body = await request.json()
+        import json as _json
+        body = _json.loads(raw_body.decode("utf-8")) if raw_body else {}
     except Exception:
-        pass
+        body = {}
 
     tenant = (body.get("tenant") or body.get("tenant_slug") or "").strip().lower()
     if not tenant:
-        return {"success": False, "error": "tenant parameter is required"}
+        return JSONResponse(status_code=400, content={"success": False, "error": "tenant parameter is required"})
+
+    ok, http_status, code, msg, tenant_record = verify_internal_or_hmac_caller(
+        headers=request.headers,
+        target_tenant_identifier=tenant,
+        body_bytes=raw_body,
+    )
+    if not ok or not tenant_record:
+        return JSONResponse(status_code=http_status, content={"success": False, "code": code, "error": msg})
+    if not is_whatsapp_non_waba_enabled():
+        return JSONResponse(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            content={"success": False, "code": "FEATURE_COMING_SOON", "status": "COMING_SOON"},
+        )
+
+    verified_uuid = str(tenant_record["id"]).strip().lower()
+    verified_slug = str(tenant_record.get("slug") or tenant).strip().lower()
     phone = body.get("phone") or body.get("phone_number") or body.get("phoneNumber")
 
     if phone:
-        return await request_evolution_pairing_code(tenant, str(phone))
+        return await request_evolution_pairing_code(verified_slug, str(phone), tenant_id=verified_uuid)
 
-    evo_data = await get_or_create_evolution_session(tenant)
-    return {"success": True, "tenant": tenant, **(evo_data or {})}
+    evo_data = await get_or_create_evolution_session(verified_slug, tenant_id=verified_uuid)
+    return {"success": bool(evo_data.get("success")), "tenant": verified_slug, **(evo_data or {})}
 
 
 @tenant_reconnect_router.get("/sessions/{tenant_slug}/connect", summary="Connect WhatsApp Growth Session Legacy Alias (GET)")
@@ -374,34 +553,75 @@ async def connect_growth_session_legacy_alias(
 
 
 async def aiohttp_pairing_code_handler(request):
+    from aiohttp import web
+    raw_body = await request.read()
     try:
-        from aiohttp import web
-        body = await request.json()
+        import json as _json
+        body = _json.loads(raw_body.decode("utf-8")) if raw_body else {}
     except Exception:
         body = {}
-    tenant_slug = (request.match_info.get("tenant_slug") or body.get("tenant") or body.get("tenant_slug") or "").strip().lower()
+    tenant_slug = (
+        request.match_info.get("tenant_slug")
+        or (body.get("tenant") if isinstance(body, dict) else None)
+        or (body.get("tenant_slug") if isinstance(body, dict) else None)
+        or ""
+    ).strip().lower()
     if not tenant_slug:
         return web.json_response({"success": False, "error": "tenant_slug is required"}, status=400)
-    phone = body.get("phone") or body.get("phone_number") or body.get("phoneNumber") or request.query.get("phone") or ""
-    result = await request_evolution_pairing_code(tenant_slug, str(phone))
-    return web.json_response(result)
+
+    ok, http_status, code, msg, tenant_record = verify_internal_or_hmac_caller(
+        headers=request.headers,
+        target_tenant_identifier=tenant_slug,
+        body_bytes=raw_body,
+    )
+    if not ok or not tenant_record:
+        return web.json_response({"success": False, "code": code, "error": msg}, status=http_status)
+    if not is_whatsapp_non_waba_enabled():
+        return web.json_response({"success": False, "code": "FEATURE_COMING_SOON", "status": "COMING_SOON"}, status=503)
+
+    phone = (body.get("phone") or body.get("phone_number") or body.get("phoneNumber") if isinstance(body, dict) else None) or request.query.get("phone") or ""
+    result = await request_evolution_pairing_code(
+        str(tenant_record.get("slug") or tenant_slug),
+        str(phone),
+        tenant_id=str(tenant_record["id"]),
+    )
+    return web.json_response(result, status=int(result.get("status_code") or (200 if result.get("success") else 502)))
 
 
 async def aiohttp_tenant_reconnect_handler(request):
+    from aiohttp import web
+    raw_body = await request.read()
     try:
-        from aiohttp import web
-        body = await request.json()
+        import json as _json
+        body = _json.loads(raw_body.decode("utf-8")) if raw_body else {}
     except Exception:
         body = {}
-    tenant = (body.get("tenant") or body.get("tenant_slug") or "").strip().lower()
+    tenant = (
+        (body.get("tenant") if isinstance(body, dict) else None)
+        or (body.get("tenant_slug") if isinstance(body, dict) else None)
+        or ""
+    ).strip().lower()
     if not tenant:
         return web.json_response({"success": False, "error": "tenant parameter is required"}, status=400)
-    phone = body.get("phone") or body.get("phone_number") or body.get("phoneNumber")
+
+    ok, http_status, code, msg, tenant_record = verify_internal_or_hmac_caller(
+        headers=request.headers,
+        target_tenant_identifier=tenant,
+        body_bytes=raw_body,
+    )
+    if not ok or not tenant_record:
+        return web.json_response({"success": False, "code": code, "error": msg}, status=http_status)
+    if not is_whatsapp_non_waba_enabled():
+        return web.json_response({"success": False, "code": "FEATURE_COMING_SOON", "status": "COMING_SOON"}, status=503)
+
+    verified_uuid = str(tenant_record["id"]).strip().lower()
+    verified_slug = str(tenant_record.get("slug") or tenant).strip().lower()
+    phone = body.get("phone") or body.get("phone_number") or body.get("phoneNumber") if isinstance(body, dict) else None
     if phone:
-        res = await request_evolution_pairing_code(tenant, str(phone))
-        return web.json_response(res)
-    evo_data = await get_or_create_evolution_session(tenant)
-    return web.json_response({"success": True, "tenant": tenant, **(evo_data or {})})
+        res = await request_evolution_pairing_code(verified_slug, str(phone), tenant_id=verified_uuid)
+        return web.json_response(res, status=int(res.get("status_code") or (200 if res.get("success") else 502)))
+    evo_data = await get_or_create_evolution_session(verified_slug, tenant_id=verified_uuid)
+    return web.json_response({"success": bool(evo_data.get("success")), "tenant": verified_slug, **(evo_data or {})})
 
 
 async def aiohttp_connection_state_handler(request):
@@ -410,9 +630,16 @@ async def aiohttp_connection_state_handler(request):
         instance = (request.match_info.get("instance") or "").strip()
         if not instance:
             return web.json_response({"success": False, "error": "instance parameter is required"}, status=400)
-        clean_instance = instance.strip()
-        if not clean_instance.startswith("tenant_") and not clean_instance.startswith("instance_"):
-            clean_instance = f"tenant_{clean_instance.replace('-', '_')}"
+        lookup = instance.lower()
+        if lookup.startswith("bt_"):
+            lookup = lookup[3:]
+        ok, http_status, code, msg, tenant_record = verify_internal_or_hmac_caller(
+            headers=request.headers,
+            target_tenant_identifier=lookup,
+        )
+        if not ok or not tenant_record:
+            return web.json_response({"success": False, "code": code, "error": msg}, status=http_status)
+        clean_instance = get_canonical_evolution_instance_name(str(tenant_record["id"]))
         headers = get_evolution_headers()
         url = f"{EVOLUTION_BASE_URL}/instance/connectionState/{clean_instance}"
         async with httpx.AsyncClient(timeout=10.0) as client:
@@ -430,15 +657,16 @@ async def aiohttp_connection_state_handler(request):
 
 async def aiohttp_connect_growth_session_handler(request):
     """
-    aiohttp handler untuk WhatsApp Growth Session Connect:
-    Mendukung canonical path /api/v1/whatsapp/sessions/{tenant_slug}/connect dan backward-compatible aliases.
+    aiohttp handler untuk WhatsApp Growth Session Connect (authenticated + release gated + UUID bound).
     """
     try:
         from aiohttp import web
+        raw_body = await request.read()
         body = {}
-        if request.method == "POST":
+        if raw_body:
             try:
-                body = await request.json()
+                import json as _json
+                body = _json.loads(raw_body.decode("utf-8"))
             except Exception:
                 body = {}
 
@@ -450,6 +678,7 @@ async def aiohttp_connect_growth_session_handler(request):
             or (body.get("tenant_slug") if isinstance(body, dict) else None)
             or (body.get("tenant") if isinstance(body, dict) else None)
             or (body.get("slug") if isinstance(body, dict) else None)
+            or (body.get("tenant_id") if isinstance(body, dict) else None)
             or ""
         ).strip().lower()
 
@@ -462,12 +691,77 @@ async def aiohttp_connect_growth_session_handler(request):
             or (bool(body.get("force") or body.get("force_refresh")) if isinstance(body, dict) else False)
         )
 
-        status_code, data = await execute_connect_growth_session(tenant_slug, force_refresh=force)
+        if request.method.upper() == "GET" and force:
+            return web.json_response(
+                {"success": False, "code": "METHOD_NOT_ALLOWED", "error": "Operasi force/reload dilarang via GET."},
+                status=405,
+            )
+
+        ok, http_status, code, msg, tenant_record = verify_internal_or_hmac_caller(
+            headers=request.headers,
+            target_tenant_identifier=tenant_slug,
+            body_bytes=raw_body,
+        )
+        if not ok or not tenant_record:
+            return web.json_response({"success": False, "code": code, "error": msg}, status=http_status)
+
+        if not is_whatsapp_non_waba_enabled():
+            return web.json_response(
+                {"success": False, "code": "FEATURE_COMING_SOON", "status": "COMING_SOON", "disconnect_reason": "FEATURE_COMING_SOON"},
+                status=503,
+            )
+
+        verified_uuid = str(tenant_record["id"]).strip().lower()
+        verified_slug = str(tenant_record.get("slug") or tenant_slug).strip().lower()
+        status_code, data = await execute_connect_growth_session(
+            verified_slug,
+            force_refresh=force,
+            tenant_id=verified_uuid,
+        )
         return web.json_response(data, status=status_code)
     except Exception as exc:
         from aiohttp import web
         logger.error(f"[aiohttp connect_growth_session Error] {exc}")
         return web.json_response({"success": False, "error": str(exc)}, status=500)
+
+
+async def aiohttp_disconnect_growth_session_handler(request):
+    from aiohttp import web
+    raw_body = await request.read()
+    tenant_slug = (request.match_info.get("tenant_slug") or request.query.get("tenant_slug") or "").strip().lower()
+    if not tenant_slug:
+        return web.json_response({"success": False, "error": "tenant_slug is required"}, status=400)
+    ok, http_status, code, msg, tenant_record = verify_internal_or_hmac_caller(
+        headers=request.headers,
+        target_tenant_identifier=tenant_slug,
+        body_bytes=raw_body,
+    )
+    if not ok or not tenant_record:
+        return web.json_response({"success": False, "code": code, "error": msg}, status=http_status)
+    if not is_whatsapp_non_waba_enabled():
+        return web.json_response({"success": False, "code": "FEATURE_COMING_SOON", "status": "COMING_SOON"}, status=503)
+
+    verified_uuid = str(tenant_record["id"]).strip().lower()
+    canonical_instance = get_canonical_evolution_instance_name(verified_uuid)
+    try:
+        async with httpx.AsyncClient(timeout=10.0) as client:
+            await client.delete(f"{EVOLUTION_BASE_URL}/instance/logout/{canonical_instance}", headers=get_evolution_headers())
+    except Exception:
+        pass
+    try:
+        sb = get_supabase()
+        if sb:
+            sb.table("whatsapp_connections").update({
+                "status": "DISCONNECTED",
+                "is_connected": False,
+                "qr_expires_at": None,
+                "cleanup_lease_until": None,
+                "cleanup_lease_owner": None,
+                "updated_at": datetime.now(timezone.utc).isoformat(),
+            }).eq("tenant_id", verified_uuid).eq("provider", "EVOLUTION").execute()
+    except Exception:
+        pass
+    return web.json_response({"success": True, "status": "DISCONNECTED", "tenant_id": verified_uuid, "instance_name": canonical_instance})
 
 
 def register_whatsapp_gateway_routes(app):
@@ -484,13 +778,18 @@ def register_whatsapp_gateway_routes(app):
                     app.router.add_post(path, handler)
                 elif method.upper() == "GET":
                     app.router.add_get(path, handler)
+                elif method.upper() == "DELETE":
+                    app.router.add_delete(path, handler)
                 existing_routes.add((method.upper(), path))
             except Exception as e:
                 logger.warning(f"[register_whatsapp_gateway_routes] Skip {method} {path}: {e}")
 
-    # WhatsApp Growth Session Connect Routes (Canonical & Backward-Compatible Aliases)
+    # WhatsApp Growth Session Connect / Disconnect Routes
     _safe_add_route("GET", "/api/v1/whatsapp/sessions/{tenant_slug}/connect", aiohttp_connect_growth_session_handler)
     _safe_add_route("POST", "/api/v1/whatsapp/sessions/{tenant_slug}/connect", aiohttp_connect_growth_session_handler)
+    _safe_add_route("POST", "/api/v1/whatsapp/sessions/{tenant_slug}/disconnect", aiohttp_disconnect_growth_session_handler)
+    _safe_add_route("DELETE", "/api/v1/whatsapp/sessions/{tenant_slug}/disconnect", aiohttp_disconnect_growth_session_handler)
+    _safe_add_route("DELETE", "/api/v1/whatsapp/sessions/{tenant_slug}/connect", aiohttp_disconnect_growth_session_handler)
     _safe_add_route("GET", "/api/v1/whatsapp/connect", aiohttp_connect_growth_session_handler)
     _safe_add_route("POST", "/api/v1/whatsapp/connect", aiohttp_connect_growth_session_handler)
     _safe_add_route("GET", "/sessions/{tenant_slug}/connect", aiohttp_connect_growth_session_handler)
@@ -518,7 +817,6 @@ def register_whatsapp_gateway_routes(app):
     _safe_add_route("POST", "/webhook/evolution", aiohttp_evolution_webhook_handler)
     _safe_add_route("POST", "/api/v1/whatsapp/inbound-process", aiohttp_inbound_process_handler)
     _safe_add_route("POST", "/api/v1/whatsapp/sync-gateway-webhook", aiohttp_sync_gateway_webhook_handler)
-    _safe_add_route("GET", "/api/v1/whatsapp/sync-gateway-webhook", aiohttp_sync_gateway_webhook_handler)
     logger.info("[register_whatsapp_gateway_routes] Evolution API webhook, pairing, and connectionState routes mounted to aiohttp.")
 
 
@@ -1538,14 +1836,21 @@ async def handle_store_activation_request(
 # EVOLUTION API WEBHOOK LISTENER (MESSAGES_UPSERT)
 # ============================================================================
 
-async def _handle_connection_update_event(payload: Dict[str, Any], tenant_slug: Optional[str]) -> Dict[str, Any]:
+async def _handle_connection_update_event(
+    payload: Dict[str, Any],
+    connection: Dict[str, Any],
+) -> Dict[str, Any]:
     """
-    Menangani event CONNECTION_UPDATE dari Evolution API.
-    Memperbarui kolom is_connected di tabel whatsapp_connections berdasarkan status instance:
-    - 'open'          -> is_connected = True
-    - 'close' / 'disconnected' / 'refused' -> is_connected = False
+    Menangani event CONNECTION_UPDATE dari Evolution API secara terikat strict ke tenant_id
+    hasil resolusi tabel whatsapp_connections (tanpa menebak nama instance/slug).
     """
-    instance_name = str(payload.get("instance") or "").strip()
+    instance_name = str(connection.get("instance_name") or payload.get("instance") or "").strip()
+    verified_tenant_id = str(connection.get("tenant_id") or "").strip().lower()
+    verified_slug = str(connection.get("tenant_slug") or verified_tenant_id).strip().lower()
+
+    if not verified_tenant_id or not instance_name:
+        return {"status": "ignored", "reason": "SECURITY_UNMAPPED_WHATSAPP_INSTANCE"}
+
     data = payload.get("data") or {}
     if isinstance(data, list) and data:
         data = data[0]
@@ -1563,28 +1868,40 @@ async def _handle_connection_update_event(payload: Dict[str, Any], tenant_slug: 
         logger.debug(f"[CONNECTION_UPDATE] Ignoring payload without state for instance '{instance_name}'")
         return {"status": "ignored", "reason": "no_state_field"}
 
-    is_connected = state == "open"
-    resolved_slug = (
-        tenant_slug
-        or instance_name.replace("tenant_", "").replace("_", "-").lower()
-        or "unknown"
-    )
+    is_connected = state in ("open", "connected")
+    if is_connected:
+        canonical_status = "CONNECTED"
+    elif state in ("close", "closed", "disconnected", "logged_out"):
+        canonical_status = "DISCONNECTED"
+    elif state == "refused":
+        canonical_status = "refused"
+    else:
+        canonical_status = "CONNECTING"
 
+    now_iso = datetime.now(timezone.utc).isoformat()
     logger.info(
-        f"[CONNECTION_UPDATE] Instance '{instance_name}' tenant '{resolved_slug}' "
-        f"state='{state}' -> is_connected={is_connected}"
+        f"[CONNECTION_UPDATE] Instance '{instance_name}' tenant_id='{verified_tenant_id}' "
+        f"state='{state}' -> status='{canonical_status}', is_connected={is_connected}"
     )
 
     try:
         sb = get_supabase()
         if sb and instance_name:
-            sb.table("whatsapp_connections").update({
+            update_fields: Dict[str, Any] = {
                 "is_connected": is_connected,
-                "status": state,
-                "updated_at": datetime.now(timezone.utc).isoformat(),
-            }).eq("instance_name", instance_name).execute()
+                "status": canonical_status,
+                "updated_at": now_iso,
+            }
+            if is_connected:
+                update_fields["connected_at"] = now_iso
+                update_fields["qr_expires_at"] = None
+                update_fields["cleanup_lease_until"] = None
+                update_fields["cleanup_lease_owner"] = None
+            sb.table("whatsapp_connections").update(update_fields).eq(
+                "tenant_id", verified_tenant_id
+            ).eq("instance_name", instance_name).execute()
             logger.info(
-                f"[CONNECTION_UPDATE] DB updated: instance='{instance_name}' is_connected={is_connected}"
+                f"[CONNECTION_UPDATE] DB updated: instance='{instance_name}' status={canonical_status} is_connected={is_connected}"
             )
     except Exception as db_err:
         logger.error(f"[CONNECTION_UPDATE DB ERROR] {db_err}")
@@ -1592,7 +1909,9 @@ async def _handle_connection_update_event(payload: Dict[str, Any], tenant_slug: 
     return {
         "status": "connection_update_processed",
         "instance": instance_name,
-        "tenant": resolved_slug,
+        "tenant_id": verified_tenant_id,
+        "tenant": verified_slug,
+        "connection_status": canonical_status,
         "state": state,
         "is_connected": is_connected,
     }
@@ -1697,28 +2016,12 @@ async def process_evolution_webhook_payload(payload: Dict[str, Any], tenant_slug
     """
     event = str(payload.get("event") or "").lower()
 
-    # --- Handler CONNECTION_UPDATE ---
-    if event in ("connection.update", "connection_update"):
-        return await _handle_connection_update_event(payload, tenant_slug)
-
-    if event and event not in ("messages.upsert", "messages_upsert"):
+    if event and event not in ("connection.update", "connection_update", "messages.upsert", "messages_upsert"):
         return {"status": "ignored", "event": event}
 
-    data = payload.get("data", {})
-    if isinstance(data, list) and len(data) > 0:
-        data = data[0]
-    elif not isinstance(data, dict):
-        data = {}
-
-    # Jika payload Baileys membungkus data di dalam list 'messages'
-    if "messages" in data and isinstance(data["messages"], list) and len(data["messages"]) > 0:
-        data = data["messages"][0]
-
-    key_obj = data.get("key", {}) if isinstance(data.get("key"), dict) else {}
-    message_obj = data.get("message", {}) if isinstance(data.get("message"), dict) else {}
-
     # =========================================================================
-    # INGRESS HARD BOUNDARY (P0 SECURITY MANDATE) & INSTANCE RESOLUTION
+    # INGRESS HARD BOUNDARY (P0 SECURITY MANDATE) & INSTANCE RESOLUTION FIRST
+    # Must run BEFORE both CONNECTION_UPDATE and MESSAGES_UPSERT!
     # =========================================================================
     instance_name = str(payload.get("instance") or "").strip()
     if not instance_name:
@@ -1726,21 +2029,6 @@ async def process_evolution_webhook_payload(payload: Dict[str, Any], tenant_slug
         return {"status": "ignored", "reason": "missing_instance"}
 
     connection = get_connection_by_instance(instance_name)
-    if not connection and instance_name.lower() in (
-        "app_shop_v1", "app-shop-v1", "app_shop", "boon",
-        "boontrack-app-shop", "boontrack_app_shop",
-        "boontrack-shop", "boontrack_shop"
-    ):
-        # Shared core runtime tenant for App Shop V1 (Zona 2 - boontrack-app-shop / boontrack-shop)
-        connection = {
-            "tenant_id": "52967979-4760-4cea-b686-cdbdb389c0e1",
-            "tenant_slug": "boon",
-            "instance_name": instance_name,
-            "mode": "DEDICATED",
-            "channel_type": "DEDICATED",
-            "phone_number": "6281215567168",
-        }
-
     if not connection:
         logger.warning(f"[SECURITY_UNMAPPED_WHATSAPP_INSTANCE] Instance '{instance_name}' is not registered in whatsapp_connections. Dropping immediately.")
         return {"status": "ignored", "reason": "SECURITY_UNMAPPED_WHATSAPP_INSTANCE"}
@@ -1750,8 +2038,8 @@ async def process_evolution_webhook_payload(payload: Dict[str, Any], tenant_slug
     conn_inst = str(connection.get("instance_name") or "").strip().lower()
     valid_conn_identifiers = {conn_tenant_id, conn_slug, conn_inst} - {""}
 
-    if not valid_conn_identifiers:
-        logger.warning(f"[SECURITY_UNMAPPED_WHATSAPP_INSTANCE] Instance '{instance_name}' has empty tenant_id and tenant_slug in whatsapp_connections. Dropping immediately.")
+    if not valid_conn_identifiers or not conn_tenant_id:
+        logger.warning(f"[SECURITY_UNMAPPED_WHATSAPP_INSTANCE] Instance '{instance_name}' has empty tenant_id in whatsapp_connections. Dropping immediately.")
         return {"status": "ignored", "reason": "SECURITY_UNMAPPED_WHATSAPP_INSTANCE"}
 
     # Canonical alias set for App Shop V1 internal tenant (boon / boontrack-app-shop / UUID)
@@ -1776,11 +2064,26 @@ async def process_evolution_webhook_payload(payload: Dict[str, Any], tenant_slug
         if not is_matched:
             logger.warning(
                 f"[SECURITY_CROSS_LEAK_PREVENTED] URL tenant '{url_slug_clean}' does not match "
-                f"connection identifiers {valid_conn_identifiers} (instance: '{instance_name}'). "
-                f"URL tenant in aliases: {url_slug_clean in _APP_SHOP_V1_ALIASES}. "
-                f"Dropping immediately."
+                f"connection identifiers {valid_conn_identifiers} (instance: '{instance_name}'). Dropping immediately."
             )
             return {"status": "ignored", "reason": "tenant_mismatch"}
+
+    # --- Handler CONNECTION_UPDATE (resolved from whatsapp_connections first!) ---
+    if event in ("connection.update", "connection_update"):
+        return await _handle_connection_update_event(payload, connection)
+
+    data = payload.get("data", {})
+    if isinstance(data, list) and len(data) > 0:
+        data = data[0]
+    elif not isinstance(data, dict):
+        data = {}
+
+    # Jika payload Baileys membungkus data di dalam list 'messages'
+    if "messages" in data and isinstance(data["messages"], list) and len(data["messages"]) > 0:
+        data = data["messages"][0]
+
+    key_obj = data.get("key", {}) if isinstance(data.get("key"), dict) else {}
+    message_obj = data.get("message", {}) if isinstance(data.get("message"), dict) else {}
 
     # 3. Utamakan tenant_slug sebelum tenant_id
     resolved_tenant = conn_slug or conn_tenant_id
@@ -2573,7 +2876,10 @@ async def process_evolution_webhook_payload(payload: Dict[str, Any], tenant_slug
 @tenant_reconnect_router.post("/webhook/evolution/{tenant_slug}", summary="Evolution API Webhook Direct per Tenant")
 @tenant_reconnect_router.post("/webhook/evolution", summary="Evolution API Webhook Direct Default")
 async def handle_evolution_webhook(request: Request, tenant_slug: Optional[str] = None):
-    """FastAPI handler untuk webhook Evolution API."""
+    """FastAPI handler untuk webhook Evolution API (fail-closed EVOLUTION_WEBHOOK_SECRET check)."""
+    auth_ok, http_status, code, msg = verify_evolution_webhook_secret(request.headers)
+    if not auth_ok:
+        return JSONResponse(status_code=http_status, content={"success": False, "code": code, "error": msg})
     try:
         payload = await request.json()
     except Exception:
@@ -2641,12 +2947,14 @@ async def send_app_shop_catalog_endpoint(payload: SendAppShopCatalogPayload):
 
 # --- AIOHTTP WEBHOOK & INBOUND HANDLERS (Railway Active Runner) ---
 async def aiohttp_evolution_webhook_handler(request):
-    """aiohttp handler untuk webhook Evolution API pada runner aktif Railway."""
+    """aiohttp handler untuk webhook Evolution API pada runner aktif Railway (fail-closed EVOLUTION_WEBHOOK_SECRET check)."""
+    from aiohttp import web
+    auth_ok, http_status, code, msg = verify_evolution_webhook_secret(request.headers)
+    if not auth_ok:
+        return web.json_response({"success": False, "code": code, "error": msg}, status=http_status)
     try:
-        from aiohttp import web
         payload = await request.json()
     except Exception:
-        from aiohttp import web
         return web.json_response({"status": "error", "message": "Invalid JSON format"}, status=400)
 
     tenant_slug = (
@@ -2655,7 +2963,6 @@ async def aiohttp_evolution_webhook_handler(request):
         or request.query.get("tenant_slug")
     )
     res = await process_evolution_webhook_payload(payload, tenant_slug)
-    from aiohttp import web
     return web.json_response(res)
 
 
@@ -2742,8 +3049,28 @@ async def perform_sync_gateway_webhook(public_base_url: Optional[str] = None) ->
 
 
 @router.post("/sync-gateway-webhook", summary="Sync Evolution Webhook for boontrack-gateway")
-@router.get("/sync-gateway-webhook", summary="Sync Evolution Webhook for boontrack-gateway")
 async def sync_gateway_webhook_fastapi(request: Request):
+    raw_body = await request.body()
+    ok, http_status, code, msg, _ = verify_internal_or_hmac_caller(
+        headers=request.headers,
+        target_tenant_identifier="boontrack-gateway",
+        body_bytes=raw_body,
+    )
+    if not ok:
+        # Check direct internal secret without requiring gateway tenant row
+        import hmac as _hmac, hashlib as _hashlib
+        presented = (request.headers.get("x-internal-secret") or "").strip()
+        expected = (os.getenv("INTERNAL_API_SECRET") or os.getenv("ADMIN_INTERNAL_SECRET") or "").strip()
+        if not (
+            expected
+            and len(expected) >= 16
+            and presented
+            and _hmac.compare_digest(
+                _hashlib.sha256(presented.encode("utf-8")).digest(),
+                _hashlib.sha256(expected.encode("utf-8")).digest(),
+            )
+        ):
+            return JSONResponse(status_code=http_status, content={"success": False, "code": code, "error": msg})
     base_url = str(request.base_url).rstrip("/")
     res = await perform_sync_gateway_webhook(base_url)
     return res
@@ -2751,6 +3078,19 @@ async def sync_gateway_webhook_fastapi(request: Request):
 
 async def aiohttp_sync_gateway_webhook_handler(request):
     from aiohttp import web
+    import hmac as _hmac, hashlib as _hashlib
+    presented = (request.headers.get("x-internal-secret") or "").strip()
+    expected = (os.getenv("INTERNAL_API_SECRET") or os.getenv("ADMIN_INTERNAL_SECRET") or "").strip()
+    if not (
+        expected
+        and len(expected) >= 16
+        and presented
+        and _hmac.compare_digest(
+            _hashlib.sha256(presented.encode("utf-8")).digest(),
+            _hashlib.sha256(expected.encode("utf-8")).digest(),
+        )
+    ):
+        return web.json_response({"success": False, "code": "UNAUTHORIZED", "error": "Unauthorized"}, status=401)
     base_url = str(request.url.origin())
     res = await perform_sync_gateway_webhook(base_url)
     return web.json_response(res)

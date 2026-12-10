@@ -101,14 +101,16 @@ class TestEvolutionWebhookIntegration(AioHTTPTestCase):
             }
         }
 
-        with patch("httpx.AsyncClient.post", new_callable=AsyncMock) as mock_post:
+        with patch("httpx.AsyncClient.post", new_callable=AsyncMock) as mock_post, \
+             patch.dict(os.environ, {"EVOLUTION_WEBHOOK_SECRET": "test-aiohttp-webhook-secret"}):
             mock_post.return_value.status_code = 200
             mock_post.return_value.text = '{"success": true}'
 
-            # Test direct POST to aiohttp route
+            # Test direct POST to aiohttp route with valid webhook secret
             resp = await self.client.post(
                 "/api/v1/whatsapp/webhook/evolution/kurastorenkrw",
-                json=payload
+                json=payload,
+                headers={"x-evolution-webhook-secret": "test-aiohttp-webhook-secret"},
             )
             self.assertEqual(resp.status, 200)
             data = await resp.json()

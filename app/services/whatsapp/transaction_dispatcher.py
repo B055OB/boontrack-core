@@ -108,33 +108,36 @@ async def dispatch_universal_transaction_webhook(
         f"| buyer='{buyer_name}' | channel='{gateway_channel}'"
     )
 
-    # 1. Simpan pesanan ke database Supabase tabel 'orders' jika tersedia
-    try:
-        from app.services.whatsapp_service import get_supabase
-        sb = get_supabase()
-        if sb:
-            order_record = {
-                "id": order_id,
-                "tenant_slug": clean_slug,
-                "customer_name": buyer_name,
-                "customer_email": buyer_email,
-                "customer_phone": buyer_phone,
-                "product_name": product_name,
-                "total_amount": total_amount,
-                "status": "PENDING",
-                "payment_method": "SELLER_NATIVE_QRIS",
-                "metadata": {
-                    "unique_code": unique_code,
-                    "base_amount": base_amount,
-                    "gateway_channel": gateway_channel,
-                    "qr_code_url": invoice.get("qr_code_url"),
-                },
-                "created_at": datetime.now(timezone.utc).isoformat(),
-            }
-            sb.table("orders").upsert(order_record).execute()
-            logger.info(f"[DB ORDER UPSERT SUCCESS] Order {order_id} recorded for tenant '{clean_slug}'")
-    except Exception as db_err:
-        logger.debug(f"[DB ORDER UPSERT NOTE] {db_err}")
+    # 1. SINGLE-WRITER ARCHITECTURAL RULE (P0-03):
+    # boontrack-core MUST NEVER write or upsert directly to public.orders.
+    # Forward transaction creation events exclusively to boontrack-inbox ingress if configured.
+    inbox_base_url = (
+        os.getenv("BOONTRACK_INBOX_INTERNAL_URL")
+        or os.getenv("BOONTRACK_INBOX_PUBLIC_URL")
+        or ""
+    ).strip().rstrip("/")
+    if inbox_base_url and inbox_base_url.startswith("http"):
+        try:
+            from app.services.whatsapp.evolution_security import resolve_canonical_tenant_record
+            from app.core.security.inter_service_auth import create_inter_service_signed_headers
+
+            tenant_rec = resolve_canonical_tenant_record(clean_slug)
+            tenant_uuid = str((tenant_rec or {}).get("id") or clean_slug)
+            signed_headers = create_inter_service_signed_headers(
+                authenticated_tenant_id=tenant_uuid,
+                body=webhook_payload,
+            )
+            async with httpx.AsyncClient(timeout=8.0) as client:
+                inbox_res = await client.post(
+                    f"{inbox_base_url}/api/v1/tenants/{clean_slug}/orders",
+                    headers=signed_headers,
+                    json=webhook_payload,
+                )
+                logger.info(
+                    f"[SINGLE-WRITER INBOX FORWARD] Forwarded ORDER_PENDING for '{clean_slug}' -> {inbox_res.status_code}"
+                )
+        except Exception as fwd_err:
+            logger.warning(f"[SINGLE-WRITER INBOX FORWARD NOTE] {fwd_err}")
 
     # 2. Tembakkan ke custom webhook URL tenant jika dikonfigurasi di metadata
     try:

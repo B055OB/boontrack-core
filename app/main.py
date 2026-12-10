@@ -157,6 +157,12 @@ async def startup_event():
     except Exception as e:
         logger.warning(f"[STARTUP] Could not start auth cleanup reconciler: {e}")
 
+    try:
+        from app.services.whatsapp.evolution_cleanup_worker import start_evolution_cleanup_worker
+        start_evolution_cleanup_worker(interval_seconds=60)
+    except Exception as evo_w_err:
+        logger.warning(f"[STARTUP] Could not start Evolution CAS cleanup worker: {evo_w_err}")
+
 from app.core.logging_sanitizer import install_global_pii_sanitizer, sanitize_pii_recursive
 install_global_pii_sanitizer()
 
