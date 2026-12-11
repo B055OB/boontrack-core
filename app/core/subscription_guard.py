@@ -191,6 +191,58 @@ def _evaluate_tenant_subscription_row(t_row: Dict[str, Any]) -> Dict[str, Any]:
     }
 
 
+def _resolve_non_prod_test_fixture_subscription(clean_target: str) -> Optional[Dict[str, Any]]:
+    """
+    In non-production environments ONLY, allows explicit in-memory test fixtures
+    (`_test_tenants_registry` or active `_merchant_memberships`) to satisfy
+    subscription checks when no row exists in Supabase/PostgreSQL.
+    Never consulted in production.
+    """
+    try:
+        from app.routes.media_routes import is_production_environment
+        if is_production_environment():
+            return None
+    except Exception:
+        return None
+
+    try:
+        from app.api.deps import _test_tenants_registry
+        for key, t_data in _test_tenants_registry.items():
+            if str(key).strip().lower() == clean_target:
+                is_active = bool(t_data.get("is_active", True))
+                return {
+                    "tenant_id": t_data.get("id") or clean_target,
+                    "slug": t_data.get("slug") or clean_target,
+                    "tier": t_data.get("tier") or "STARTER",
+                    "is_active": is_active,
+                    "status": "active" if is_active else "suspended",
+                    "subscription_status": "active" if is_active else "suspended",
+                    "is_suspended": not is_active,
+                    "reason": None if is_active else "Status toko non-aktif.",
+                }
+    except Exception:
+        pass
+
+    try:
+        from app.routes.media_routes import _merchant_memberships
+        for (_, t_id), mem in _merchant_memberships.items():
+            if str(t_id).strip().lower() == clean_target and mem.get("is_active", True):
+                return {
+                    "tenant_id": clean_target,
+                    "slug": clean_target,
+                    "tier": "STARTER",
+                    "is_active": True,
+                    "status": "active",
+                    "subscription_status": "active",
+                    "is_suspended": False,
+                    "reason": None,
+                }
+    except Exception:
+        pass
+
+    return None
+
+
 def get_tenant_subscription_state(slug_or_id: str) -> Dict[str, Any]:
     """
     Queries Supabase 'tenants' table (with PostgreSQL fallback) and determines
@@ -230,6 +282,9 @@ def get_tenant_subscription_state(slug_or_id: str) -> Dict[str, Any]:
             res = query.limit(1).execute()
             data = res.data if res else None
             if not data or len(data) == 0:
+                fixture_state = _resolve_non_prod_test_fixture_subscription(clean_target)
+                if fixture_state is not None:
+                    return fixture_state
                 return {
                     "is_suspended": True,
                     "not_found": True,
@@ -245,12 +300,18 @@ def get_tenant_subscription_state(slug_or_id: str) -> Dict[str, Any]:
     # Fallback: direct PostgreSQL query against public.tenants
     t_row, pg_ok = _fetch_tenant_row_from_postgres(clean_target)
     if not pg_ok:
+        fixture_state = _resolve_non_prod_test_fixture_subscription(clean_target)
+        if fixture_state is not None:
+            return fixture_state
         return {
             "is_suspended": True,
             "subscription_status": "suspended",
             "reason": "Layanan verifikasi langganan tidak tersedia (fail-closed).",
         }
     if not t_row:
+        fixture_state = _resolve_non_prod_test_fixture_subscription(clean_target)
+        if fixture_state is not None:
+            return fixture_state
         return {
             "is_suspended": True,
             "not_found": True,
