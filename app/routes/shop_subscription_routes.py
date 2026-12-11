@@ -22,7 +22,7 @@ from datetime import datetime
 from typing import Any, Dict, Optional, Tuple
 
 from aiohttp import web
-from fastapi import APIRouter, Depends, HTTPException
+from fastapi import APIRouter, Depends, Header, HTTPException
 from pydantic import BaseModel
 
 from app.core.security.inter_service_auth import (
@@ -158,6 +158,7 @@ class CreateSubPayload(BaseModel):
     requested_affiliate_id: Optional[str] = None
     cookie_referral_code: Optional[str] = None
     invoice_id: Optional[str] = None
+    idempotency_key: Optional[str] = None
     am_id: Optional[str] = None
     is_upgrade: Optional[bool] = False
 
@@ -170,6 +171,7 @@ class RecoverPendingPayload(BaseModel):
 async def create_subscription_logic(
     payload: CreateSubPayload,
     authenticated_tenant_id: Optional[str] = None,
+    header_idempotency_key: Optional[str] = None,
 ) -> Tuple[Dict[str, Any], int]:
     """Authoritative Core SaaS Billing invoice creation (never trusts client amount)."""
     if is_stage3_billing_hold_active():
@@ -200,7 +202,8 @@ async def create_subscription_logic(
         addon_sku=payload.addon_sku,
         billing_cycle=payload.billing_cycle,
         duration_months=payload.duration_months,
-        unique_code=int(payload.unique_code or 0),
+        unique_code=0,
+        idempotency_key=(payload.idempotency_key or header_idempotency_key),
         requested_referral_code=payload.requested_referral_code or payload.referral_code,
         requested_affiliate_id=payload.requested_affiliate_id or payload.affiliate_id,
         cookie_referral_code=payload.cookie_referral_code,
@@ -350,7 +353,12 @@ async def aiohttp_create_sub(request: web.Request) -> web.Response:
     try:
         body = json.loads((body_bytes or b"{}").decode("utf-8"))
         payload = CreateSubPayload(**body)
-        res, status_code = await create_subscription_logic(payload, authenticated_tenant_id=auth_tenant)
+        hdr_idem = request.headers.get("Idempotency-Key")
+        res, status_code = await create_subscription_logic(
+            payload,
+            authenticated_tenant_id=auth_tenant,
+            header_idempotency_key=hdr_idem,
+        )
         return web.json_response(res, status=status_code)
     except HTTPException as http_err:
         return web.json_response(
@@ -427,8 +435,13 @@ async def fastapi_check_slug(slug: str):
 async def fastapi_create_sub(
     payload: CreateSubPayload,
     authenticated_tenant_id: str = Depends(verify_inter_service_tenant_boundary),
+    idempotency_key_header: Optional[str] = Header(default=None, alias="Idempotency-Key"),
 ):
-    res, status_code = await create_subscription_logic(payload, authenticated_tenant_id=authenticated_tenant_id)
+    res, status_code = await create_subscription_logic(
+        payload,
+        authenticated_tenant_id=authenticated_tenant_id,
+        header_idempotency_key=idempotency_key_header,
+    )
     if status_code != 200:
         raise HTTPException(status_code=status_code, detail=res)
     return res

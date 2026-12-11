@@ -977,6 +977,57 @@ def _empty_attribution() -> Dict[str, Any]:
     }
 
 
+RECOVERABLE_PROVIDER_STATUSES = frozenset({"PENDING_PROVIDER", "PROVIDER_UNKNOWN"})
+
+
+def _build_existing_invoice_response(
+    inv: Dict[str, Any],
+    *,
+    target: Dict[str, Any],
+    attribution: Dict[str, Any],
+    is_upgrade: bool,
+    is_renewal: bool,
+    idempotent_replay: bool = True,
+    recovered_from: Optional[str] = None,
+) -> Dict[str, Any]:
+    inv_status = str(inv.get("status") or "PENDING").strip().upper()
+    inv_amount = int(inv.get("invoice_amount") or inv.get("payable_amount_idr") or 0)
+    resp: Dict[str, Any] = {
+        "success": True,
+        "status_code": 200,
+        "idempotent_replay": idempotent_replay,
+        "invoice": inv,
+        "invoice_id": inv.get("invoice_id"),
+        "provider_invoice_id": inv.get("xendit_invoice_id"),
+        "external_id": inv.get("xendit_external_id") or inv.get("invoice_id"),
+        "invoice_url": inv.get("invoice_url"),
+        "qr_string": inv.get("qr_string"),
+        "gross_amount": int(inv.get("gross_amount") or inv.get("ssot_amount_idr") or 0),
+        "ssot_amount_idr": int(inv.get("ssot_amount_idr") or inv_amount),
+        "proration_credit_idr": int(inv.get("proration_credit_idr") or 0),
+        "unique_code": int(inv.get("unique_code") or 0),
+        "invoice_amount": inv_amount,
+        "payable_amount_idr": int(inv.get("payable_amount_idr") or inv_amount),
+        "amount": inv_amount,
+        "purchase_type": inv.get("purchase_type") or target["purchase_type"],
+        "target_sku": inv.get("target_sku") or target["target_sku"],
+        "plan_tier": target["canonical_tier"],
+        "addon_sku": target["ui_sku"] or (target["target_sku"] if target["purchase_type"] == "ADDON" else None),
+        "duration_months": int(inv.get("duration_months") or target["duration_months"]),
+        "commission_eligible": bool(inv.get("commission_eligible", target["commission_eligible"])),
+        "eligibility_reason": inv.get("eligibility_reason") or target["eligibility_reason"],
+        "inclusive_ppn": target["inclusive_ppn"],
+        "attribution": attribution,
+        "is_upgrade": is_upgrade,
+        "is_renewal": is_renewal,
+        "payment_rail": inv.get("payment_rail") or "XENDIT",
+        "status": inv_status,
+    }
+    if recovered_from:
+        resp["recovered_from"] = recovered_from
+    return resp
+
+
 async def create_saas_billing_invoice(
     *,
     tenant_id: str,
@@ -990,6 +1041,7 @@ async def create_saas_billing_invoice(
     requested_affiliate_id: Optional[str] = None,
     cookie_referral_code: Optional[str] = None,
     invoice_id: Optional[str] = None,
+    idempotency_key: Optional[str] = None,
     merchant_name: Optional[str] = None,
     merchant_phone: Optional[str] = None,
     customer_email: Optional[str] = None,
@@ -997,6 +1049,7 @@ async def create_saas_billing_invoice(
     now: Optional[datetime] = None,
     supabase: Any = None,
     http_post: Optional[Callable] = None,
+    http_get: Optional[Callable] = None,
     enforce_stage3_hold: bool = True,
 ) -> Dict[str, Any]:
     """Creates a real Xendit Invoice (/v2/invoices) exclusively in BoonTrack Core."""
@@ -1118,6 +1171,9 @@ async def create_saas_billing_invoice(
         or str(tenant.get("subscription_status") or "").strip().lower() == "trial"
     )
 
+    # Observasi G2-01: Core authoritatively locks unique_code = 0 for SaaS Xendit invoices
+    # and NEVER accepts unique_code overrides from Inbox/client payloads.
+    authoritative_unique_code = 0
     try:
         if target["purchase_type"] == "TIER":
             lifecycle = compute_tier_lifecycle_pricing(
@@ -1126,20 +1182,18 @@ async def create_saas_billing_invoice(
                 current_expires_at=tenant.get("subscription_ends_at") or t_meta.get("subscription_ends_at"),
                 is_trial=is_trial,
                 target=target,
-                unique_code=unique_code,
+                unique_code=authoritative_unique_code,
                 now=cur_now,
             )
         else:
-            if isinstance(unique_code, bool) or not isinstance(unique_code, int) or unique_code < 0 or unique_code > 999:
-                raise ValueError("INVALID_UNIQUE_CODE")
             gross_amount = int(target["gross_amount"])
-            invoice_amount = gross_amount + unique_code
+            invoice_amount = gross_amount + authoritative_unique_code
             lifecycle = {
                 "is_renewal": False,
                 "is_upgrade": False,
                 "gross_amount": gross_amount,
                 "proration_credit_idr": 0,
-                "unique_code": unique_code,
+                "unique_code": authoritative_unique_code,
                 "invoice_amount": invoice_amount,
                 "payable_amount_idr": invoice_amount,
                 "anchor_date": cur_now,
@@ -1205,6 +1259,111 @@ async def create_saas_billing_invoice(
         }
 
     clean_slug = str(tenant.get("slug") or tenant_slug).strip().lower()
+    clean_idempotency_key = str(idempotency_key or "").strip() or None
+    if clean_idempotency_key and len(clean_idempotency_key) > 128:
+        clean_idempotency_key = clean_idempotency_key[:128]
+
+    async def _handle_existing_idempotent_invoice(existing_inv: Dict[str, Any]) -> Dict[str, Any]:
+        existing_status = str(existing_inv.get("status") or "").strip().upper()
+        if existing_status in ("PENDING", "SETTLED"):
+            return _build_existing_invoice_response(
+                existing_inv,
+                target=target,
+                attribution=attribution,
+                is_upgrade=lifecycle["is_upgrade"],
+                is_renewal=lifecycle["is_renewal"],
+                idempotent_replay=True,
+            )
+
+        if existing_status in RECOVERABLE_PROVIDER_STATUSES:
+            rec_res = await recover_pending_provider_invoice(
+                invoice_id=str(existing_inv.get("invoice_id") or ""),
+                tenant_id=tenant["id"],
+                xendit_api_key=xendit_key,
+                supabase=db,
+                http_get=http_get,
+            )
+            if not rec_res.get("success"):
+                return {
+                    **rec_res,
+                    "fail_closed": True,
+                    "idempotent_replay": True,
+                    "invoice_id": existing_inv.get("invoice_id"),
+                    "status": existing_status,
+                    "attribution": attribution,
+                    "is_upgrade": lifecycle["is_upgrade"],
+                    "is_renewal": lifecycle["is_renewal"],
+                }
+
+            rec_inv = rec_res.get("invoice") if isinstance(rec_res.get("invoice"), dict) else existing_inv
+            rec_status = str(rec_inv.get("status") or "").strip().upper()
+            if rec_status in ("PENDING", "SETTLED"):
+                return _build_existing_invoice_response(
+                    rec_inv,
+                    target=target,
+                    attribution=attribution,
+                    is_upgrade=lifecycle["is_upgrade"],
+                    is_renewal=lifecycle["is_renewal"],
+                    idempotent_replay=True,
+                    recovered_from=existing_status,
+                )
+
+            return {
+                "success": False,
+                "status_code": 502,
+                "fail_closed": True,
+                "idempotent_replay": True,
+                "recovered_from": existing_status,
+                "invoice": rec_inv,
+                "invoice_id": rec_inv.get("invoice_id"),
+                "status": rec_status or "PROVIDER_FAILED",
+                "error": str(rec_res.get("outcome") or "PROVIDER_FAILED"),
+                "message": "Percobaan invoice sebelumnya tidak tersedia atau gagal di Xendit. Silakan buat sesi checkout baru.",
+                "attribution": attribution,
+                "is_upgrade": lifecycle["is_upgrade"],
+                "is_renewal": lifecycle["is_renewal"],
+            }
+
+        return {
+            "success": False,
+            "status_code": 409,
+            "fail_closed": True,
+            "idempotent_replay": True,
+            "invoice": existing_inv,
+            "invoice_id": existing_inv.get("invoice_id"),
+            "status": existing_status,
+            "error": f"IDEMPOTENCY_KEY_TERMINAL_{existing_status}",
+            "message": f"Sesi pembayaran dengan kunci idempotensi ini sudah berstatus {existing_status}.",
+            "attribution": attribution,
+            "is_upgrade": lifecycle["is_upgrade"],
+            "is_renewal": lifecycle["is_renewal"],
+        }
+
+    if clean_idempotency_key:
+        try:
+            idem_res = (
+                db.table("saas_billing_invoices")
+                .select("*")
+                .eq("tenant_id", tenant["id"])
+                .eq("idempotency_key", clean_idempotency_key)
+                .maybe_single()
+                .execute()
+            )
+            existing_idem_inv = _extract_single_row(idem_res)
+        except Exception as idem_err:
+            return {
+                "success": False,
+                "status_code": 503,
+                "fail_closed": True,
+                "error": f"IDEMPOTENCY_LOOKUP_FAILED:{idem_err}",
+                "message": "Gagal memeriksa idempotensi invoice di database Core (fail-closed).",
+                "attribution": attribution,
+                "is_upgrade": lifecycle["is_upgrade"],
+                "is_renewal": lifecycle["is_renewal"],
+            }
+        if existing_idem_inv:
+            return await _handle_existing_idempotent_invoice(existing_idem_inv)
+
     generated_invoice_id = (
         invoice_id
         or f"SUB-{clean_slug}-{target['target_sku']}-{target['duration_months']}-{int(cur_now.timestamp() * 1000)}-{uuid.uuid4().hex[:6]}"
@@ -1222,10 +1381,12 @@ async def create_saas_billing_invoice(
         "gross_amount": lifecycle["gross_amount"],
         "invoice_amount": lifecycle["invoice_amount"],
         "unique_code": lifecycle["unique_code"],
+        "idempotency_key": clean_idempotency_key,
     }
 
     reserved_record: Dict[str, Any] = {
         "invoice_id": generated_invoice_id,
+        "idempotency_key": clean_idempotency_key,
         "xendit_invoice_id": None,
         "xendit_external_id": xendit_external_id,
         "invoice_url": None,
@@ -1261,6 +1422,22 @@ async def create_saas_billing_invoice(
         reserve_res = db.table("saas_billing_invoices").insert(reserved_record).execute()
         reserved_row = _extract_single_row(reserve_res)
     except Exception as reserve_err:
+        err_text = str(reserve_err).lower()
+        if clean_idempotency_key and ("23505" in err_text or "duplicate" in err_text or "unique" in err_text or "idempotency" in err_text):
+            try:
+                reread = (
+                    db.table("saas_billing_invoices")
+                    .select("*")
+                    .eq("tenant_id", tenant["id"])
+                    .eq("idempotency_key", clean_idempotency_key)
+                    .maybe_single()
+                    .execute()
+                )
+                winner = _extract_single_row(reread)
+                if winner:
+                    return await _handle_existing_idempotent_invoice(winner)
+            except Exception as reread_err:
+                logger.error("[SAAS_BILLING] Idempotency conflict reread failed: %s", reread_err)
         logger.error("[SAAS_BILLING] Pre-provider reservation failed: %s", reserve_err)
         return {
             "success": False,
@@ -1285,12 +1462,17 @@ async def create_saas_billing_invoice(
             "is_renewal": lifecycle["is_renewal"],
         }
 
-    def _mark_provider_failed(err_code: str, err_msg: str, extra: Optional[Dict[str, Any]] = None) -> None:
+    def _mark_provider_outcome(
+        target_status: str,
+        err_code: str,
+        err_msg: str,
+        extra: Optional[Dict[str, Any]] = None,
+    ) -> None:
         try:
             (
                 db.table("saas_billing_invoices")
                 .update({
-                    "status": "PROVIDER_FAILED",
+                    "status": target_status,
                     "metadata": {
                         **reserved_metadata,
                         "provider_error": err_code,
@@ -1303,7 +1485,7 @@ async def create_saas_billing_invoice(
                 .execute()
             )
         except Exception as mark_err:
-            logger.error("[SAAS_BILLING] Failed marking PROVIDER_FAILED for %s: %s", generated_invoice_id, mark_err)
+            logger.error("[SAAS_BILLING] Failed marking %s for %s: %s", target_status, generated_invoice_id, mark_err)
 
     xendit_api_url = (os.environ.get("XENDIT_API_URL") or "https://api.xendit.co").rstrip("/")
     basic_token = base64.b64encode(f"{xendit_key}:".encode("utf-8")).decode("ascii")
@@ -1363,13 +1545,23 @@ async def create_saas_billing_invoice(
     try:
         x_status, x_data = await poster(f"{xendit_api_url}/v2/invoices", xendit_headers, xendit_payload)
     except Exception as fetch_err:
-        _mark_provider_failed("XENDIT_INVOICE_UNREACHABLE", str(fetch_err))
+        # G2-06: Network / timeout exception has ambiguous provider outcome -> PROVIDER_UNKNOWN
+        _mark_provider_outcome(
+            "PROVIDER_UNKNOWN",
+            "XENDIT_INVOICE_UNREACHABLE",
+            str(fetch_err),
+            {"provider_outcome": "AMBIGUOUS_NETWORK_OR_TIMEOUT"},
+        )
         return {
             "success": False,
             "status_code": 502,
             "fail_closed": True,
+            "status": "PROVIDER_UNKNOWN",
+            "recoverable": True,
+            "invoice_id": generated_invoice_id,
+            "external_id": xendit_external_id,
             "error": "XENDIT_INVOICE_UNREACHABLE",
-            "message": "Gagal menghubungi gateway pembayaran Xendit (fail-closed).",
+            "message": "Status penerbitan invoice di Xendit belum terkonfirmasi (timeout/jaringan). Gunakan retry dengan idempotency key yang sama atau jalur recovery.",
             "attribution": attribution,
             "is_upgrade": lifecycle["is_upgrade"],
             "is_renewal": lifecycle["is_renewal"],
@@ -1378,11 +1570,26 @@ async def create_saas_billing_invoice(
     if x_status < 200 or x_status >= 300 or not isinstance(x_data, dict):
         err_code = str((x_data or {}).get("error_code") or (x_data or {}).get("error") or "XENDIT_INVOICE_FAILED")
         err_msg = str((x_data or {}).get("message") or "Gagal menerbitkan invoice Xendit.")
-        _mark_provider_failed(err_code, err_msg, {"provider_http_status": x_status})
+        # G2-06: HTTP 5xx (or 408/429 or non-dict 2xx) -> PROVIDER_UNKNOWN; definitive 4xx -> PROVIDER_FAILED
+        is_definitive_4xx = (400 <= x_status < 500) and (x_status not in (408, 429))
+        local_err_status = "PROVIDER_FAILED" if is_definitive_4xx else "PROVIDER_UNKNOWN"
+        _mark_provider_outcome(
+            local_err_status,
+            err_code,
+            err_msg,
+            {
+                "provider_http_status": x_status,
+                "provider_outcome": "DEFINITIVE_4XX" if is_definitive_4xx else "AMBIGUOUS_PROVIDER_ERROR",
+            },
+        )
         return {
             "success": False,
             "status_code": 403 if x_status == 403 else 502,
             "fail_closed": True,
+            "status": local_err_status,
+            "recoverable": not is_definitive_4xx,
+            "invoice_id": generated_invoice_id,
+            "external_id": xendit_external_id,
             "error": err_code,
             "message": err_msg,
             "attribution": attribution,
@@ -1396,14 +1603,20 @@ async def create_saas_billing_invoice(
     qr_string = _extract_qr_string_from_xendit_response(x_data)
 
     if not provider_invoice_id:
-        _mark_provider_failed(
+        _mark_provider_outcome(
+            "PROVIDER_UNKNOWN",
             "XENDIT_INVALID_INVOICE_RESPONSE",
             "Respons gateway Xendit tidak menyertakan provider invoice ID.",
+            {"provider_http_status": x_status, "provider_outcome": "AMBIGUOUS_2XX_MISSING_ID"},
         )
         return {
             "success": False,
             "status_code": 502,
             "fail_closed": True,
+            "status": "PROVIDER_UNKNOWN",
+            "recoverable": True,
+            "invoice_id": generated_invoice_id,
+            "external_id": xendit_external_id,
             "error": "XENDIT_INVALID_INVOICE_RESPONSE",
             "message": "Respons gateway Xendit tidak menyertakan provider invoice ID.",
             "attribution": attribution,
@@ -1412,14 +1625,24 @@ async def create_saas_billing_invoice(
         }
 
     if not invoice_url and not qr_string:
-        _mark_provider_failed(
+        _mark_provider_outcome(
+            "PROVIDER_UNKNOWN",
             "CHECKOUT_URL_UNAVAILABLE",
             "Respons gateway Xendit tidak menyertakan invoice_url maupun qr_string.",
+            {
+                "provider_http_status": x_status,
+                "provider_invoice_id": provider_invoice_id,
+                "provider_outcome": "AMBIGUOUS_2XX_MISSING_CHECKOUT",
+            },
         )
         return {
             "success": False,
             "status_code": 502,
             "fail_closed": True,
+            "status": "PROVIDER_UNKNOWN",
+            "recoverable": True,
+            "invoice_id": generated_invoice_id,
+            "external_id": external_id,
             "error": "CHECKOUT_URL_UNAVAILABLE",
             "message": "Respons gateway Xendit tidak menyertakan invoice_url maupun qr_string.",
             "attribution": attribution,
@@ -1530,7 +1753,7 @@ async def recover_pending_provider_invoice(
     supabase: Any = None,
     http_get: Optional[Callable] = None,
 ) -> Dict[str, Any]:
-    """Reconciles a stuck PENDING_PROVIDER invoice against Xendit GET /v2/invoices?external_id=..."""
+    """Reconciles a stuck PENDING_PROVIDER or PROVIDER_UNKNOWN invoice against Xendit GET /v2/invoices?external_id=..."""
     if not is_valid_uuid(tenant_id):
         return {"success": False, "status_code": 400, "outcome": "INVALID_TENANT_UUID", "error": "INVALID_TENANT_UUID"}
 
@@ -1559,7 +1782,7 @@ async def recover_pending_provider_invoice(
     cur_status = str(inv.get("status") or "").strip().upper()
     if cur_status == "SETTLED":
         return {"success": True, "status_code": 200, "outcome": "ALREADY_SETTLED", "invoice": inv}
-    if cur_status != "PENDING_PROVIDER":
+    if cur_status not in RECOVERABLE_PROVIDER_STATUSES:
         return {"success": True, "status_code": 200, "outcome": f"NO_RECOVERY_NEEDED_{cur_status}", "invoice": inv}
 
     xendit_key = str(
@@ -1596,12 +1819,13 @@ async def recover_pending_provider_invoice(
                     "status": "PROVIDER_FAILED",
                     "metadata": {
                         **(inv.get("metadata") if isinstance(inv.get("metadata"), dict) else {}),
+                        "recovered_from": cur_status,
                         "recovery_result": "PROVIDER_RECORD_NOT_FOUND",
                     },
                     "updated_at": format_wib_iso(),
                 })
                 .eq("invoice_id", inv["invoice_id"])
-                .eq("status", "PENDING_PROVIDER")
+                .eq("status", cur_status)
                 .execute()
             )
             return {
@@ -1638,7 +1862,7 @@ async def recover_pending_provider_invoice(
         )
         return {
             **settle_res,
-            "recovered_from": "PENDING_PROVIDER",
+            "recovered_from": cur_status,
         }
 
     next_status = "EXPIRED" if prov_status == "EXPIRED" else ("FAILED" if prov_status in ("FAILED", "VOID", "CANCELLED") else "PENDING")
@@ -1652,19 +1876,20 @@ async def recover_pending_provider_invoice(
                 "status": next_status,
                 "metadata": {
                     **(inv.get("metadata") if isinstance(inv.get("metadata"), dict) else {}),
-                    "recovered_from": "PENDING_PROVIDER",
+                    "recovered_from": cur_status,
                     "provider_invoice_id": prov_id,
                 },
                 "updated_at": format_wib_iso(),
             })
             .eq("invoice_id", inv["invoice_id"])
-            .eq("status", "PENDING_PROVIDER")
+            .eq("status", cur_status)
             .execute()
         )
         return {
             "success": True,
             "status_code": 200,
             "outcome": f"RECOVERED_TO_{next_status}",
+            "recovered_from": cur_status,
             "invoice": _extract_single_row(upd) or {**inv, "status": next_status, "xendit_invoice_id": prov_id},
         }
     except Exception as err:
