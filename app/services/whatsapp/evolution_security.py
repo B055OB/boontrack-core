@@ -473,3 +473,72 @@ def has_valid_non_waba_consent(tenant_uuid: str, supabase_client: Any = None) ->
         logger.debug(f"[EVOLUTION_SECURITY] Connection consent fallback note: {conn_err}")
 
     return False
+def resolve_canonical_evolution_webhook_config(
+    instance_name: str,
+) -> Tuple[bool, str, str, Optional[Dict[str, Any]]]:
+    # B03: Fail-closed Evolution callback URL & dedicated EVOLUTION_WEBHOOK_SECRET resolver.
+    from urllib.parse import urlparse
+
+    clean_instance = str(instance_name or "").strip()
+    webhook_secret = (os.getenv("EVOLUTION_WEBHOOK_SECRET") or "").strip()
+    evo_api_key = (
+        os.getenv("EVOLUTION_API_KEY")
+        or os.getenv("AUTHENTICATION_API_KEY")
+        or os.getenv("WA_GATEWAY_INTERNAL_API_KEY")
+        or ""
+    ).strip()
+
+    if not webhook_secret:
+        return (
+            False,
+            "WEBHOOK_SECRET_UNCONFIGURED",
+            "EVOLUTION_WEBHOOK_SECRET wajib dikonfigurasi sebelum membuat instance Evolution (fail-closed).",
+            None,
+        )
+
+    if evo_api_key and webhook_secret == evo_api_key:
+        return (
+            False,
+            "WEBHOOK_SECRET_MATCHES_API_KEY",
+            "EVOLUTION_WEBHOOK_SECRET tidak boleh sama dengan EVOLUTION_API_KEY (fail-closed).",
+            None,
+        )
+
+    raw_base = (
+        os.getenv("BOONTRACK_INBOX_PUBLIC_URL")
+        or os.getenv("INBOX_WEBHOOK_URL")
+        or os.getenv("NEXT_PUBLIC_APP_URL")
+        or os.getenv("APP_URL")
+        or ""
+    ).strip().rstrip("/")
+
+    if not raw_base:
+        return (
+            False,
+            "WEBHOOK_CALLBACK_URL_UNCONFIGURED",
+            "BOONTRACK_INBOX_PUBLIC_URL / INBOX_WEBHOOK_URL wajib dikonfigurasi sebelum membuat instance Evolution (fail-closed).",
+            None,
+        )
+
+    parsed = urlparse(raw_base)
+    host = (parsed.hostname or "").lower()
+    is_local_http = parsed.scheme == "http" and (
+        host in ("localhost", "127.0.0.1") or host.endswith(".local") or host.endswith(".test")
+    )
+    if (parsed.scheme != "https" and not is_local_http) or not host:
+        return (
+            False,
+            "WEBHOOK_CALLBACK_URL_INVALID",
+            "Callback URL Evolution harus berupa URL HTTPS yang valid (fail-closed).",
+            None,
+        )
+
+    webhook_cfg: Dict[str, Any] = {
+        "enabled": True,
+        "url": f"{raw_base}/api/v1/whatsapp/webhook/evolution/{clean_instance}",
+        "byEvents": False,
+        "base64": True,
+        "headers": {"x-evolution-webhook-secret": webhook_secret},
+        "events": ["MESSAGES_UPSERT", "CONNECTION_UPDATE", "QRCODE_UPDATED"],
+    }
+    return (True, "VERIFIED", "Canonical Evolution webhook config verified.", webhook_cfg)

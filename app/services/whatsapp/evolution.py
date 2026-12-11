@@ -7,7 +7,7 @@ import asyncio
 import os
 import logging
 from datetime import datetime, timedelta, timezone
-from typing import Optional, Dict, Any
+from typing import Optional, Dict, Any, Tuple
 
 import httpx
 
@@ -19,6 +19,7 @@ from app.services.whatsapp.evolution_security import (
     has_valid_non_waba_consent,
     is_valid_tenant_uuid,
     is_whatsapp_non_waba_enabled,
+    resolve_canonical_evolution_webhook_config,
     resolve_canonical_tenant_record,
     sanitize_connection_metadata,
     validate_tenant_entitlement_for_evolution,
@@ -88,6 +89,193 @@ def clean_evolution_base64_qr(raw_base64: Optional[str]) -> Optional[str]:
     if not val.startswith("data:image"):
         val = f"data:image/png;base64,{val}"
     return val
+
+
+def _reserve_pending_qr_before_create(
+    sb: Any,
+    *,
+    verified_tenant_id: str,
+    verified_tenant_slug: str,
+    instance_name: str,
+) -> Tuple[bool, Optional[str], Optional[str]]:
+    # B02: Persist PENDING_QR reservation in DB strictly BEFORE POST /instance/create.
+    if sb is None:
+        return False, None, "SUPABASE_UNAVAILABLE"
+    now_dt = datetime.now(timezone.utc)
+    now_iso = now_dt.isoformat()
+    qr_expires_iso = (now_dt + timedelta(seconds=NON_WABA_QR_TTL_SECONDS)).isoformat()
+    try:
+        res = sb.table("whatsapp_connections").upsert(
+            {
+                "tenant_id": verified_tenant_id,
+                "tenant_slug": verified_tenant_slug,
+                "instance_name": instance_name,
+                "provider": "EVOLUTION",
+                "channel_type": "BAILEYS",
+                "ownership_domain": "TENANT",
+                "credential_ref": NON_WABA_CREDENTIAL_REF,
+                "status": "PENDING_QR",
+                "is_connected": False,
+                "connected_at": None,
+                "qr_expires_at": qr_expires_iso,
+                "cleanup_lease_until": None,
+                "cleanup_lease_owner": None,
+                "metadata": sanitize_connection_metadata(
+                    {
+                        "mode": "DEDICATED",
+                        "instance_name": instance_name,
+                        "tenant_slug": verified_tenant_slug,
+                        "provider": "EVOLUTION",
+                        "credential_ref": NON_WABA_CREDENTIAL_REF,
+                    }
+                ),
+                "updated_at": now_iso,
+            },
+            on_conflict="instance_name",
+        ).execute()
+        if getattr(res, "error", None):
+            return False, None, str(res.error)
+        return True, qr_expires_iso, None
+    except Exception as exc:
+        return False, None, str(exc)
+
+
+async def get_evolution_session_status_readonly(
+    tenant_slug: str = "",
+    tenant_id: Optional[str] = None,
+) -> Dict[str, Any]:
+    # B06: Strictly READ-ONLY Evolution session status check (ZERO DB writes, ZERO provider mutations).
+    lookup_identifier = (tenant_id or tenant_slug or "").strip().lower()
+    if not lookup_identifier:
+        return {"success": False, "status_code": 400, "error": "tenant_slug or tenant_id is required"}
+
+    try:
+        from app.services.whatsapp_service import get_supabase
+
+        sb = get_supabase()
+    except Exception:
+        sb = None
+
+    tenant_record = resolve_canonical_tenant_record(lookup_identifier, supabase_client=sb)
+    if not tenant_record or not is_valid_tenant_uuid(str(tenant_record.get("id") or "")):
+        return {
+            "success": False,
+            "status_code": 403,
+            "code": "INVALID_TENANT_UUID",
+            "error": f"Tenant '{lookup_identifier}' tidak ditemukan atau tidak memiliki tenant_id UUID yang valid.",
+        }
+
+    verified_tenant_id = str(tenant_record["id"]).strip().lower()
+    verified_tenant_slug = str(tenant_record.get("slug") or tenant_slug or verified_tenant_id).strip().lower()
+
+    if not is_whatsapp_non_waba_enabled():
+        return {
+            "success": False,
+            "status_code": 503,
+            "status": "COMING_SOON",
+            "code": "FEATURE_COMING_SOON",
+            "disconnect_reason": "FEATURE_COMING_SOON",
+            "tenant_id": verified_tenant_id,
+            "tenant_slug": verified_tenant_slug,
+            "error": "Fitur WhatsApp Connect (Non-WABA QR) masih berstatus Coming Soon dan dikunci oleh server.",
+        }
+
+    entitled, ent_code, ent_msg = validate_tenant_entitlement_for_evolution(
+        tenant_record,
+        supabase_client=sb,
+    )
+    if not entitled:
+        return {
+            "success": False,
+            "status_code": 403,
+            "code": ent_code,
+            "tenant_id": verified_tenant_id,
+            "tenant_slug": verified_tenant_slug,
+            "error": ent_msg,
+        }
+
+    instance_name = get_canonical_evolution_instance_name(verified_tenant_id)
+    existing_conn: Optional[Dict[str, Any]] = None
+    try:
+        if sb:
+            db_res = (
+                sb.table("whatsapp_connections")
+                .select("id, instance_name, status, is_connected, phone_number, qr_expires_at, connected_at")
+                .eq("tenant_id", verified_tenant_id)
+                .eq("provider", "EVOLUTION")
+                .order("created_at", desc=True)
+                .limit(1)
+                .execute()
+            )
+            if db_res.data and len(db_res.data) > 0:
+                existing_conn = db_res.data[0]
+                registered_name = existing_conn.get("instance_name")
+                if registered_name and str(registered_name).startswith("bt_"):
+                    instance_name = str(registered_name)
+    except Exception as db_err:
+        logger.debug(f"[Evolution Readonly] DB lookup note: {db_err}")
+
+    live_state = None
+    live_phone = None
+    if EVOLUTION_BASE_URL:
+        try:
+            async with httpx.AsyncClient(timeout=10.0) as client:
+                state_res = await client.get(
+                    f"{EVOLUTION_BASE_URL}/instance/connectionState/{instance_name}",
+                    headers=get_evolution_headers(),
+                )
+                if state_res.status_code == 200:
+                    data = state_res.json()
+                    live_state = str(
+                        (data.get("instance") or {}).get("state") or data.get("state") or ""
+                    ).lower()
+                    owner = (data.get("instance") or {}).get("ownerJid") or data.get("ownerJid") or ""
+                    if owner:
+                        live_phone = owner.split("@")[0] if "@" in owner else owner
+        except Exception as state_err:
+            logger.debug(f"[Evolution Readonly] connectionState note: {state_err}")
+
+    if live_state in ("open", "connected"):
+        resolved_phone = live_phone or (existing_conn or {}).get("phone_number")
+        return {
+            "success": True,
+            "status": "CONNECTED",
+            "connected": True,
+            "is_connected": True,
+            "read_only": True,
+            "provider": "EVOLUTION",
+            "mode": "DEDICATED",
+            "instance_name": instance_name,
+            "tenant_id": verified_tenant_id,
+            "tenant_slug": verified_tenant_slug,
+            "phone_number": resolved_phone,
+            "connected_phone": resolved_phone,
+            "qr_expires_at": None,
+            "base64": None,
+            "code": None,
+            "capabilities": {"qr_pairing": True, "pairing_code": True, "multi_agent": False},
+        }
+
+    db_status = str((existing_conn or {}).get("status") or "DISCONNECTED")
+    db_connected = bool((existing_conn or {}).get("is_connected")) or db_status.upper() in ("CONNECTED", "OPEN")
+    return {
+        "success": True,
+        "status": "CONNECTED" if db_connected else db_status,
+        "connected": db_connected,
+        "is_connected": db_connected,
+        "read_only": True,
+        "provider": "EVOLUTION",
+        "mode": "DEDICATED",
+        "instance_name": instance_name,
+        "tenant_id": verified_tenant_id,
+        "tenant_slug": verified_tenant_slug,
+        "phone_number": (existing_conn or {}).get("phone_number"),
+        "connected_phone": (existing_conn or {}).get("phone_number"),
+        "qr_expires_at": (existing_conn or {}).get("qr_expires_at"),
+        "base64": None,
+        "code": None,
+        "capabilities": {"qr_pairing": True, "pairing_code": True, "multi_agent": False},
+    }
 
 
 async def get_or_create_evolution_session(
@@ -282,7 +470,10 @@ async def get_or_create_evolution_session(
                     except Exception as restart_err:
                         logger.warning(f"[Evolution API] Restart note on {instance_name}: {restart_err}")
 
-            # (d) Mandatory explicit consent check BEFORE idempotent POST /instance/create
+            # (d) Mandatory explicit consent + B03 webhook config + B02 reservation-first PENDING_QR BEFORE /instance/create
+            webhook_ok, webhook_code, webhook_err, canonical_webhook_cfg = resolve_canonical_evolution_webhook_config(
+                instance_name
+            )
             if status_res.status_code in (404, 400):
                 if not has_valid_non_waba_consent(verified_tenant_id, supabase_client=sb):
                     return {
@@ -294,6 +485,36 @@ async def get_or_create_evolution_session(
                         "error": "Persetujuan eksplisit risiko WhatsApp Non-WABA QR wajib disetujui sebelum membuat instance.",
                     }
 
+                if not webhook_ok or not canonical_webhook_cfg:
+                    return {
+                        "success": False,
+                        "status_code": 503,
+                        "status": "DEGRADED",
+                        "code": webhook_code,
+                        "disconnect_reason": webhook_code,
+                        "tenant_id": verified_tenant_id,
+                        "tenant_slug": verified_tenant_slug,
+                        "error": webhook_err,
+                    }
+
+                reserved_ok, _, reserve_err = _reserve_pending_qr_before_create(
+                    sb,
+                    verified_tenant_id=verified_tenant_id,
+                    verified_tenant_slug=verified_tenant_slug,
+                    instance_name=instance_name,
+                )
+                if not reserved_ok:
+                    return {
+                        "success": False,
+                        "status_code": 503,
+                        "status": "DEGRADED",
+                        "code": "RESERVATION_FAILED",
+                        "disconnect_reason": "RESERVATION_FAILED",
+                        "tenant_id": verified_tenant_id,
+                        "tenant_slug": verified_tenant_slug,
+                        "error": f"Gagal mencadangkan PENDING_QR di database sebelum /instance/create: {reserve_err}",
+                    }
+
                 create_payload = {
                     "instanceName": instance_name,
                     "qrcode": True,
@@ -301,38 +522,33 @@ async def get_or_create_evolution_session(
                     "clientName": "BoonTrack Engine",
                     "browser": ["BoonTrack Engine", "Chrome", "1.0.0"],
                     "browserName": "BoonTrack Engine",
+                    "webhook": canonical_webhook_cfg,
                 }
-                await client.post(
+                create_res = await client.post(
                     f"{EVOLUTION_BASE_URL}/instance/create",
                     headers=headers,
                     json=create_payload,
                 )
+                if getattr(create_res, "status_code", 201) not in (200, 201, 409):
+                    return {
+                        "success": False,
+                        "status_code": 502,
+                        "status": "DEGRADED",
+                        "code": "INSTANCE_CREATE_FAILED",
+                        "disconnect_reason": "INSTANCE_CREATE_FAILED",
+                        "tenant_id": verified_tenant_id,
+                        "tenant_slug": verified_tenant_slug,
+                        "error": f"Evolution /instance/create gagal ({getattr(create_res, 'status_code', 'unknown')}).",
+                    }
                 await asyncio.sleep(1.0)
 
-            # Configure webhook pointing strictly to Inbox Single Ingress with EV_WEBHOOK_SECRET header
-            inbox_webhook_base = (
-                os.getenv("BOONTRACK_INBOX_PUBLIC_URL")
-                or os.getenv("INBOX_WEBHOOK_URL")
-                or os.getenv("BACKEND_WEBHOOK_URL")
-                or os.getenv("FASTAPI_BASE_URL")
-                or ""
-            ).rstrip("/")
-            webhook_secret = (os.getenv("EVOLUTION_WEBHOOK_SECRET") or "").strip()
-            if inbox_webhook_base:
-                webhook_cfg: Dict[str, Any] = {
-                    "enabled": True,
-                    "url": f"{inbox_webhook_base}/api/v1/whatsapp/webhook/evolution/{instance_name}",
-                    "byEvents": False,
-                    "base64": True,
-                    "events": ["MESSAGES_UPSERT", "CONNECTION_UPDATE", "QRCODE_UPDATED"],
-                }
-                if webhook_secret:
-                    webhook_cfg["headers"] = {"x-evolution-webhook-secret": webhook_secret}
+            # Configure webhook pointing strictly to Inbox Single Ingress with dedicated EVOLUTION_WEBHOOK_SECRET
+            if webhook_ok and canonical_webhook_cfg:
                 try:
                     await client.post(
                         f"{EVOLUTION_BASE_URL}/webhook/set/{instance_name}",
                         headers=headers,
-                        json={"webhook": webhook_cfg},
+                        json={"webhook": canonical_webhook_cfg},
                     )
                 except Exception as hook_err:
                     logger.debug(f"[Evolution Webhook Setup Note] {hook_err}")
@@ -521,6 +737,27 @@ async def request_evolution_pairing_code(
                         "code": "CONSENT_REQUIRED",
                         "error": "Persetujuan eksplisit risiko WhatsApp Non-WABA QR wajib disetujui terlebih dahulu.",
                     }
+                wh_ok, wh_code, wh_err, wh_cfg = resolve_canonical_evolution_webhook_config(instance_name)
+                if not wh_ok or not wh_cfg:
+                    return {
+                        "success": False,
+                        "status_code": 503,
+                        "code": wh_code,
+                        "error": wh_err,
+                    }
+                res_ok, _, res_err = _reserve_pending_qr_before_create(
+                    sb,
+                    verified_tenant_id=verified_tenant_id,
+                    verified_tenant_slug=clean_tenant,
+                    instance_name=instance_name,
+                )
+                if not res_ok:
+                    return {
+                        "success": False,
+                        "status_code": 503,
+                        "code": "RESERVATION_FAILED",
+                        "error": f"Gagal mencadangkan PENDING_QR sebelum /instance/create: {res_err}",
+                    }
                 create_payload = {
                     "instanceName": instance_name,
                     "number": clean_phone,
@@ -529,6 +766,7 @@ async def request_evolution_pairing_code(
                     "clientName": "BoonTrack Engine",
                     "browser": ["BoonTrack Engine", "Chrome", "1.0.0"],
                     "browserName": "BoonTrack Engine",
+                    "webhook": wh_cfg,
                 }
                 create_res = await client.post(
                     f"{EVOLUTION_BASE_URL}/instance/create",

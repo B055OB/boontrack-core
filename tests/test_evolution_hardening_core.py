@@ -240,6 +240,8 @@ async def test_lazy_create_requires_consent_and_uses_canonical_name_and_opaque_r
     monkeypatch.setenv("WHATSAPP_NON_WABA_ENABLED", "true")
     monkeypatch.setenv("EVOLUTION_API_URL", "https://staging-evo.boontrack.test")
     monkeypatch.setenv("EVOLUTION_API_KEY", "raw-secret-never-store")
+    monkeypatch.setenv("EVOLUTION_WEBHOOK_SECRET", "dedicated-webhook-secret-xyz")
+    monkeypatch.setenv("BOONTRACK_INBOX_PUBLIC_URL", "https://inbox.boontrack.test")
 
     # Without consent -> rejected 403 CONSENT_REQUIRED, 0 POST /instance/create calls
     sb_no_consent = _make_fake_supabase_for_connect(has_consent=False)
@@ -530,3 +532,277 @@ async def test_cas_cleanup_worker_expires_pending_qr_and_never_deletes_connected
     assert rows[raced_id]["status"] == "CONNECTED"
     assert rows[raced_id]["is_connected"] is True
     assert all(f"bt_{TENANT_B_UUID}" not in u and "bt_3333" not in u for u in deleted_instances)
+@pytest.mark.asyncio
+async def test_b02_reservation_first_before_instance_create(monkeypatch):
+    # B02: Core MUST persist PENDING_QR to DB strictly BEFORE POST /instance/create and fail closed if DB write fails.
+    from app.services.whatsapp.evolution import get_or_create_evolution_session
+
+    monkeypatch.setenv("WHATSAPP_NON_WABA_ENABLED", "true")
+    monkeypatch.setenv("EVOLUTION_API_URL", "https://staging-evo.boontrack.test")
+    monkeypatch.setenv("EVOLUTION_API_KEY", "raw-evo-api-key")
+    monkeypatch.setenv("EVOLUTION_WEBHOOK_SECRET", "dedicated-webhook-secret-b02")
+    monkeypatch.setenv("BOONTRACK_INBOX_PUBLIC_URL", "https://inbox.boontrack.test")
+
+    timeline = []
+    sb = _make_fake_supabase_for_connect(has_consent=True)
+    orig_table = sb.table.side_effect
+
+    def tracked_table(name):
+        qb = orig_table(name)
+        orig_exec = qb.execute
+
+        def wrapped_exec():
+            if qb._op == "upsert" and name == "whatsapp_connections":
+                timeline.append(f"db:upsert:{qb._payload.get('status')}")
+            return orig_exec()
+
+        qb.execute = wrapped_exec
+        return qb
+
+    sb.table.side_effect = tracked_table
+
+    class TrackingClient:
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *args):
+            pass
+
+        async def get(self, url, **_kwargs):
+            if "/instance/connectionState/" in url:
+                return SimpleNamespace(status_code=404, json=lambda: {})
+            if "/instance/connect/" in url:
+                timeline.append("http:connect")
+                return SimpleNamespace(status_code=200, json=lambda: {"base64": "ZmFrZV9xcg==", "code": "2@qr"})
+            return SimpleNamespace(status_code=404, json=lambda: {})
+
+        async def post(self, url, **kwargs):
+            if "/instance/create" in url:
+                timeline.append("http:create")
+                assert kwargs["json"]["webhook"]["headers"]["x-evolution-webhook-secret"] == "dedicated-webhook-secret-b02"
+            return SimpleNamespace(status_code=201, json=lambda: {})
+
+    with patch("app.services.whatsapp_service.get_supabase", return_value=sb), patch(
+        "httpx.AsyncClient", lambda *a, **k: TrackingClient()
+    ):
+        res = await get_or_create_evolution_session("toko-a", tenant_id=TENANT_A_UUID)
+        assert res["success"] is True
+
+    assert "db:upsert:PENDING_QR" in timeline
+    assert "http:create" in timeline
+    assert timeline.index("db:upsert:PENDING_QR") < timeline.index("http:create")
+
+    create_hits = []
+
+    class FailingSb:
+        def table(self, name):
+            qb = _make_fake_supabase_for_connect(has_consent=True).table(name)
+            orig_exec = qb.execute
+
+            def fail_on_upsert():
+                if qb._op == "upsert" and name == "whatsapp_connections":
+                    raise RuntimeError("db write failed")
+                return orig_exec()
+
+            qb.execute = fail_on_upsert
+            return qb
+
+    class CountingClient(TrackingClient):
+        async def post(self, url, **kwargs):
+            if "/instance/create" in url:
+                create_hits.append(url)
+            return SimpleNamespace(status_code=201, json=lambda: {})
+
+    with patch("app.services.whatsapp_service.get_supabase", return_value=FailingSb()), patch(
+        "httpx.AsyncClient", lambda *a, **k: CountingClient()
+    ):
+        res_fail = await get_or_create_evolution_session("toko-a", tenant_id=TENANT_A_UUID)
+        assert res_fail["success"] is False
+        assert res_fail["status_code"] == 503
+        assert res_fail["code"] == "RESERVATION_FAILED"
+        assert len(create_hits) == 0
+
+
+@pytest.mark.asyncio
+async def test_b03_webhook_config_fail_closed_before_instance_create(monkeypatch):
+    # B03: Missing callback URL or EVOLUTION_WEBHOOK_SECRET must fail closed BEFORE /instance/create.
+    from app.services.whatsapp.evolution import get_or_create_evolution_session
+
+    monkeypatch.setenv("WHATSAPP_NON_WABA_ENABLED", "true")
+    monkeypatch.setenv("EVOLUTION_API_URL", "https://staging-evo.boontrack.test")
+    monkeypatch.setenv("EVOLUTION_API_KEY", "evo-api-key-only")
+    monkeypatch.delenv("EVOLUTION_WEBHOOK_SECRET", raising=False)
+    monkeypatch.setenv("BOONTRACK_INBOX_PUBLIC_URL", "https://inbox.boontrack.test")
+
+    create_calls = []
+
+    class NoCreateClient:
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *args):
+            pass
+
+        async def get(self, url, **_kwargs):
+            return SimpleNamespace(status_code=404, json=lambda: {})
+
+        async def post(self, url, **kwargs):
+            create_calls.append(url)
+            return SimpleNamespace(status_code=201, json=lambda: {})
+
+    sb = _make_fake_supabase_for_connect(has_consent=True)
+    with patch("app.services.whatsapp_service.get_supabase", return_value=sb), patch(
+        "httpx.AsyncClient", lambda *a, **k: NoCreateClient()
+    ):
+        r_no_secret = await get_or_create_evolution_session("toko-a", tenant_id=TENANT_A_UUID)
+        assert r_no_secret["success"] is False
+        assert r_no_secret["status_code"] == 503
+        assert r_no_secret["code"] == "WEBHOOK_SECRET_UNCONFIGURED"
+        assert len(create_calls) == 0
+
+    monkeypatch.setenv("EVOLUTION_WEBHOOK_SECRET", "dedicated-webhook-secret-b03")
+    monkeypatch.delenv("BOONTRACK_INBOX_PUBLIC_URL", raising=False)
+    monkeypatch.delenv("INBOX_WEBHOOK_URL", raising=False)
+    monkeypatch.delenv("NEXT_PUBLIC_APP_URL", raising=False)
+    monkeypatch.delenv("APP_URL", raising=False)
+    with patch("app.services.whatsapp_service.get_supabase", return_value=sb), patch(
+        "httpx.AsyncClient", lambda *a, **k: NoCreateClient()
+    ):
+        r_no_url = await get_or_create_evolution_session("toko-a", tenant_id=TENANT_A_UUID)
+        assert r_no_url["success"] is False
+        assert r_no_url["status_code"] == 503
+        assert r_no_url["code"] == "WEBHOOK_CALLBACK_URL_UNCONFIGURED"
+        assert len(create_calls) == 0
+
+
+@pytest.mark.asyncio
+async def test_b04_cleanup_worker_aborts_before_remote_delete_on_live_open_or_lost_fence():
+    # B04: Anti-TOCTOU fencing aborts BEFORE remote DELETE if provider reports open OR DB pre-delete CAS fails.
+    now = datetime(2026, 12, 11, 10, 0, 0, tzinfo=timezone.utc)
+    live_open_id = "dddddddd-dddd-4ddd-8ddd-dddddddddddd"
+    rows = {
+        live_open_id: {
+            "id": live_open_id,
+            "tenant_id": TENANT_A_UUID,
+            "tenant_slug": "toko-a",
+            "instance_name": f"bt_{TENANT_A_UUID}",
+            "provider": "EVOLUTION",
+            "status": "PENDING_QR",
+            "is_connected": False,
+            "connected_at": None,
+            "qr_expires_at": (now - timedelta(minutes=2)).isoformat(),
+            "cleanup_lease_until": None,
+            "cleanup_lease_owner": None,
+        }
+    }
+
+    class MinimalTable:
+        def __init__(self):
+            self._op = "select"
+            self._eqs = {}
+            self._payload = None
+
+        def select(self, *_a):
+            self._op = "select"
+            return self
+
+        def update(self, payload):
+            self._op = "update"
+            self._payload = dict(payload)
+            return self
+
+        def eq(self, col, val):
+            self._eqs[col] = val
+            return self
+
+        def is_(self, *_a):
+            return self
+
+        def lte(self, *_a):
+            return self
+
+        def limit(self, *_a):
+            return self
+
+        def execute(self):
+            matched = [r for r in rows.values() if all(r.get(k) == v for k, v in self._eqs.items())]
+            if self._op == "select":
+                return SimpleNamespace(data=[dict(r) for r in matched])
+            out = []
+            for r in matched:
+                r.update(self._payload)
+                out.append(dict(r))
+            return SimpleNamespace(data=out)
+
+    class FakeSb:
+        def rpc(self, *_a, **_k):
+            raise RuntimeError("use python cas")
+
+        def table(self, _n):
+            return MinimalTable()
+
+    deleted = []
+
+    class LiveOpenHttp:
+        async def get(self, url, headers=None):
+            return SimpleNamespace(status_code=200, json=lambda: {"instance": {"state": "open"}})
+
+        async def delete(self, url, headers=None):
+            deleted.append(url)
+            return SimpleNamespace(status_code=200)
+
+    summary = await run_pending_qr_cleanup_cycle(
+        supabase_client=FakeSb(),
+        evolution_base_url="https://staging-evo.boontrack.test",
+        evolution_api_key="evo-key",
+        now_dt=now,
+        lease_owner="worker-b04",
+        http_client=LiveOpenHttp(),
+    )
+    assert summary["claimed"] == 1
+    assert summary["cleaned"] == 0
+    assert summary["aborted_cas"] == 1
+    assert len(deleted) == 0
+
+
+def test_b06_core_get_status_and_connect_are_strictly_readonly(monkeypatch):
+    # B06: GET /config/status and GET /sessions/{slug}/connect NEVER mutate DB or call get_or_create_evolution_session.
+    monkeypatch.setenv("WHATSAPP_NON_WABA_ENABLED", "true")
+    monkeypatch.setenv("INTERNAL_API_SECRET", "internal-test-secret-minimum-32-chars")
+    headers = {"x-internal-secret": "internal-test-secret-minimum-32-chars"}
+
+    with patch(
+        "app.services.whatsapp.evolution_security.resolve_canonical_tenant_record",
+        return_value={"id": TENANT_A_UUID, "slug": "toko-a", "tier": "PRO_SCALE", "status": "active", "metadata": {}},
+    ), patch(
+        "app.routes.whatsapp_control.get_or_create_evolution_session",
+        side_effect=AssertionError("GET /status MUST NOT call get_or_create_evolution_session"),
+    ), patch(
+        "app.routes.whatsapp_control.get_evolution_session_status_readonly",
+        new_callable=AsyncMock,
+        return_value={"success": True, "status": "DISCONNECTED", "read_only": True},
+    ):
+        r_status = client.get("/api/v1/whatsapp/config/status?tenant=toko-a", headers=headers)
+        assert r_status.status_code == 200
+        assert r_status.json()["status"] == "DISCONNECTED"
+
+        r_status_mut = client.get("/api/v1/whatsapp/config/status?tenant=toko-a&force=true", headers=headers)
+        assert r_status_mut.status_code == 405
+
+    with patch(
+        "app.services.whatsapp.evolution_security.resolve_canonical_tenant_record",
+        return_value={"id": TENANT_A_UUID, "slug": "toko-a", "tier": "PRO_SCALE", "status": "active", "metadata": {}},
+    ), patch(
+        "app.routes.whatsapp_gateway_routes.execute_connect_growth_session",
+        side_effect=AssertionError("GET /connect MUST NOT invoke execute_connect_growth_session"),
+    ), patch(
+        "app.routes.whatsapp_gateway_routes.get_evolution_session_status_readonly",
+        new_callable=AsyncMock,
+        return_value={"success": True, "status": "DISCONNECTED", "read_only": True, "tenant_slug": "toko-a"},
+    ):
+        r_get = client.get("/api/v1/whatsapp/sessions/toko-a/connect", headers=headers)
+        assert r_get.status_code == 200
+        assert r_get.json()["read_only"] is True
+
+        r_get_action = client.get("/api/v1/whatsapp/sessions/toko-a/connect?action=reconnect", headers=headers)
+        assert r_get_action.status_code == 405

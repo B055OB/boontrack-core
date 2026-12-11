@@ -34,6 +34,7 @@ from app.services.whatsapp_service import (
     get_base64_from_media_message,
     get_supabase,
 )
+from app.services.whatsapp.evolution import get_evolution_session_status_readonly
 from app.services.whatsapp.evolution_security import (
     get_canonical_evolution_instance_name,
     is_valid_tenant_uuid,
@@ -259,19 +260,34 @@ async def connect_growth_session(
         raise HTTPException(status_code=400, detail="tenant_slug is required")
 
     force = False
+    mutating_action = False
     if request:
         qp = request.query_params
-        force = qp.get("force", "").lower() in ("1", "true") or qp.get("force_refresh", "").lower() in ("1", "true")
+        force = (
+            qp.get("force", "").lower() in ("1", "true")
+            or qp.get("force_refresh", "").lower() in ("1", "true")
+            or qp.get("reload", "").lower() in ("1", "true")
+        )
+        mutating_action = qp.get("action", "").strip().lower() in (
+            "reload",
+            "logout",
+            "disconnect",
+            "connect",
+            "create",
+            "reconnect",
+            "reset",
+            "delete",
+        )
     if isinstance(body, dict) and not force:
         force = bool(body.get("force") or body.get("force_refresh"))
 
-    if request.method.upper() == "GET" and force:
+    if request.method.upper() == "GET" and (force or mutating_action):
         return JSONResponse(
             status_code=status.HTTP_405_METHOD_NOT_ALLOWED,
             content={
                 "success": False,
                 "code": "METHOD_NOT_ALLOWED",
-                "error": "Operasi force/reload dilarang via GET. Gunakan POST atau DELETE.",
+                "error": "Operasi mutasi (force/reload/action) dilarang via GET. Gunakan POST atau DELETE.",
             },
         )
 
@@ -297,6 +313,17 @@ async def connect_growth_session(
                 "error": "Fitur WhatsApp Connect (Non-WABA QR) masih berstatus Coming Soon.",
             },
         )
+
+    # B06: GET is strictly read-only -- NEVER create/restart instances or mutate DB on GET.
+    if request.method.upper() == "GET":
+        ro_data = await get_evolution_session_status_readonly(
+            tenant_slug=verified_slug,
+            tenant_id=verified_tenant_uuid,
+        )
+        ro_status = int(ro_data.get("status_code") or (200 if ro_data.get("success") else 502))
+        if ro_status == status.HTTP_200_OK:
+            return ro_data
+        return JSONResponse(status_code=ro_status, content=ro_data)
 
     status_code, response_data = await execute_connect_growth_session(
         verified_slug,
@@ -688,12 +715,23 @@ async def aiohttp_connect_growth_session_handler(request):
         force = (
             request.query.get("force", "").lower() in ("1", "true")
             or request.query.get("force_refresh", "").lower() in ("1", "true")
+            or request.query.get("reload", "").lower() in ("1", "true")
             or (bool(body.get("force") or body.get("force_refresh")) if isinstance(body, dict) else False)
         )
+        mutating_action = request.query.get("action", "").strip().lower() in (
+            "reload",
+            "logout",
+            "disconnect",
+            "connect",
+            "create",
+            "reconnect",
+            "reset",
+            "delete",
+        )
 
-        if request.method.upper() == "GET" and force:
+        if request.method.upper() == "GET" and (force or mutating_action):
             return web.json_response(
-                {"success": False, "code": "METHOD_NOT_ALLOWED", "error": "Operasi force/reload dilarang via GET."},
+                {"success": False, "code": "METHOD_NOT_ALLOWED", "error": "Operasi mutasi (force/reload/action) dilarang via GET."},
                 status=405,
             )
 
@@ -713,6 +751,14 @@ async def aiohttp_connect_growth_session_handler(request):
 
         verified_uuid = str(tenant_record["id"]).strip().lower()
         verified_slug = str(tenant_record.get("slug") or tenant_slug).strip().lower()
+        if request.method.upper() == "GET":
+            ro_data = await get_evolution_session_status_readonly(
+                tenant_slug=verified_slug,
+                tenant_id=verified_uuid,
+            )
+            ro_status = int(ro_data.get("status_code") or (200 if ro_data.get("success") else 502))
+            return web.json_response(ro_data, status=ro_status)
+
         status_code, data = await execute_connect_growth_session(
             verified_slug,
             force_refresh=force,

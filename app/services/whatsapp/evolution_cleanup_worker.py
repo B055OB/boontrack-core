@@ -208,7 +208,91 @@ async def run_pending_qr_cleanup_cycle(
             errors += 1
             continue
 
-        # Phase 3: Delete orphaned Evolution instance ONLY if URL & key available
+        # Phase 2.5 (B04 Anti-TOCTOU Fence A): Check live provider connectionState BEFORE remote DELETE
+        if evo_url and evo_key and instance_name:
+            try:
+                state_res = None
+                if http_client is not None:
+                    if hasattr(http_client, "get"):
+                        state_res = await http_client.get(
+                            f"{evo_url}/instance/connectionState/{instance_name}",
+                            headers={"apikey": evo_key},
+                        )
+                else:
+                    async with httpx.AsyncClient(timeout=8.0) as client:
+                        state_res = await client.get(
+                            f"{evo_url}/instance/connectionState/{instance_name}",
+                            headers={"apikey": evo_key},
+                        )
+                if state_res is not None and getattr(state_res, "status_code", 0) == 200:
+                    state_data = state_res.json() if hasattr(state_res, "json") else {}
+                    live_state = str(
+                        (state_data.get("instance") or {}).get("state")
+                        or state_data.get("state")
+                        or state_data.get("connectionStatus")
+                        or ""
+                    ).strip().lower()
+                    if live_state in ("open", "connected"):
+                        logger.info(
+                            f"[EVO CLEANUP B04 LIVE FENCE ABORT] Provider reports '{instance_name}' is '{live_state}'. Refusing remote DELETE."
+                        )
+                        aborted_cas += 1
+                        continue
+            except Exception as live_err:
+                logger.warning(f"[EVO CLEANUP B04] Live state fence check failed for '{instance_name}': {live_err}")
+                errors += 1
+                continue
+
+        # Phase 3 (B04 Anti-TOCTOU Fence B): Atomic DB CAS transition (PENDING_QR -> EXPIRED)
+        # strictly BEFORE issuing destructive remote DELETE so concurrent connect/webhook flips abort safely.
+        fenced = False
+        if used_rpc:
+            try:
+                fin_res = sb.rpc(
+                    "fn_finalize_expired_pending_qr_cleanup",
+                    {
+                        "p_connection_id": row_id,
+                        "p_lease_owner": owner,
+                        "p_next_status": "EXPIRED",
+                    },
+                ).execute()
+                fenced = bool(getattr(fin_res, "data", False))
+            except Exception as rpc_fin_err:
+                logger.warning(f"[EVO CLEANUP B04] Pre-delete RPC fence failed for '{instance_name}': {rpc_fin_err}")
+                fenced = False
+        else:
+            try:
+                fence_res = (
+                    sb.table("whatsapp_connections")
+                    .update(
+                        {
+                            "status": "EXPIRED",
+                            "is_connected": False,
+                            "updated_at": datetime.now(timezone.utc).isoformat(),
+                        }
+                    )
+                    .eq("id", row_id)
+                    .eq("cleanup_lease_owner", owner)
+                    .eq("status", "PENDING_QR")
+                    .eq("is_connected", False)
+                    .is_("connected_at", "null")
+                    .lte("qr_expires_at", now_iso)
+                    .execute()
+                )
+                fence_data = list(getattr(fence_res, "data", None) or [])
+                fenced = len(fence_data) == 1
+            except Exception as fence_err:
+                logger.warning(f"[EVO CLEANUP B04] Pre-delete CAS fence failed for '{instance_name}': {fence_err}")
+                fenced = False
+
+        if not fenced:
+            logger.info(
+                f"[EVO CLEANUP B04 CAS FENCE ABORT] Pre-delete DB fence lost for '{instance_name}'. Skipping remote DELETE."
+            )
+            aborted_cas += 1
+            continue
+
+        # Phase 4: Remote Evolution DELETE executes ONLY AFTER live state fence + atomic DB CAS fence succeed
         if evo_url and evo_key and instance_name:
             try:
                 if http_client is not None:
@@ -233,29 +317,13 @@ async def run_pending_qr_cleanup_cycle(
                 errors += 1
                 continue
 
-        # Phase 4: Atomic Compare-and-Set finalization (CONNECTED instances can never be modified)
-        finalized = False
-        if used_rpc:
+        # Phase 5: Release cleanup lease on already-fenced EXPIRED row
+        if not used_rpc:
             try:
-                fin_res = sb.rpc(
-                    "fn_finalize_expired_pending_qr_cleanup",
-                    {
-                        "p_connection_id": row_id,
-                        "p_lease_owner": owner,
-                        "p_next_status": "EXPIRED",
-                    },
-                ).execute()
-                finalized = bool(getattr(fin_res, "data", False))
-            except Exception:
-                finalized = False
-        else:
-            try:
-                upd_res = (
+                (
                     sb.table("whatsapp_connections")
                     .update(
                         {
-                            "status": "EXPIRED",
-                            "is_connected": False,
                             "cleanup_lease_until": None,
                             "cleanup_lease_owner": None,
                             "updated_at": datetime.now(timezone.utc).isoformat(),
@@ -263,21 +331,13 @@ async def run_pending_qr_cleanup_cycle(
                     )
                     .eq("id", row_id)
                     .eq("cleanup_lease_owner", owner)
-                    .eq("status", "PENDING_QR")
-                    .eq("is_connected", False)
-                    .is_("connected_at", "null")
+                    .eq("status", "EXPIRED")
                     .execute()
                 )
-                upd_data = list(getattr(upd_res, "data", None) or [])
-                finalized = len(upd_data) == 1
-            except Exception as fin_err:
-                logger.warning(f"[EVO CLEANUP] Finalize CAS failed for '{instance_name}': {fin_err}")
-                finalized = False
+            except Exception as rel_err:
+                logger.debug(f"[EVO CLEANUP] Post-delete lease release note for '{instance_name}': {rel_err}")
 
-        if finalized:
-            cleaned += 1
-        else:
-            aborted_cas += 1
+        cleaned += 1
 
     return {
         "claimed": len(claimed_rows),

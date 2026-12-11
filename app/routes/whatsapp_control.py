@@ -5,6 +5,7 @@ from aiohttp import web
 from fastapi import APIRouter, Depends, HTTPException, Request, status
 from pydantic import BaseModel
 from app.services.whatsapp_service import get_or_create_evolution_session
+from app.services.whatsapp.evolution import get_evolution_session_status_readonly
 from app.services.whatsapp.evolution_security import (
     is_whatsapp_non_waba_enabled,
     verify_internal_or_hmac_caller,
@@ -71,15 +72,34 @@ async def get_authenticated_tenant_context(request: Request) -> dict:
 # =====================================================================
 # FastAPI Endpoints
 # =====================================================================
+_MUTATING_GET_ACTIONS = {"reload", "logout", "disconnect", "connect", "create", "reconnect", "reset", "delete"}
+
+
+def _has_mutating_query_params(query_params: Any) -> bool:
+    action = str(query_params.get("action") or "").strip().lower()
+    if action in _MUTATING_GET_ACTIONS:
+        return True
+    for flag_key in ("force", "force_refresh", "reload"):
+        if str(query_params.get(flag_key) or "").strip().lower() in ("1", "true"):
+            return True
+    return False
+
+
 @router.get("/status", response_model=GatewayStatusResponse)
 async def get_tenant_whatsapp_status(
-    auth_context: dict = Depends(get_authenticated_tenant_context)
+    request: Request,
+    auth_context: dict = Depends(get_authenticated_tenant_context),
 ):
+    if _has_mutating_query_params(request.query_params):
+        raise HTTPException(
+            status_code=status.HTTP_405_METHOD_NOT_ALLOWED,
+            detail={"code": "METHOD_NOT_ALLOWED", "error": "Operasi mutasi dilarang melalui GET. Gunakan POST."},
+        )
     tenant_id = auth_context["tenant_id"]
     plan_tier = auth_context.get("plan_tier", "PRO_SCALE")
 
     try:
-        session_data = await get_or_create_evolution_session(tenant_id=tenant_id)
+        session_data = await get_evolution_session_status_readonly(tenant_id=tenant_id)
         return {
             "success": True,
             "plan_tier": plan_tier,
@@ -130,6 +150,11 @@ async def trigger_whatsapp_reconnect(
 # aiohttp Handlers & Registration (Runner Aktif Server Railway)
 # =====================================================================
 async def aiohttp_get_whatsapp_status(request: web.Request):
+    if _has_mutating_query_params(request.query):
+        return web.json_response(
+            {"success": False, "code": "METHOD_NOT_ALLOWED", "error": "Operasi mutasi dilarang melalui GET. Gunakan POST."},
+            status=405,
+        )
     target_tenant = (
         request.query.get("tenant")
         or request.query.get("tenant_slug")
@@ -152,7 +177,7 @@ async def aiohttp_get_whatsapp_status(request: web.Request):
     plan_tier = str(tenant_record.get("tier") or "PRO_SCALE")
 
     try:
-        session_data = await get_or_create_evolution_session(tenant_id=tenant_id)
+        session_data = await get_evolution_session_status_readonly(tenant_id=tenant_id)
         if not session_data.get("success") and session_data.get("status_code"):
             return web.json_response(session_data, status=int(session_data["status_code"]))
         return web.json_response({

@@ -225,10 +225,25 @@ async def test_canonical_and_alias_routes(monkeypatch):
         res_get_force = client.get("/api/v1/whatsapp/sessions/alias_tenant/connect?force=true", headers=auth_headers)
         assert res_get_force.status_code == 405
 
-        # Canonical GET (no force)
-        res_canon_get = client.get("/api/v1/whatsapp/sessions/alias_tenant/connect", headers=auth_headers)
-        assert res_canon_get.status_code == 200
-        assert res_canon_get.json()["tenant_slug"] == "alias_tenant"
+        # Canonical GET (no force) -> strictly read-only, NEVER calls get_or_create_evolution_session
+        with patch(
+            "app.routes.whatsapp_gateway_routes.get_evolution_session_status_readonly",
+            new_callable=AsyncMock,
+            return_value={
+                "success": True,
+                "status": "DISCONNECTED",
+                "read_only": True,
+                "tenant_slug": "alias_tenant",
+                "tenant_id": alias_uuid,
+                "instance_name": f"bt_{alias_uuid}",
+            },
+        ) as mock_ro:
+            res_canon_get = client.get("/api/v1/whatsapp/sessions/alias_tenant/connect", headers=auth_headers)
+            assert res_canon_get.status_code == 200
+            assert res_canon_get.json()["tenant_slug"] == "alias_tenant"
+            assert res_canon_get.json()["read_only"] is True
+            assert mock_ro.call_count == 1
+            assert mock_evo.call_count == 0
 
         # Canonical POST
         res_canon_post = client.post("/api/v1/whatsapp/sessions/alias_tenant/connect?force=true", headers=auth_headers)
@@ -278,13 +293,13 @@ async def test_in_flight_lock_and_idempotency_cache(monkeypatch):
 
         auth_headers = {"x-internal-secret": _TEST_INTERNAL_SECRET}
 
-        # Request 1 (miss cache)
-        res1 = client.get("/api/v1/whatsapp/sessions/idemp_tenant/connect", headers=auth_headers)
+        # Request 1 (POST miss cache)
+        res1 = client.post("/api/v1/whatsapp/sessions/idemp_tenant/connect", headers=auth_headers)
         assert res1.status_code == 200
         assert res1.json()["base64"] == "cached_qr_1"
 
-        # Request 2 (hit cache < 15s)
-        res2 = client.get("/api/v1/whatsapp/sessions/idemp_tenant/connect", headers=auth_headers)
+        # Request 2 (POST hit cache < 15s)
+        res2 = client.post("/api/v1/whatsapp/sessions/idemp_tenant/connect", headers=auth_headers)
         assert res2.status_code == 200
         assert res2.json()["base64"] == "cached_qr_1"
 
