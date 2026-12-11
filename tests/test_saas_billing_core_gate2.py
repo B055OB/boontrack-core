@@ -986,3 +986,177 @@ def test_g2_01_and_g2_05_route_locks_unique_code_zero_and_enforces_idempotency(m
         assert b2["idempotent_replay"] is True
         assert b2["invoice_id"] == b1["invoice_id"]
         assert len(xendit_posts) == 1
+
+
+@pytest.mark.asyncio
+async def test_p1_b_fast_webhook_settled_before_create_update_cannot_downgrade_to_pending(monkeypatch):
+    monkeypatch.setenv("SAAS_BILLING_STAGE3_HOLD", "false")
+    db = FakeSupabaseDB()
+    _seed_tenant(db)
+
+    async def fast_webhook_post(url, headers, payload):
+        inv_row = db.tables["saas_billing_invoices"][0]
+        inv_row["xendit_invoice_id"] = "xnd_inv_fast_race_001"
+        settle_out = db.simulate_settle_rpc({
+            "p_provider_event_id": "evt-fast-race-001",
+            "p_invoice_lookup_id": payload["external_id"],
+            "p_xendit_invoice_id": "xnd_inv_fast_race_001",
+            "p_event_status": "PAID",
+            "p_paid_amount": 99000,
+        })
+        assert settle_out["outcome"] == "SETTLED_AND_ACTIVATED"
+        assert inv_row["status"] == "SETTLED"
+        return 200, {
+            "id": "xnd_inv_fast_race_001",
+            "external_id": payload["external_id"],
+            "invoice_url": "https://checkout.xendit.co/web/fastrace001",
+            "available_qr_codes": [{"qr_code_type": "QRIS", "qr_string": "000201RACE001"}],
+        }
+
+    res = await create_saas_billing_invoice(
+        tenant_id=TENANT_UUID,
+        tenant_slug="shabu-ajhi",
+        plan_tier="STARTER",
+        idempotency_key="idem-race-settled-001",
+        xendit_api_key="xnd_dev_secret_key",
+        supabase=db,
+        http_post=fast_webhook_post,
+    )
+    assert db.tables["saas_billing_invoices"][0]["status"] == "SETTLED"
+    assert res["success"] is True
+    assert res["status_code"] == 200
+    assert res["status"] == "SETTLED"
+    assert db.activation_count == 1
+
+
+@pytest.mark.asyncio
+async def test_p1_b_timeout_and_5xx_after_concurrent_settlement_cannot_downgrade_settled(monkeypatch):
+    monkeypatch.setenv("SAAS_BILLING_STAGE3_HOLD", "false")
+    db = FakeSupabaseDB()
+    _seed_tenant(db)
+
+    async def timeout_after_settlement_post(url, headers, payload):
+        inv_row = [r for r in db.tables["saas_billing_invoices"] if r["xendit_external_id"] == payload["external_id"]][0]
+        inv_row["xendit_invoice_id"] = "xnd_inv_timeout_settled_001"
+        db.simulate_settle_rpc({
+            "p_provider_event_id": "evt-timeout-settled-001",
+            "p_invoice_lookup_id": payload["external_id"],
+            "p_xendit_invoice_id": "xnd_inv_timeout_settled_001",
+            "p_event_status": "PAID",
+            "p_paid_amount": 99000,
+        })
+        raise TimeoutError("Connection reset after Xendit already processed invoice")
+
+    res_timeout = await create_saas_billing_invoice(
+        tenant_id=TENANT_UUID,
+        tenant_slug="shabu-ajhi",
+        plan_tier="STARTER",
+        idempotency_key="idem-race-timeout-settled-001",
+        xendit_api_key="xnd_dev_secret_key",
+        supabase=db,
+        http_post=timeout_after_settlement_post,
+    )
+    inv1 = [r for r in db.tables["saas_billing_invoices"] if r["idempotency_key"] == "idem-race-timeout-settled-001"][0]
+    assert inv1["status"] == "SETTLED"
+    assert res_timeout["success"] is True
+    assert res_timeout["status"] == "SETTLED"
+
+    async def http_500_after_settlement_post(url, headers, payload):
+        inv_row = [r for r in db.tables["saas_billing_invoices"] if r["xendit_external_id"] == payload["external_id"]][0]
+        inv_row["xendit_invoice_id"] = "xnd_inv_500_settled_002"
+        db.simulate_settle_rpc({
+            "p_provider_event_id": "evt-500-settled-002",
+            "p_invoice_lookup_id": payload["external_id"],
+            "p_xendit_invoice_id": "xnd_inv_500_settled_002",
+            "p_event_status": "PAID",
+            "p_paid_amount": 99000,
+        })
+        return 502, {"error_code": "BAD_GATEWAY", "message": "Proxy timeout"}
+
+    res_500 = await create_saas_billing_invoice(
+        tenant_id=TENANT_UUID,
+        tenant_slug="shabu-ajhi",
+        plan_tier="STARTER",
+        idempotency_key="idem-race-500-settled-002",
+        xendit_api_key="xnd_dev_secret_key",
+        supabase=db,
+        http_post=http_500_after_settlement_post,
+    )
+    inv2 = [r for r in db.tables["saas_billing_invoices"] if r["idempotency_key"] == "idem-race-500-settled-002"][0]
+    assert inv2["status"] == "SETTLED"
+    assert res_500["success"] is True
+    assert res_500["status"] == "SETTLED"
+
+
+@pytest.mark.asyncio
+async def test_g2_05a_idempotency_key_reused_with_different_target_or_duration_returns_409(monkeypatch):
+    monkeypatch.setenv("SAAS_BILLING_STAGE3_HOLD", "false")
+    db = FakeSupabaseDB()
+    _seed_tenant(db)
+    xendit_posts = []
+
+    async def fake_post(url, headers, payload):
+        xendit_posts.append(payload)
+        return 200, {
+            "id": f"xnd_inv_fp_{len(xendit_posts)}",
+            "external_id": payload["external_id"],
+            "invoice_url": "https://checkout.xendit.co/web/fp001",
+            "available_qr_codes": [{"qr_code_type": "QRIS", "qr_string": "000201FP001"}],
+        }
+
+    first = await create_saas_billing_invoice(
+        tenant_id=TENANT_UUID,
+        tenant_slug="shabu-ajhi",
+        plan_tier="STARTER",
+        duration_months=1,
+        idempotency_key="idem-fp-lock-001",
+        xendit_api_key="xnd_dev_secret_key",
+        supabase=db,
+        http_post=fake_post,
+    )
+    assert first["success"] is True
+    assert len(xendit_posts) == 1
+
+    diff_tier = await create_saas_billing_invoice(
+        tenant_id=TENANT_UUID,
+        tenant_slug="shabu-ajhi",
+        plan_tier="PRO_SCALE",
+        duration_months=1,
+        idempotency_key="idem-fp-lock-001",
+        xendit_api_key="xnd_dev_secret_key",
+        supabase=db,
+        http_post=fake_post,
+    )
+    assert diff_tier["success"] is False
+    assert diff_tier["status_code"] == 409
+    assert diff_tier["error"] == "IDEMPOTENCY_KEY_REUSED_WITH_DIFFERENT_REQUEST"
+    assert len(xendit_posts) == 1
+
+    diff_dur = await create_saas_billing_invoice(
+        tenant_id=TENANT_UUID,
+        tenant_slug="shabu-ajhi",
+        plan_tier="STARTER",
+        duration_months=12,
+        idempotency_key="idem-fp-lock-001",
+        xendit_api_key="xnd_dev_secret_key",
+        supabase=db,
+        http_post=fake_post,
+    )
+    assert diff_dur["success"] is False
+    assert diff_dur["status_code"] == 409
+    assert diff_dur["error"] == "IDEMPOTENCY_KEY_REUSED_WITH_DIFFERENT_REQUEST"
+    assert len(xendit_posts) == 1
+
+    diff_type = await create_saas_billing_invoice(
+        tenant_id=TENANT_UUID,
+        tenant_slug="shabu-ajhi",
+        addon_sku="SHOP-DYNAMIC-QRIS",
+        idempotency_key="idem-fp-lock-001",
+        xendit_api_key="xnd_dev_secret_key",
+        supabase=db,
+        http_post=fake_post,
+    )
+    assert diff_type["success"] is False
+    assert diff_type["status_code"] == 409
+    assert diff_type["error"] == "IDEMPOTENCY_KEY_REUSED_WITH_DIFFERENT_REQUEST"
+    assert len(xendit_posts) == 1
