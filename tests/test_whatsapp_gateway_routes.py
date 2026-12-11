@@ -9,15 +9,49 @@ from app.main import app
 
 client = TestClient(app)
 
+_TEST_TENANT_UUID = "11111111-1111-4111-8111-111111111111"
+_TEST_INTERNAL_SECRET = "test-internal-gateway-secret-min-32-chars"
 
-def test_growth_session_connect_whitelabel_message():
-    """Memverifikasi bahwa endpoint connect mengembalikan pesan resmi BoonTrack WhatsApp Engine tanpa menyebut pihak ketiga."""
-    res = client.post("/api/v1/whatsapp/sessions/onlineboost/connect")
-    assert res.status_code == 200
-    data = res.json()
-    assert data["success"] is True
-    assert "BoonTrack WhatsApp Engine" in data["message"]
-    assert "baileys" not in data["message"].lower()
+
+def _auth_connect_env(monkeypatch, slug="onlineboost", tenant_uuid=_TEST_TENANT_UUID):
+    monkeypatch.setenv("WHATSAPP_NON_WABA_ENABLED", "true")
+    monkeypatch.setenv("INTERNAL_API_SECRET", _TEST_INTERNAL_SECRET)
+    monkeypatch.setenv("EVOLUTION_WEBHOOK_SECRET", "test-evo-webhook-secret-123")
+    return patch(
+        "app.services.whatsapp.evolution_security.resolve_canonical_tenant_record",
+        return_value={
+            "id": tenant_uuid,
+            "slug": slug,
+            "tier": "PRO_SCALE",
+            "status": "active",
+            "metadata": {},
+        },
+    )
+
+
+def test_growth_session_connect_whitelabel_message(monkeypatch):
+    """Memverifikasi bahwa endpoint connect yang terotorisasi mengembalikan pesan resmi BoonTrack WhatsApp Engine tanpa menyebut pihak ketiga."""
+    with _auth_connect_env(monkeypatch, slug="onlineboost"), patch(
+        "app.services.whatsapp_service.get_or_create_evolution_session",
+        new_callable=AsyncMock,
+    ) as mock_evo:
+        mock_evo.return_value = {
+            "success": True,
+            "provider": "EVOLUTION",
+            "instance_name": f"bt_{_TEST_TENANT_UUID}",
+            "base64": "fake_qr_b64",
+            "code": "2@qr",
+            "status": "PENDING_QR",
+        }
+        res = client.post(
+            "/api/v1/whatsapp/sessions/onlineboost/connect",
+            headers={"x-internal-secret": _TEST_INTERNAL_SECRET},
+        )
+        assert res.status_code == 200
+        data = res.json()
+        assert data["success"] is True
+        assert "BoonTrack WhatsApp Engine" in data["message"]
+        assert "baileys" not in data["message"].lower()
 
 
 @pytest.mark.asyncio
@@ -49,9 +83,10 @@ async def test_inbound_process_whitelabel_channel():
 
 
 @pytest.mark.asyncio
-async def test_evolution_webhook_image_message_upload_r2():
-    """Memverifikasi bahwa webhook Evolution API dengan imageMessage mengupload media ke R2 dan menyertakan media_url."""
+async def test_evolution_webhook_image_message_upload_r2(monkeypatch):
+    """Memverifikasi bahwa webhook Evolution API dengan imageMessage (bersecret sah) mengupload media ke R2 dan menyertakan media_url."""
     import base64
+    monkeypatch.setenv("EVOLUTION_WEBHOOK_SECRET", "test-evo-webhook-secret-123")
     dummy_bytes = b"fake_image_binary_content"
     dummy_b64 = base64.b64encode(dummy_bytes).decode("utf-8")
     expected_r2_url = "https://pub-cdf9b905df884053a60ef8bdb777d463.r2.dev/media/test12345.jpg"
@@ -91,11 +126,21 @@ async def test_evolution_webhook_image_message_upload_r2():
             }
         }
 
+        from app.routes.whatsapp_gateway_routes import process_evolution_webhook_payload
+
         with patch("httpx.AsyncClient.post", new_callable=AsyncMock) as mock_evo_send:
             mock_evo_send.return_value.status_code = 200
-            res = client.post("/api/v1/whatsapp/webhook/evolution/onlineboost", json=payload)
-            assert res.status_code == 200
-            data = res.json()
+            # B07: HTTP webhook consumer on Core is retired (410 Gone); Inbox is Single Canonical Ingress
+            http_res = client.post(
+                "/api/v1/whatsapp/webhook/evolution/onlineboost",
+                json=payload,
+                headers={"x-evolution-webhook-secret": "test-evo-webhook-secret-123"},
+            )
+            assert http_res.status_code == 410
+            assert http_res.json()["code"] == "EVOLUTION_WEBHOOK_RETIRED_USE_INBOX_CANONICAL"
+
+            # Internal media pipeline helper remains unit-testable directly without exposing parallel HTTP consumer
+            data = await process_evolution_webhook_payload(payload, "onlineboost")
             assert data["status"] == "success"
             assert data["media_url"] == expected_r2_url
 
@@ -115,120 +160,152 @@ async def test_evolution_webhook_image_message_upload_r2():
 
 
 @pytest.mark.asyncio
-async def test_connect_error_branch_no_name_error():
+async def test_connect_error_branch_no_name_error(monkeypatch):
     """
     P0 FIX VERIFICATION:
     Memastikan tidak ada NameError (clean_tenant -> resolved_tenant) saat socket Baileys/Evolution
-    mengembalikan error terdegradasi atau melemparkan exception tak terduga.
+    mengembalikan error terdegradasi atau melemparkan exception tak terduga (via POST, bukan GET force=true).
     """
-    # 1. Kasus respons terdegradasi (success=False)
-    with patch("app.services.whatsapp_service.get_or_create_evolution_session", new_callable=AsyncMock) as mock_evo:
-        mock_evo.return_value = {
-            "success": False,
-            "error": "Baileys socket disconnect 408",
-            "disconnect_reason": "SOCKET_TIMEOUT"
-        }
-        res = client.get("/api/v1/whatsapp/sessions/tenant_err/connect?force=true")
-        assert res.status_code == 502
-        data = res.json()
-        assert data["success"] is False
-        assert data["tenant_slug"] == "tenant_err"
-        assert data["status"] == "DEGRADED"
-        assert data["disconnect_reason"] == "SOCKET_TIMEOUT"
+    with _auth_connect_env(monkeypatch, slug="tenant_err"):
+        # 1. Kasus respons terdegradasi (success=False)
+        with patch("app.services.whatsapp_service.get_or_create_evolution_session", new_callable=AsyncMock) as mock_evo:
+            mock_evo.return_value = {
+                "success": False,
+                "error": "Baileys socket disconnect 408",
+                "disconnect_reason": "SOCKET_TIMEOUT"
+            }
+            res = client.post(
+                "/api/v1/whatsapp/sessions/tenant_err/connect?force=true",
+                headers={"x-internal-secret": _TEST_INTERNAL_SECRET},
+            )
+            assert res.status_code == 502
+            data = res.json()
+            assert data["success"] is False
+            assert data["tenant_slug"] == "tenant_err"
+            assert data["status"] == "DEGRADED"
+            assert data["disconnect_reason"] == "SOCKET_TIMEOUT"
 
-    # 2. Kasus Exception tak terduga dari network/socket
-    with patch("app.services.whatsapp_service.get_or_create_evolution_session", new_callable=AsyncMock) as mock_evo_exc:
-        mock_evo_exc.side_effect = ConnectionResetError("Connection reset by peer")
-        res = client.get("/api/v1/whatsapp/sessions/tenant_err/connect?force=true")
-        assert res.status_code == 502
-        data = res.json()
-        assert data["success"] is False
-        assert data["tenant_slug"] == "tenant_err"
-        assert data["disconnect_reason"] == "GATEWAY_UNREACHABLE"
-        assert "Connection reset by peer" in data["error"]
+        # 2. Kasus Exception tak terduga dari network/socket
+        with patch("app.services.whatsapp_service.get_or_create_evolution_session", new_callable=AsyncMock) as mock_evo_exc:
+            mock_evo_exc.side_effect = ConnectionResetError("Connection reset by peer")
+            res = client.post(
+                "/api/v1/whatsapp/sessions/tenant_err/connect?force=true",
+                headers={"x-internal-secret": _TEST_INTERNAL_SECRET},
+            )
+            assert res.status_code == 502
+            data = res.json()
+            assert data["success"] is False
+            assert data["tenant_slug"] == "tenant_err"
+            assert data["disconnect_reason"] == "GATEWAY_UNREACHABLE"
+            assert "Connection reset by peer" in data["error"]
 
 
 @pytest.mark.asyncio
-async def test_canonical_and_alias_routes():
+async def test_canonical_and_alias_routes(monkeypatch):
     """
-    Memverifikasi bahwa seluruh route kanonis dan backward-compatible aliases
-    dapat diakses dengan baik pada runner FastAPI tanpa 404:
-    - Canonical: GET /api/v1/whatsapp/sessions/{tenant_slug}/connect
-    - Canonical POST: POST /api/v1/whatsapp/sessions/{tenant_slug}/connect
-    - Backward-compatible legacy alias: GET /sessions/{tenant_slug}/connect
-    - Backward-compatible legacy alias: POST /sessions/{tenant_slug}/connect
-    - Scoped alias: GET /api/v1/whatsapp/connect
-    - Legacy root alias: GET /connect
+    Memverifikasi route kanonis dan aliases dengan otorisasi internal:
+    - GET ?force=true ditolak 405 METHOD_NOT_ALLOWED
+    - GET read-only dan POST ?force=true diizinkan untuk caller terautentikasi
     """
-    with patch("app.services.whatsapp_service.get_or_create_evolution_session", new_callable=AsyncMock) as mock_evo:
+    from app.routes.whatsapp_gateway_routes import _LAST_CONNECT_CACHE
+    _LAST_CONNECT_CACHE.clear()
+
+    alias_uuid = "33333333-3333-4333-8333-333333333333"
+    with _auth_connect_env(monkeypatch, slug="alias_tenant", tenant_uuid=alias_uuid), patch(
+        "app.services.whatsapp_service.get_or_create_evolution_session",
+        new_callable=AsyncMock,
+    ) as mock_evo:
         mock_evo.return_value = {
             "success": True,
             "provider": "EVOLUTION",
-            "instance_name": "alias_tenant",
+            "instance_name": f"bt_{alias_uuid}",
             "base64": "fake_qr_base64",
             "code": "12345678",
-            "status": "connecting",
+            "status": "PENDING_QR",
             "message": "Sesi QR WhatsApp terhubung melalui BoonTrack WhatsApp Engine (BoonTrack Gateway)."
         }
 
-        # 1. Canonical GET
-        res_canon_get = client.get("/api/v1/whatsapp/sessions/alias_tenant/connect?force=true")
-        assert res_canon_get.status_code == 200
-        assert res_canon_get.json()["tenant_slug"] == "alias_tenant"
+        auth_headers = {"x-internal-secret": _TEST_INTERNAL_SECRET}
 
-        # 2. Canonical POST
-        res_canon_post = client.post("/api/v1/whatsapp/sessions/alias_tenant/connect?force=true")
+        # GET ?force=true must fail with 405
+        res_get_force = client.get("/api/v1/whatsapp/sessions/alias_tenant/connect?force=true", headers=auth_headers)
+        assert res_get_force.status_code == 405
+
+        # Canonical GET (no force) -> strictly read-only, NEVER calls get_or_create_evolution_session
+        with patch(
+            "app.routes.whatsapp_gateway_routes.get_evolution_session_status_readonly",
+            new_callable=AsyncMock,
+            return_value={
+                "success": True,
+                "status": "DISCONNECTED",
+                "read_only": True,
+                "tenant_slug": "alias_tenant",
+                "tenant_id": alias_uuid,
+                "instance_name": f"bt_{alias_uuid}",
+            },
+        ) as mock_ro:
+            res_canon_get = client.get("/api/v1/whatsapp/sessions/alias_tenant/connect", headers=auth_headers)
+            assert res_canon_get.status_code == 200
+            assert res_canon_get.json()["tenant_slug"] == "alias_tenant"
+            assert res_canon_get.json()["read_only"] is True
+            assert mock_ro.call_count == 1
+            assert mock_evo.call_count == 0
+
+        # Canonical POST
+        res_canon_post = client.post("/api/v1/whatsapp/sessions/alias_tenant/connect?force=true", headers=auth_headers)
         assert res_canon_post.status_code == 200
         assert res_canon_post.json()["tenant_slug"] == "alias_tenant"
 
-        # 3. Legacy Alias GET without prefix
-        res_legacy_get = client.get("/sessions/alias_tenant/connect?force=true")
-        assert res_legacy_get.status_code == 200
-        assert res_legacy_get.json()["tenant_slug"] == "alias_tenant"
-
-        # 4. Legacy Alias POST without prefix
-        res_legacy_post = client.post("/sessions/alias_tenant/connect?force=true")
+        # Legacy Alias POST without prefix
+        res_legacy_post = client.post("/sessions/alias_tenant/connect?force=true", headers=auth_headers)
         assert res_legacy_post.status_code == 200
         assert res_legacy_post.json()["tenant_slug"] == "alias_tenant"
 
-        # 5. Scoped Alias GET
-        res_scoped_get = client.get("/api/v1/whatsapp/connect?tenant_slug=alias_tenant&force=true")
-        assert res_scoped_get.status_code == 200
-        assert res_scoped_get.json()["tenant_slug"] == "alias_tenant"
+        # Scoped Alias POST
+        res_scoped_post = client.post("/api/v1/whatsapp/connect?tenant_slug=alias_tenant&force=true", headers=auth_headers)
+        assert res_scoped_post.status_code == 200
+        assert res_scoped_post.json()["tenant_slug"] == "alias_tenant"
 
-        # 6. Legacy Root Alias GET
-        res_root_get = client.get("/connect?tenant_slug=alias_tenant&force=true")
-        assert res_root_get.status_code == 200
-        assert res_root_get.json()["tenant_slug"] == "alias_tenant"
+        # Legacy Root Alias POST
+        res_root_post = client.post("/connect?tenant_slug=alias_tenant&force=true", headers=auth_headers)
+        assert res_root_post.status_code == 200
+        assert res_root_post.json()["tenant_slug"] == "alias_tenant"
 
 
 @pytest.mark.asyncio
-async def test_in_flight_lock_and_idempotency_cache():
+async def test_in_flight_lock_and_idempotency_cache(monkeypatch):
     """
     Memverifikasi locking & 15-second result caching:
     Dua request paralel/berurutan dalam kurun waktu 15 detik hanya memicu 1 kali pemanggilan
     ke underlying get_or_create_evolution_session.
     """
     from app.routes.whatsapp_gateway_routes import _LAST_CONNECT_CACHE
+    _LAST_CONNECT_CACHE.pop("22222222-2222-4222-8222-222222222222", None)
     _LAST_CONNECT_CACHE.pop("idemp_tenant", None)
 
-    with patch("app.services.whatsapp_service.get_or_create_evolution_session", new_callable=AsyncMock) as mock_evo:
+    idemp_uuid = "22222222-2222-4222-8222-222222222222"
+    with _auth_connect_env(monkeypatch, slug="idemp_tenant", tenant_uuid=idemp_uuid), patch(
+        "app.services.whatsapp_service.get_or_create_evolution_session",
+        new_callable=AsyncMock,
+    ) as mock_evo:
         mock_evo.return_value = {
             "success": True,
             "provider": "EVOLUTION",
-            "instance_name": "idemp_tenant",
+            "instance_name": f"bt_{idemp_uuid}",
             "base64": "cached_qr_1",
             "code": "87654321",
-            "status": "connecting",
+            "status": "PENDING_QR",
         }
 
-        # Request 1 (miss cache)
-        res1 = client.get("/api/v1/whatsapp/sessions/idemp_tenant/connect")
+        auth_headers = {"x-internal-secret": _TEST_INTERNAL_SECRET}
+
+        # Request 1 (POST miss cache)
+        res1 = client.post("/api/v1/whatsapp/sessions/idemp_tenant/connect", headers=auth_headers)
         assert res1.status_code == 200
         assert res1.json()["base64"] == "cached_qr_1"
 
-        # Request 2 (hit cache < 15s)
-        res2 = client.get("/api/v1/whatsapp/sessions/idemp_tenant/connect")
+        # Request 2 (POST hit cache < 15s)
+        res2 = client.post("/api/v1/whatsapp/sessions/idemp_tenant/connect", headers=auth_headers)
         assert res2.status_code == 200
         assert res2.json()["base64"] == "cached_qr_1"
 

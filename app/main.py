@@ -157,6 +157,27 @@ async def startup_event():
     except Exception as e:
         logger.warning(f"[STARTUP] Could not start auth cleanup reconciler: {e}")
 
+    try:
+        from app.services.whatsapp.evolution_cleanup_worker import start_evolution_cleanup_worker
+        start_evolution_cleanup_worker(interval_seconds=60)
+    except Exception as evo_w_err:
+        logger.warning(f"[STARTUP] Could not start Evolution CAS cleanup worker: {evo_w_err}")
+
+    try:
+        from app.services.whatsapp.transaction_dispatcher import (
+            start_order_outbox_worker,
+            validate_order_outbox_durability_config,
+        )
+        validate_order_outbox_durability_config()
+        start_order_outbox_worker(interval_seconds=15)
+    except RuntimeError as outbox_durability_err:
+        if "ORDER_OUTBOX_PERSISTENT_STORAGE_REQUIRED" in str(outbox_durability_err):
+            logger.error(f"[STARTUP FATAL] {outbox_durability_err}")
+            raise
+        logger.warning(f"[STARTUP] Could not start Order Outbox retry worker: {outbox_durability_err}")
+    except Exception as outbox_w_err:
+        logger.warning(f"[STARTUP] Could not start Order Outbox retry worker: {outbox_w_err}")
+
 from app.core.logging_sanitizer import install_global_pii_sanitizer, sanitize_pii_recursive
 install_global_pii_sanitizer()
 

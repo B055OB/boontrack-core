@@ -376,6 +376,10 @@ async def generate_cart_checkout_response(
         "unique_code": unique_code,
         "product_name": product_summary,
         "provider": "SELLER_NATIVE_QRIS",
+        "items": [
+            {"product_id": str(item.get("id") or ""), "quantity": 1}
+            for item in cart_items
+        ],
         "status": "PENDING",
         "is_manual": True,
         "qr_string": dynamic_qr_payload or raw_qris_string or "",
@@ -467,13 +471,8 @@ async def generate_fast_track_checkout_response(
                 selected_product = p
                 break
 
-    if not selected_product and product_key and str(product_key).replace("prod_", "").strip().lower() == "cpm-24jam":
-        selected_product = {
-            "id": "cpm-24jam",
-            "slug": "cpm-24jam",
-            "title": "Modul Praktis CPM 24 Jam",
-            "price": 1000,
-        }
+    # B01-R1: Do NOT fabricate synthetic 'cpm-24jam' product records.
+    # Only real active catalog rows from public.products are permitted.
 
     if not selected_product and products:
         selected_product = products[0]
@@ -512,6 +511,9 @@ async def generate_fast_track_checkout_response(
 
     clean_gateway = str(gateway or "seller_qris").strip().lower()
     if clean_gateway == "dana_bisnis":
+        # B01-R1: Unsupported provider MUST fail closed BEFORE generating QR or payment instructions.
+        raise ValueError("PAYMENT_PROVIDER_NOT_ALLOWED: DANA_BISNIS is outside the approved Option A contract.")
+    if False:  # legacy unreachable block retained for diff clarity
         from app.utils.qris_generator import get_dynamic_qris_string, get_qr_code_image_url
         amount = base_amount
         qr_string = get_dynamic_qris_string(amount=amount, invoice_id=external_id)
@@ -526,6 +528,7 @@ async def generate_fast_track_checkout_response(
             "unique_code": 0,
             "product_name": product_name,
             "provider": "DANA_BISNIS",
+            "product_id": str((selected_product or {}).get("id") or ""),
             "status": "PENDING",
             "is_manual": False,
             "qr_string": qr_string,
@@ -578,6 +581,7 @@ async def generate_fast_track_checkout_response(
             "unique_code": 0,
             "product_name": product_name,
             "provider": "xendit",
+            "product_id": str((selected_product or {}).get("id") or ""),
             "status": "PENDING",
             "is_manual": False,
             "qr_string": dynamic_qr_payload,
@@ -697,6 +701,7 @@ async def generate_fast_track_checkout_response(
         "unique_code": unique_code,
         "product_name": product_name,
         "provider": "SELLER_NATIVE_QRIS",
+        "product_id": str((selected_product or {}).get("id") or ""),
         "status": "PENDING",
         "is_manual": True,
         "qr_string": dynamic_qr_payload or raw_qris_string or "",

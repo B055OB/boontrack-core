@@ -63,6 +63,180 @@ def extract_customer_name(text: str, fallback: str = "Kakak") -> str:
     return fb
 
 
+def derive_canonical_order_uuid(tenant_uuid: str, invoice_reference: str) -> str:
+    """Stable UUIDv5 derived only from canonical tenant UUID and invoice reference."""
+    canonical_tenant = str(uuid.UUID(str(tenant_uuid).strip()))
+    reference = str(invoice_reference or "").strip()
+    if not reference or len(reference) > 160:
+        raise ValueError("A stable invoice_reference (1..160 chars) is required for order identity.")
+    return str(uuid.uuid5(uuid.NAMESPACE_URL, f"boontrack:order:{canonical_tenant}:{reference}"))
+
+
+def _require_contract_integer(value: Any, field_name: str, *, minimum: int) -> int:
+    if isinstance(value, bool) or not isinstance(value, int) or value < minimum:
+        raise ValueError(f"{field_name} must be an integer >= {minimum}.")
+    return value
+
+
+def build_canonical_inbox_order_payload(
+    tenant_slug: str,
+    tenant_uuid: str,
+    invoice: Dict[str, Any],
+    buyer_name: str,
+    buyer_phone: Optional[str],
+    gateway_channel: str,
+) -> Dict[str, Any]:
+    """Build schema_version=1 payload from canonical invoice/product identity only."""
+    clean_slug = str(tenant_slug or "").strip().lower()
+    canonical_tenant = str(uuid.UUID(str(tenant_uuid).strip()))
+    invoice_reference = str(invoice.get("external_id") or invoice.get("order_id") or "").strip()
+    order_id = derive_canonical_order_uuid(canonical_tenant, invoice_reference)
+
+    raw_provider = str(invoice.get("provider") or "").strip().lower()
+    if raw_provider in ("seller_native_qris", "native_qris"):
+        provider = "native_qris"
+    elif raw_provider == "xendit":
+        provider = "xendit"
+    elif raw_provider == "dana_bisnis":
+        raise ValueError("PAYMENT_PROVIDER_NOT_ALLOWED: DANA_BISNIS is outside the approved Option A contract.")
+    else:
+        raise ValueError(f"PAYMENT_PROVIDER_NOT_ALLOWED: Unsupported provider '{raw_provider or 'missing'}'.")
+
+    channel = str(gateway_channel or "").strip()
+    if not clean_slug or not channel:
+        raise ValueError("Canonical tenant_slug and payment channel are required.")
+
+    invoice_amount = _require_contract_integer(invoice.get("amount"), "invoice.amount", minimum=1)
+    unique_code = _require_contract_integer(invoice.get("unique_code", 0), "invoice.unique_code", minimum=0)
+    payment_status = str(invoice.get("status") or "PENDING").upper()
+    if payment_status != "PENDING":
+        raise ValueError("Only PENDING invoices can be forwarded to the order-ingress endpoint.")
+    if provider == "xendit" and unique_code != 0:
+        raise ValueError("XENDIT contract requires unique_code=0.")
+
+    product_id = str(invoice.get("product_id") or "").strip()
+    raw_items = invoice.get("items")
+    has_product_id = bool(product_id)
+    has_items = isinstance(raw_items, list) and len(raw_items) > 0
+    if has_product_id == has_items:
+        raise ValueError("Exactly one canonical product_id or non-empty items[] must be supplied by commerce.py.")
+
+    payload: Dict[str, Any] = {
+        "schema_version": "1",
+        "tenant_slug": clean_slug,
+        "tenant_id": canonical_tenant,
+        "order_id": order_id,
+        "buyer": {
+            "name": str(buyer_name or "Pelanggan").strip() or "Pelanggan",
+            "phone": str(buyer_phone or "").strip(),
+        },
+        "payment": {
+            "provider": provider,
+            "channel": channel,
+            "currency": "IDR",
+            "invoice_amount": invoice_amount,
+            "unique_code": unique_code,
+            "invoice_reference": invoice_reference,
+            "status": payment_status,
+        },
+    }
+    if has_product_id:
+        payload["product_id"] = product_id
+    else:
+        normalized_items = []
+        for item in raw_items:
+            if not isinstance(item, dict):
+                raise ValueError("Each canonical invoice item must be an object.")
+            item_product_id = str(item.get("product_id") or item.get("productId") or "").strip()
+            if not item_product_id:
+                raise ValueError("Each invoice item must carry the authoritative product row id.")
+            normalized = {
+                "product_id": item_product_id,
+                "quantity": _require_contract_integer(item.get("quantity", 1), "items[].quantity", minimum=1),
+            }
+            variant_id = item.get("variant_id") or item.get("variantId")
+            if variant_id:
+                normalized["variant_id"] = str(variant_id)
+            normalized_items.append(normalized)
+        payload["items"] = normalized_items
+
+    return payload
+
+
+async def forward_canonical_order_to_inbox(
+    tenant_slug: str,
+    tenant_uuid: str,
+    payload: Dict[str, Any],
+    invoice_reference: str,
+) -> Dict[str, Any]:
+    """Sign and send identical raw JSON bytes; each network attempt gets a fresh Request-ID."""
+    inbox_base_url = (
+        os.getenv("BOONTRACK_INBOX_INTERNAL_URL")
+        or os.getenv("BOONTRACK_INBOX_PUBLIC_URL")
+        or ""
+    ).strip().rstrip("/")
+    if not inbox_base_url.startswith("https://") and not inbox_base_url.startswith("http://"):
+        raise RuntimeError("BOONTRACK_INBOX_INTERNAL_URL/PUBLIC_URL is missing or invalid; Inbox dispatch fails closed.")
+
+    from app.core.security.inter_service_auth import create_inter_service_signed_headers
+
+    raw_body = json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+    idempotency_key = f"core-order:{tenant_uuid}:{invoice_reference}"
+    if len(idempotency_key) > 255:
+        raise ValueError("Idempotency-Key exceeds public.orders.idempotency_key limit (255).")
+
+    last_error: Optional[Exception] = None
+    async with httpx.AsyncClient(timeout=8.0) as client:
+        for attempt in range(2):
+            request_id = str(uuid.uuid4())
+            signed_headers = create_inter_service_signed_headers(
+                authenticated_tenant_id=tenant_uuid,
+                body=raw_body,
+                request_id=request_id,
+            )
+            signed_headers["Idempotency-Key"] = idempotency_key
+
+            try:
+                response = await client.post(
+                    f"{inbox_base_url}/api/v1/tenants/{tenant_slug}/orders",
+                    headers=signed_headers,
+                    content=raw_body,
+                )
+            except httpx.RequestError as exc:
+                last_error = exc
+                logger.warning("[SINGLE-WRITER INBOX FORWARD] Network failure on attempt %s/2: %s", attempt + 1, exc)
+                if attempt == 0:
+                    continue
+                raise RuntimeError("INBOX_DISPATCH_NETWORK_FAILURE") from exc
+
+            if response.status_code in (200, 201):
+                try:
+                    response_body = response.json()
+                except Exception as exc:
+                    raise RuntimeError("INBOX_DISPATCH_INVALID_RESPONSE_JSON") from exc
+                if not isinstance(response_body, dict):
+                    raise RuntimeError("INBOX_DISPATCH_INVALID_ACK_CONTRACT: response must be a JSON object")
+                if response_body.get("success") is not True:
+                    raise RuntimeError("INBOX_DISPATCH_INVALID_ACK_CONTRACT: response.success must be true")
+                if str(response_body.get("status") or "").strip().upper() != "PENDING":
+                    raise RuntimeError(
+                        f"INBOX_DISPATCH_INVALID_ACK_CONTRACT: response.status must be PENDING, got {response_body.get('status')!r}"
+                    )
+                if (
+                    str(response_body.get("tenant_id") or "") != tenant_uuid
+                    or str(response_body.get("order_id") or "") != str(payload["order_id"])
+                ):
+                    raise RuntimeError("INBOX_DISPATCH_RESPONSE_IDENTITY_MISMATCH")
+                return response_body
+
+            if 500 <= response.status_code <= 599 and attempt == 0:
+                last_error = RuntimeError(f"Inbox returned HTTP {response.status_code}")
+                continue
+            raise RuntimeError(f"INBOX_DISPATCH_HTTP_{response.status_code}: {response.text[:300]}")
+
+    raise RuntimeError("INBOX_DISPATCH_FAILED") from last_error
+
+
 async def dispatch_universal_transaction_webhook(
     tenant_slug: str,
     invoice: Dict[str, Any],
@@ -71,88 +245,84 @@ async def dispatch_universal_transaction_webhook(
     buyer_phone: Optional[str] = None,
     gateway_channel: str = "unofficial_evolution",
 ) -> Dict[str, Any]:
-    """
-    Mengirimkan webhook transaksi standar (ORDER_PENDING / INVOICE_CREATED)
-    secara universal baik untuk jalur Unofficial (Baileys/Evolution) maupun Official (Meta WABA).
-    """
+    """Forward transaction creation exclusively to Inbox; never write public.orders from Core."""
     clean_slug = str(tenant_slug or "").strip().lower()
-    order_id = str(invoice.get("external_id") or invoice.get("order_id") or f"INV-{uuid.uuid4().hex[:8].upper()}")
-    total_amount = int(invoice.get("amount") or 0)
-    base_amount = int(invoice.get("base_amount") or total_amount)
-    unique_code = int(invoice.get("unique_code") or 0)
-    product_name = str(invoice.get("product_name") or "Produk Digital")
+    if not clean_slug:
+        raise ValueError("TENANT_SLUG_REQUIRED")
 
-    webhook_payload = {
-        "event": "ORDER_PENDING",
-        "event_type": "INVOICE_CREATED",
-        "tenant_slug": clean_slug,
-        "order_id": order_id,
-        "product_name": product_name,
-        "total_amount": total_amount,
-        "base_amount": base_amount,
-        "unique_code": unique_code,
-        "buyer_name": buyer_name or "Pelanggan",
-        "buyer_email": buyer_email or "",
-        "buyer_phone": buyer_phone or "",
-        "gateway_channel": gateway_channel,
-        "status": "PENDING",
-        "currency": "IDR",
-        "qr_string": invoice.get("qr_string") or "",
-        "qr_code_url": invoice.get("qr_code_url") or "",
-        "created_at": datetime.now(timezone.utc).isoformat(),
-    }
+    from app.services.whatsapp.evolution_security import resolve_canonical_tenant_record
+
+    tenant_record = resolve_canonical_tenant_record(clean_slug)
+    if not tenant_record or not tenant_record.get("id"):
+        raise RuntimeError("CANONICAL_TENANT_RESOLUTION_FAILED")
+    tenant_uuid = str(uuid.UUID(str(tenant_record["id"])))
+    canonical_slug = str(tenant_record.get("slug") or clean_slug).strip().lower()
+    if not canonical_slug:
+        raise RuntimeError("CANONICAL_TENANT_SLUG_MISSING")
+
+    payload = build_canonical_inbox_order_payload(
+        tenant_slug=canonical_slug,
+        tenant_uuid=tenant_uuid,
+        invoice=invoice,
+        buyer_name=buyer_name,
+        buyer_phone=buyer_phone,
+        gateway_channel=gateway_channel,
+    )
+    invoice_reference = str(payload["payment"]["invoice_reference"])
 
     logger.info(
-        f"[UNIVERSAL WEBHOOK DISPATCH] {webhook_payload['event']} for '{clean_slug}' "
-        f"| order_id='{order_id}' | total=Rp{total_amount:,} (base=Rp{base_amount:,} + unique={unique_code}) "
-        f"| buyer='{buyer_name}' | channel='{gateway_channel}'"
+        "[SINGLE-WRITER INBOX FORWARD] tenant=%s order_id=%s invoice_reference=%s provider=%s channel=%s",
+        canonical_slug,
+        payload["order_id"],
+        invoice_reference,
+        payload["payment"]["provider"],
+        gateway_channel,
+    )
+    inbox_result = await forward_canonical_order_to_inbox(
+        tenant_slug=canonical_slug,
+        tenant_uuid=tenant_uuid,
+        payload=payload,
+        invoice_reference=invoice_reference,
     )
 
-    # 1. Simpan pesanan ke database Supabase tabel 'orders' jika tersedia
-    try:
-        from app.services.whatsapp_service import get_supabase
-        sb = get_supabase()
-        if sb:
-            order_record = {
-                "id": order_id,
-                "tenant_slug": clean_slug,
-                "customer_name": buyer_name,
-                "customer_email": buyer_email,
-                "customer_phone": buyer_phone,
-                "product_name": product_name,
-                "total_amount": total_amount,
-                "status": "PENDING",
-                "payment_method": "SELLER_NATIVE_QRIS",
-                "metadata": {
-                    "unique_code": unique_code,
-                    "base_amount": base_amount,
-                    "gateway_channel": gateway_channel,
-                    "qr_code_url": invoice.get("qr_code_url"),
-                },
-                "created_at": datetime.now(timezone.utc).isoformat(),
-            }
-            sb.table("orders").upsert(order_record).execute()
-            logger.info(f"[DB ORDER UPSERT SUCCESS] Order {order_id} recorded for tenant '{clean_slug}'")
-    except Exception as db_err:
-        logger.debug(f"[DB ORDER UPSERT NOTE] {db_err}")
-
-    # 2. Tembakkan ke custom webhook URL tenant jika dikonfigurasi di metadata
+    # A tenant custom webhook may receive a copy only after Inbox has acknowledged the order.
     try:
         from app.services.onboarding_service import onboarding_service
-        tenant_details = onboarding_service.get_tenant_details_by_slug(clean_slug) or {}
+        tenant_details = onboarding_service.get_tenant_details_by_slug(canonical_slug) or {}
         tenant_meta = tenant_details.get("metadata") or (tenant_details.get("tenant", {}) or {}).get("metadata") or {}
         custom_hook = (
             tenant_meta.get("webhook_url")
             or (tenant_meta.get("payment_settings", {}) or {}).get("webhook_url")
         )
         if custom_hook and custom_hook.startswith("http"):
+            custom_payload = {
+                "event": "ORDER_PENDING",
+                "event_type": "INVOICE_CREATED",
+                "tenant_slug": canonical_slug,
+                "tenant_id": tenant_uuid,
+                "order_id": payload["order_id"],
+                "invoice_reference": invoice_reference,
+                "product_name": str(invoice.get("product_name") or "Produk Digital"),
+                "total_amount": int(invoice.get("amount") or 0),
+                "base_amount": int(invoice.get("base_amount") or invoice.get("amount") or 0),
+                "unique_code": int(invoice.get("unique_code") or 0),
+                "buyer_name": buyer_name or "Pelanggan",
+                "buyer_email": buyer_email or "",
+                "buyer_phone": buyer_phone or "",
+                "gateway_channel": gateway_channel,
+                "status": "PENDING",
+                "currency": "IDR",
+                "qr_string": invoice.get("qr_string") or "",
+                "qr_code_url": invoice.get("qr_code_url") or "",
+                "created_at": datetime.now(timezone.utc).isoformat(),
+            }
             async with httpx.AsyncClient(timeout=10.0) as client:
-                res = await client.post(custom_hook, json=webhook_payload)
-                logger.info(f"[TENANT CUSTOM WEBHOOK] Dispatched to {custom_hook}: {res.status_code}")
+                custom_response = await client.post(custom_hook, json=custom_payload)
+                logger.info("[TENANT CUSTOM WEBHOOK] Dispatched: %s", custom_response.status_code)
     except Exception as hook_err:
-        logger.warning(f"[TENANT CUSTOM WEBHOOK ERROR] {hook_err}")
+        logger.warning("[TENANT CUSTOM WEBHOOK ERROR] %s", hook_err)
 
-    return webhook_payload
+    return inbox_result
 
 
 async def dispatch_meta_capi_checkout_initiated(
@@ -317,6 +487,7 @@ async def dispatch_checkout_events(
     Fungsi orkestrator yang memicu Universal Webhook Dispatch dan Meta Conversions API
     secara bersamaan di latar belakang tanpa memblokir respon percakapan WhatsApp.
     """
+    webhook_error: Optional[Exception] = None
     try:
         await dispatch_universal_transaction_webhook(
             tenant_slug=tenant_slug,
@@ -327,6 +498,7 @@ async def dispatch_checkout_events(
             gateway_channel=gateway_channel,
         )
     except Exception as wh_err:
+        webhook_error = wh_err
         logger.error(f"[CHECKOUT EVENTS WEBHOOK ERROR] {wh_err}")
 
     try:
@@ -339,3 +511,436 @@ async def dispatch_checkout_events(
         )
     except Exception as capi_err:
         logger.error(f"[CHECKOUT EVENTS CAPI ERROR] {capi_err}")
+
+    if webhook_error is not None:
+        raise webhook_error
+# ==============================================================================
+# B01-R1: Durable Order Dispatch Outbox (SQLite WAL) & Background Retry Worker
+# ==============================================================================
+import asyncio
+import sqlite3
+import tempfile
+import threading
+import time
+from pathlib import Path
+
+_OUTBOX_DEFAULT_DB = str(Path(tempfile.gettempdir()) / "boontrack_core_order_outbox.sqlite3")
+_outbox_worker_task: Optional[asyncio.Task] = None
+
+
+def _is_test_runtime_env() -> bool:
+    return bool(
+        os.getenv("PYTEST_CURRENT_TEST")
+        or os.getenv("TEST_IN_DOCKER_INTERNAL_NET") == "1"
+        or str(os.getenv("ENVIRONMENT") or os.getenv("APP_ENV") or "").strip().lower() in ("test", "testing")
+    )
+
+
+def _is_ephemeral_db_path(raw_path: str) -> bool:
+    clean = str(raw_path or "").strip()
+    if not clean or clean == ":memory:" or clean.startswith("file::memory:"):
+        return True
+    normalized = clean.replace("\\", "/").lower()
+    if normalized.startswith("/tmp/") or normalized == "/tmp" or normalized.startswith("/var/tmp/"):
+        return True
+    try:
+        resolved = Path(clean).resolve()
+        temp_root = Path(tempfile.gettempdir()).resolve()
+        if resolved == temp_root or temp_root in resolved.parents:
+            return True
+    except Exception:
+        pass
+    return False
+
+
+def validate_order_outbox_durability_config(
+    db_path: Optional[str] = None,
+    *,
+    require_persistent: Optional[bool] = None,
+) -> str:
+    # B01-R1: Enforce configured persistent storage path outside ephemeral /tmp in non-test runtime.
+    enforce = (not _is_test_runtime_env()) if require_persistent is None else bool(require_persistent)
+    configured = (db_path if db_path is not None else os.getenv("BOONTRACK_ORDER_OUTBOX_DB") or "").strip()
+
+    if enforce:
+        if not configured:
+            raise RuntimeError(
+                "ORDER_OUTBOX_PERSISTENT_STORAGE_REQUIRED: BOONTRACK_ORDER_OUTBOX_DB must be configured to a persistent volume path."
+            )
+        if _is_ephemeral_db_path(configured):
+            raise RuntimeError(
+                f"ORDER_OUTBOX_PERSISTENT_STORAGE_REQUIRED: '{configured}' points to ephemeral/in-memory storage."
+            )
+        resolved_path = configured
+    else:
+        resolved_path = configured or _OUTBOX_DEFAULT_DB
+
+    try:
+        parent_dir = Path(resolved_path).parent
+        parent_dir.mkdir(parents=True, exist_ok=True)
+    except Exception as exc:
+        raise RuntimeError(
+            f"ORDER_OUTBOX_PERSISTENT_STORAGE_REQUIRED: cannot access persistent directory for '{resolved_path}': {exc}"
+        ) from exc
+
+    return resolved_path
+
+
+def get_order_outbox_db_path() -> str:
+    return validate_order_outbox_durability_config()
+
+
+class OrderDispatchOutbox:
+    """Durable SQLite WAL outbox guaranteeing at-least-once delivery to Inbox across restarts."""
+
+    def __init__(self, db_path: Optional[str] = None):
+        self.db_path = db_path or get_order_outbox_db_path()
+        self._lock = threading.Lock()
+        self._init_db()
+
+    def _connect(self) -> sqlite3.Connection:
+        conn = sqlite3.connect(self.db_path, timeout=15.0, isolation_level=None)
+        conn.row_factory = sqlite3.Row
+        conn.execute("PRAGMA journal_mode=WAL;")
+        conn.execute("PRAGMA synchronous=FULL;")
+        return conn
+
+    def _init_db(self) -> None:
+        Path(self.db_path).parent.mkdir(parents=True, exist_ok=True)
+        with self._lock:
+            conn = self._connect()
+            try:
+                conn.execute(
+                    """
+                    CREATE TABLE IF NOT EXISTS order_dispatch_outbox (
+                        idempotency_key TEXT PRIMARY KEY,
+                        order_id TEXT NOT NULL,
+                        tenant_slug TEXT NOT NULL,
+                        tenant_uuid TEXT NOT NULL,
+                        invoice_reference TEXT NOT NULL,
+                        payload_json TEXT NOT NULL,
+                        status TEXT NOT NULL DEFAULT 'PENDING',
+                        attempts INTEGER NOT NULL DEFAULT 0,
+                        next_attempt_at REAL NOT NULL DEFAULT 0,
+                        lease_until REAL NOT NULL DEFAULT 0,
+                        last_error TEXT,
+                        response_json TEXT,
+                        created_at REAL NOT NULL,
+                        updated_at REAL NOT NULL
+                    );
+                    """
+                )
+                conn.execute(
+                    """
+                    CREATE INDEX IF NOT EXISTS idx_order_outbox_due
+                    ON order_dispatch_outbox (status, next_attempt_at, lease_until);
+                    """
+                )
+            finally:
+                conn.close()
+
+    def enqueue(
+        self,
+        *,
+        tenant_slug: str,
+        tenant_uuid: str,
+        payload: Dict[str, Any],
+        invoice_reference: str,
+    ) -> Dict[str, Any]:
+        idempotency_key = f"core-order:{tenant_uuid}:{invoice_reference}"
+        if len(idempotency_key) > 255:
+            raise ValueError("Idempotency-Key exceeds public.orders.idempotency_key limit (255).")
+        payload_json = json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
+        now = time.time()
+        with self._lock:
+            conn = self._connect()
+            try:
+                conn.execute("BEGIN IMMEDIATE;")
+                existing = conn.execute(
+                    "SELECT * FROM order_dispatch_outbox WHERE idempotency_key = ?",
+                    (idempotency_key,),
+                ).fetchone()
+                if existing:
+                    conn.execute("COMMIT;")
+                    return dict(existing)
+                conn.execute(
+                    """
+                    INSERT INTO order_dispatch_outbox (
+                        idempotency_key, order_id, tenant_slug, tenant_uuid,
+                        invoice_reference, payload_json, status, attempts,
+                        next_attempt_at, lease_until, created_at, updated_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, 'PENDING', 0, ?, 0, ?, ?)
+                    """,
+                    (
+                        idempotency_key,
+                        str(payload["order_id"]),
+                        tenant_slug,
+                        tenant_uuid,
+                        invoice_reference,
+                        payload_json,
+                        now,
+                        now,
+                        now,
+                    ),
+                )
+                row = conn.execute(
+                    "SELECT * FROM order_dispatch_outbox WHERE idempotency_key = ?",
+                    (idempotency_key,),
+                ).fetchone()
+                conn.execute("COMMIT;")
+                return dict(row)
+            except Exception:
+                conn.execute("ROLLBACK;")
+                raise
+            finally:
+                conn.close()
+
+    def claim_due(self, *, limit: int = 10, lease_seconds: float = 30.0, now: Optional[float] = None) -> List[Dict[str, Any]]:
+        ts = now if now is not None else time.time()
+        lease_until = ts + lease_seconds
+        with self._lock:
+            conn = self._connect()
+            try:
+                conn.execute("BEGIN IMMEDIATE;")
+                rows = conn.execute(
+                    """
+                    SELECT * FROM order_dispatch_outbox
+                    WHERE status = 'PENDING'
+                      AND next_attempt_at <= ?
+                      AND lease_until <= ?
+                    ORDER BY created_at ASC
+                    LIMIT ?
+                    """,
+                    (ts, ts, limit),
+                ).fetchall()
+                claimed: List[Dict[str, Any]] = []
+                for row in rows:
+                    conn.execute(
+                        "UPDATE order_dispatch_outbox SET lease_until = ?, updated_at = ? WHERE idempotency_key = ?",
+                        (lease_until, ts, row["idempotency_key"]),
+                    )
+                    item = dict(row)
+                    item["lease_until"] = lease_until
+                    claimed.append(item)
+                conn.execute("COMMIT;")
+                return claimed
+            except Exception:
+                conn.execute("ROLLBACK;")
+                raise
+            finally:
+                conn.close()
+
+    def mark_delivered(self, idempotency_key: str, response_body: Dict[str, Any]) -> None:
+        now = time.time()
+        with self._lock:
+            conn = self._connect()
+            try:
+                conn.execute(
+                    """
+                    UPDATE order_dispatch_outbox
+                    SET status = 'DELIVERED',
+                        attempts = attempts + 1,
+                        lease_until = 0,
+                        last_error = NULL,
+                        response_json = ?,
+                        updated_at = ?
+                    WHERE idempotency_key = ?
+                    """,
+                    (json.dumps(response_body, ensure_ascii=False), now, idempotency_key),
+                )
+            finally:
+                conn.close()
+
+    def mark_retry(self, idempotency_key: str, error_msg: str, *, backoff_seconds: Optional[float] = None) -> None:
+        now = time.time()
+        with self._lock:
+            conn = self._connect()
+            try:
+                row = conn.execute(
+                    "SELECT attempts FROM order_dispatch_outbox WHERE idempotency_key = ?",
+                    (idempotency_key,),
+                ).fetchone()
+                attempts = int(row["attempts"]) + 1 if row else 1
+                delay = backoff_seconds if backoff_seconds is not None else min(300.0, float(2 ** min(attempts, 8)))
+                conn.execute(
+                    """
+                    UPDATE order_dispatch_outbox
+                    SET status = 'PENDING',
+                        attempts = ?,
+                        next_attempt_at = ?,
+                        lease_until = 0,
+                        last_error = ?,
+                        updated_at = ?
+                    WHERE idempotency_key = ?
+                    """,
+                    (attempts, now + delay, error_msg[:500], now, idempotency_key),
+                )
+            finally:
+                conn.close()
+
+    def mark_dead_letter(self, idempotency_key: str, error_msg: str) -> None:
+        now = time.time()
+        with self._lock:
+            conn = self._connect()
+            try:
+                conn.execute(
+                    """
+                    UPDATE order_dispatch_outbox
+                    SET status = 'DEAD_LETTER',
+                        attempts = attempts + 1,
+                        lease_until = 0,
+                        last_error = ?,
+                        updated_at = ?
+                    WHERE idempotency_key = ?
+                    """,
+                    (error_msg[:500], now, idempotency_key),
+                )
+            finally:
+                conn.close()
+
+    def get(self, idempotency_key: str) -> Optional[Dict[str, Any]]:
+        with self._lock:
+            conn = self._connect()
+            try:
+                row = conn.execute(
+                    "SELECT * FROM order_dispatch_outbox WHERE idempotency_key = ?",
+                    (idempotency_key,),
+                ).fetchone()
+                return dict(row) if row else None
+            finally:
+                conn.close()
+
+
+def _is_permanent_4xx_error(err: Exception) -> bool:
+    msg = str(err)
+    for code in ("INBOX_DISPATCH_HTTP_400", "INBOX_DISPATCH_HTTP_401", "INBOX_DISPATCH_HTTP_403", "INBOX_DISPATCH_HTTP_404", "INBOX_DISPATCH_HTTP_409", "INBOX_DISPATCH_HTTP_422"):
+        if code in msg:
+            return True
+    return False
+
+
+async def deliver_outbox_entry(
+    outbox: OrderDispatchOutbox,
+    entry: Dict[str, Any],
+    *,
+    retry_backoff_seconds: Optional[float] = None,
+) -> Dict[str, Any]:
+    """Attempt delivery of a single durable outbox entry to Inbox."""
+    if entry.get("status") == "DELIVERED" and entry.get("response_json"):
+        return {"acknowledged": True, "inbox_result": json.loads(entry["response_json"]), "idempotency_key": entry["idempotency_key"]}
+
+    payload = json.loads(entry["payload_json"])
+    try:
+        inbox_result = await forward_canonical_order_to_inbox(
+            tenant_slug=entry["tenant_slug"],
+            tenant_uuid=entry["tenant_uuid"],
+            payload=payload,
+            invoice_reference=entry["invoice_reference"],
+        )
+        outbox.mark_delivered(entry["idempotency_key"], inbox_result)
+        return {"acknowledged": True, "inbox_result": inbox_result, "idempotency_key": entry["idempotency_key"]}
+    except Exception as exc:
+        if _is_permanent_4xx_error(exc):
+            outbox.mark_dead_letter(entry["idempotency_key"], str(exc))
+            return {"acknowledged": False, "queued": False, "dead_letter": True, "error": str(exc), "idempotency_key": entry["idempotency_key"]}
+        outbox.mark_retry(entry["idempotency_key"], str(exc), backoff_seconds=retry_backoff_seconds)
+        return {"acknowledged": False, "queued": True, "dead_letter": False, "error": str(exc), "idempotency_key": entry["idempotency_key"]}
+
+
+async def process_order_outbox_once(
+    *,
+    db_path: Optional[str] = None,
+    limit: int = 10,
+    now: Optional[float] = None,
+    retry_backoff_seconds: Optional[float] = None,
+) -> Dict[str, int]:
+    outbox = OrderDispatchOutbox(db_path=db_path)
+    due = outbox.claim_due(limit=limit, now=now)
+    delivered = 0
+    retried = 0
+    dead_lettered = 0
+    for entry in due:
+        res = await deliver_outbox_entry(outbox, entry, retry_backoff_seconds=retry_backoff_seconds)
+        if res.get("acknowledged"):
+            delivered += 1
+        elif res.get("dead_letter"):
+            dead_lettered += 1
+        else:
+            retried += 1
+    return {"claimed": len(due), "delivered": delivered, "retried": retried, "dead_lettered": dead_lettered}
+
+
+async def dispatch_order_durable(
+    *,
+    tenant_slug: str,
+    invoice: Dict[str, Any],
+    buyer_name: str,
+    buyer_email: Optional[str] = None,
+    buyer_phone: Optional[str] = None,
+    gateway_channel: str = "unofficial_evolution",
+    db_path: Optional[str] = None,
+    retry_backoff_seconds: Optional[float] = None,
+) -> Dict[str, Any]:
+    """
+    B01-R1 Durable Order Dispatch:
+    1. Validates canonical tenant & Option A contract (fail-closed on DANA_BISNIS / invalid product).
+    2. Persists exact payload to SQLite WAL outbox BEFORE attempting network delivery.
+    3. Attempts immediate synchronous delivery to Inbox; returns acknowledged=True ONLY on Inbox 200/201.
+    """
+    clean_slug = str(tenant_slug or "").strip().lower()
+    if not clean_slug:
+        raise ValueError("TENANT_SLUG_REQUIRED")
+
+    from app.services.whatsapp.evolution_security import resolve_canonical_tenant_record
+
+    tenant_record = resolve_canonical_tenant_record(clean_slug)
+    if not tenant_record or not tenant_record.get("id"):
+        raise RuntimeError("CANONICAL_TENANT_RESOLUTION_FAILED")
+    tenant_uuid = str(uuid.UUID(str(tenant_record["id"])))
+    canonical_slug = str(tenant_record.get("slug") or clean_slug).strip().lower()
+
+    payload = build_canonical_inbox_order_payload(
+        tenant_slug=canonical_slug,
+        tenant_uuid=tenant_uuid,
+        invoice=invoice,
+        buyer_name=buyer_name,
+        buyer_phone=buyer_phone,
+        gateway_channel=gateway_channel,
+    )
+    invoice_reference = str(payload["payment"]["invoice_reference"])
+
+    outbox = OrderDispatchOutbox(db_path=db_path)
+    entry = outbox.enqueue(
+        tenant_slug=canonical_slug,
+        tenant_uuid=tenant_uuid,
+        payload=payload,
+        invoice_reference=invoice_reference,
+    )
+    result = await deliver_outbox_entry(outbox, entry, retry_backoff_seconds=retry_backoff_seconds)
+    return result
+
+
+def start_order_outbox_worker(interval_seconds: int = 15) -> Optional[asyncio.Task]:
+    """Starts the durable periodic order outbox retry worker after validating persistent storage."""
+    global _outbox_worker_task
+    # B01-R1: Fail startup immediately if durable outbox storage configuration is invalid
+    resolved_db = validate_order_outbox_durability_config()
+    OrderDispatchOutbox(db_path=resolved_db)
+    if _outbox_worker_task is not None and not _outbox_worker_task.done():
+        return _outbox_worker_task
+
+    async def _loop():
+        while True:
+            try:
+                await process_order_outbox_once()
+            except Exception as err:
+                logger.warning("[ORDER OUTBOX WORKER] cycle error: %s", err)
+            await asyncio.sleep(max(5, int(interval_seconds)))
+
+    try:
+        loop = asyncio.get_running_loop()
+        _outbox_worker_task = loop.create_task(_loop())
+        logger.info("[ORDER OUTBOX WORKER] Started durable retry worker (interval=%ss)", interval_seconds)
+        return _outbox_worker_task
+    except RuntimeError:
+        return None
