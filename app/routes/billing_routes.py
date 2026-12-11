@@ -1,19 +1,31 @@
 """app/routes/billing_routes.py
-Internal & Webhook API Routes for Billing & Prorata Engine.
+Internal & Billing Engine Routes (Gate 2 Hardened - Opsi 2).
 
 Architectural Authority:
-- Sediakan endpoint resmi untuk kalkulasi prorata upgrade (LLM/Client dilarang merekayasa hitungan sendiri).
-- Webhook/Event hook pembayaran untuk update tier seketika dan pencatatan komisi affiliate.
-- Endpoint resmi Top-Up Kuota Sesi AI Xendit (PT BoonTrack Inovasi Digital).
+- Kalkulasi prorata upgrade resmi dari backend.
+- Endpoint mutasi (pay & topup-session) wajib signed inter-service auth dan tunduk
+  pada SAAS_BILLING_STAGE3_HOLD=true.
+- Pelunasan webhook SaaS Billing hanya diizinkan melalui single ingress
+  app/routes/xendit.py -> fn_settle_saas_billing_webhook.
 """
 
 import time
 import logging
-from typing import Optional, Dict, Any
-from fastapi import APIRouter, HTTPException, status, Body
+from typing import Optional
+from fastapi import APIRouter, Body, Depends, HTTPException, status
 from pydantic import BaseModel, Field
 
+from app.core.security.inter_service_auth import (
+    enforce_tenant_boundary,
+    verify_inter_service_tenant_boundary,
+)
 from app.services.billing_service import billing_service, ProrationResult
+from app.services.saas_billing_service import (
+    SAAS_BILLING_LEGACY_WEBHOOK_RETIRED_CODE,
+    STAGE3_BILLING_HOLD_ERROR_CODE,
+    STAGE3_BILLING_HOLD_MESSAGE,
+    is_stage3_billing_hold_active,
+)
 
 logger = logging.getLogger("BILLING_ROUTES")
 
@@ -34,8 +46,6 @@ class InvoicePayWebhookRequest(BaseModel):
 class TopupSessionRequest(BaseModel):
     tenant_slug: str = Field(..., description="Slug tenant yang akan melakukan top-up kuota sesi")
     package_id: str = Field("topup_100", description="ID paket: topup_100 (100 sesi - Rp 49.000) atau topup_250 (250 sesi - Rp 99.000)")
-    sessions: Optional[int] = Field(None, description="Jumlah sesi kustom (override package_id)")
-    price: Optional[int] = Field(None, description="Nominal harga kustom (override package_id)")
     customer_phone: Optional[str] = Field(None, description="Nomor telepon admin/merchant")
     customer_email: Optional[str] = Field(None, description="Email admin/merchant")
 
@@ -44,16 +54,11 @@ class TopupSessionRequest(BaseModel):
     "/prorate-upgrade",
     response_model=ProrationResult,
     status_code=status.HTTP_200_OK,
-    summary="Calculate Prorated Upgrade Billing & Generate Pending Invoice"
+    summary="Calculate Prorated Upgrade Billing & Generate Pending Invoice",
 )
 async def calculate_prorate_upgrade_endpoint(
-    payload: ProrationCalculateRequest = Body(...)
+    payload: ProrationCalculateRequest = Body(...),
 ):
-    """
-    Menghitung tagihan upgrade berbasis sisa hari dalam siklus 30 hari secara resmi dari backend.
-    Formula: tagihan = (sisa_hari / 30) * (harga_tier_baru - harga_tier_lama).
-    Tanggal renewal (billing cycle) TIDAK BERUBAH.
-    """
     try:
         result = await billing_service.calculate_upgrade_proration(
             tenant_id_or_slug=payload.tenant_id,
@@ -62,20 +67,22 @@ async def calculate_prorate_upgrade_endpoint(
             override_current_tier=payload.current_tier,
         )
         return result
-    except Exception as e:
+    except Exception as err:
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            detail=f"Gagal menghitung prorata upgrade: {str(e)}"
+            detail=f"Gagal menghitung prorata upgrade: {str(err)}",
         )
 
 
 @billing_router.get(
     "/invoices/{invoice_id}",
     status_code=status.HTTP_200_OK,
-    summary="Get Billing Invoice by ID"
+    summary="Get Billing Invoice by ID",
 )
-async def get_invoice_endpoint(invoice_id: str):
-    """Mengambil rincian invoice tagihan berdasarkan invoice_id."""
+async def get_invoice_endpoint(
+    invoice_id: str,
+    _authenticated_tenant: str = Depends(verify_inter_service_tenant_boundary),
+):
     invoice = billing_service.get_invoice(invoice_id)
     if not invoice:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=f"Invoice '{invoice_id}' tidak ditemukan.")
@@ -85,62 +92,85 @@ async def get_invoice_endpoint(invoice_id: str):
 @billing_router.post(
     "/invoices/{invoice_id}/pay",
     status_code=status.HTTP_200_OK,
-    summary="Payment Gateway Webhook Hook: Mark Invoice Paid, Update Tier, & Trigger Commission"
+    summary="Retired Legacy Settlement Hook (Locked & Routed via Single-Ingress Xendit Webhook)",
 )
 async def pay_invoice_webhook_endpoint(
     invoice_id: str,
-    payload: Optional[InvoicePayWebhookRequest] = None
+    payload: Optional[InvoicePayWebhookRequest] = None,
+    _authenticated_tenant: str = Depends(verify_inter_service_tenant_boundary),
 ):
+    """Gate 2 Hardening: direct invoice pay hook is blocked under Stage 3 hold and retired
+    so settlement only occurs via app/routes/xendit.py -> fn_settle_saas_billing_webhook.
     """
-    Webhook saat pembayaran invoice prorata lunas:
-    1. Update status invoice menjadi 'paid'.
-    2. Update tier tenant seketika di database.
-    3. Trigger pencatatan komisi affiliate (status HOLDING).
-    """
-    try:
-        ref = payload.payment_ref if payload else None
-        res = await billing_service.mark_invoice_paid(invoice_id, payment_ref=ref)
-        return {
-            "status": "success",
-            "message": f"Invoice '{invoice_id}' berhasil dibayar dan tier tenant telah diupdate.",
-            "data": res
-        }
-    except ValueError as ve:
-        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(ve))
-    except Exception as e:
+    if is_stage3_billing_hold_active():
         raise HTTPException(
-            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            detail=f"Gagal memproses pelunasan invoice: {str(e)}"
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail={
+                "success": False,
+                "fail_closed": True,
+                "billing_hold": True,
+                "stage3_hold": True,
+                "error": STAGE3_BILLING_HOLD_ERROR_CODE,
+                "message": STAGE3_BILLING_HOLD_MESSAGE,
+            },
         )
+    raise HTTPException(
+        status_code=status.HTTP_410_GONE,
+        detail={
+            "success": False,
+            "fail_closed": True,
+            "error": SAAS_BILLING_LEGACY_WEBHOOK_RETIRED_CODE,
+            "message": "Direct invoice pay hook is retired. Settlement is strictly executed via /api/v1/webhooks/xendit.",
+        },
+    )
 
 
 @billing_router.post(
     "/topup-session",
     status_code=status.HTTP_200_OK,
-    summary="Create Official Xendit Invoice for AI Session Quota Top-Up"
+    summary="Create Official Xendit Invoice for AI Session Quota Top-Up",
 )
-async def topup_session_endpoint(payload: TopupSessionRequest = Body(...)):
-    """
-    Menerbitkan invoice resmi Xendit untuk pembelian kuota sesi AI WhatsApp (PT BoonTrack Inovasi Digital).
-    Mendukung Dynamic QRIS, Virtual Account, dan E-Wallet.
-    """
+async def topup_session_endpoint(
+    payload: TopupSessionRequest = Body(...),
+    authenticated_tenant: str = Depends(verify_inter_service_tenant_boundary),
+):
+    """Authoritative server-priced AI session quota top-up (locked under Stage 3 Hold)."""
+    if is_stage3_billing_hold_active():
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail={
+                "success": False,
+                "fail_closed": True,
+                "billing_hold": True,
+                "stage3_hold": True,
+                "error": STAGE3_BILLING_HOLD_ERROR_CODE,
+                "message": STAGE3_BILLING_HOLD_MESSAGE,
+            },
+        )
+
     from app.services.xendit_service import xendit_service
     from app.services.whatsapp_service import get_supabase
 
     clean_slug = payload.tenant_slug.strip().lower()
+    enforce_tenant_boundary(
+        authenticated_tenant_id=authenticated_tenant,
+        target_tenant_id=clean_slug,
+        context_desc="billing_topup_session",
+    )
 
-    # 1. Resolve package
+    # Server-authoritative catalog only (no client price/sessions override)
     if payload.package_id == "topup_250":
-        default_sessions = 250
-        default_price = 99000
+        sessions = 250
+        amount = 99000
+    elif payload.package_id == "topup_100":
+        sessions = 100
+        amount = 49000
     else:
-        default_sessions = 100
-        default_price = 49000
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=f"Paket top-up '{payload.package_id}' tidak terdaftar di katalog SSOT.",
+        )
 
-    sessions = payload.sessions if payload.sessions and payload.sessions > 0 else default_sessions
-    amount = payload.price if payload.price and payload.price > 0 else default_price
-
-    # 2. Query tenant
     supabase = get_supabase()
     tenant_name = clean_slug
     customer_phone = payload.customer_phone
@@ -159,10 +189,9 @@ async def topup_session_endpoint(payload: TopupSessionRequest = Body(...)):
                 customer_email = meta.get("email")
         except HTTPException:
             raise
-        except Exception as e:
-            logger.warning(f"[TOPUP_TENANT_FETCH_WARN] {e}")
+        except Exception as err:
+            logger.warning(f"[TOPUP_TENANT_FETCH_WARN] {err}")
 
-    # 3. Create Xendit Invoice via official /v2/invoices API
     external_id = f"TOPUP-{clean_slug}-{sessions}-{int(time.time())}"
     product_title = f"Top-Up Kuota Sesi AI (+{sessions} Sesi) - {tenant_name}"
 
@@ -179,7 +208,7 @@ async def topup_session_endpoint(payload: TopupSessionRequest = Body(...)):
         logger.error(f"[XENDIT_TOPUP_ERROR] {xerr}")
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            detail=f"Gagal menerbitkan invoice Xendit: {str(xerr)}"
+            detail=f"Gagal menerbitkan invoice Xendit: {str(xerr)}",
         )
 
     invoice_url = inv_res.get("invoice_url") or inv_res.get("web_pay_url")
@@ -194,5 +223,5 @@ async def topup_session_endpoint(payload: TopupSessionRequest = Body(...)):
         "amount": amount,
         "package_id": payload.package_id,
         "tenant_slug": clean_slug,
-        "message": f"Invoice Xendit untuk +{sessions} sesi AI berhasil diterbitkan."
+        "message": f"Invoice Xendit untuk +{sessions} sesi AI berhasil diterbitkan.",
     }

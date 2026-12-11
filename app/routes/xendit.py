@@ -29,6 +29,10 @@ from aiohttp import web
 
 from app.core.database import get_db_connection, normalize_db_row
 from app.services.xendit_service import xendit_service
+from app.services.saas_billing_service import (
+    is_saas_billing_webhook_payload,
+    settle_saas_billing_webhook,
+)
 from app.services.payment.gateway_xendit import XenditAdapter
 from app.services.meta_capi_service import send_meta_capi_purchase
 from app.services.whatsapp_service import send_whatsapp_text, send_ereceipt_whatsapp, get_supabase
@@ -416,6 +420,7 @@ def _lookup_persisted_order_sync(external_id: str) -> Optional[Dict[str, Any]]:
 async def process_xendit_webhook_core(
     payload: Dict[str, Any],
     headers: Dict[str, str],
+    raw_body: str = "",
 ) -> Dict[str, Any]:
     """
     Eksekutor terpadu (Unified Executor) webhook Xendit untuk seluruh runner (FastAPI & aiohttp):
@@ -460,6 +465,44 @@ async def process_xendit_webhook_core(
                 "error_code": "SAAS_BILLING_WEBHOOK_STAGE3_HOLD",
                 "detail": "SAAS_BILLING_WEBHOOK_STAGE3_HOLD: SaaS billing and quota top-up webhooks are deferred to dedicated milestone.",
             }
+        }
+
+    # Step 1B: Authoritative SaaS Billing Single-Ingress Settlement (Gate 2 - Opsi 2)
+    if is_saas_billing_webhook_payload(payload, external_id):
+        lowered_headers = {str(k).lower(): str(v) for k, v in (headers or {}).items()}
+        saas_res = await settle_saas_billing_webhook(
+            raw_body=raw_body or json.dumps(payload, sort_keys=True, separators=(",", ":")),
+            payload=payload,
+            callback_token_header=lowered_headers.get("x-callback-token"),
+            hmac_signature_header=lowered_headers.get("x-webhook-signature"),
+            require_signature=True,
+            enforce_stage3_hold=True,
+        )
+        saas_http = int(saas_res.get("status_code") or (200 if saas_res.get("success") else 500))
+        resp_payload = {
+            "success": bool(saas_res.get("success")),
+            "status": "SUCCESS" if saas_res.get("success") else "REJECTED",
+            "outcome": saas_res.get("outcome", "UNKNOWN"),
+        }
+        if saas_res.get("is_duplicate"):
+            resp_payload["is_duplicate"] = True
+        if saas_res.get("ignored_out_of_order"):
+            resp_payload["ignored_out_of_order"] = True
+        if saas_res.get("invoice") is not None:
+            resp_payload["invoice"] = saas_res["invoice"]
+            if isinstance(saas_res["invoice"], dict):
+                resp_payload["invoice_id"] = saas_res["invoice"].get("invoice_id")
+                resp_payload["invoice_status"] = saas_res["invoice"].get("status")
+        if saas_res.get("subscription") is not None:
+            resp_payload["subscription"] = saas_res["subscription"]
+        if saas_res.get("error"):
+            resp_payload["error"] = saas_res["error"]
+            resp_payload["error_code"] = saas_res["error"]
+        if saas_res.get("detail"):
+            resp_payload["detail"] = saas_res["detail"]
+        return {
+            "http_status": saas_http,
+            "response": resp_payload,
         }
 
     # Step 2: Authoritative Order Lookup inside-out
@@ -812,8 +855,11 @@ async def xendit_webhook_callback(
     if x_callback_token:
         headers_dict["x-callback-token"] = x_callback_token
 
+    raw_body_str = ""
     try:
-        payload = await request.json()
+        raw_bytes = await request.body()
+        raw_body_str = raw_bytes.decode("utf-8") if raw_bytes else ""
+        payload = json.loads(raw_body_str) if raw_body_str else None
     except Exception as err:
         logger.error(f"[Xendit Webhook] Malformed JSON: {err}")
         raise HTTPException(
@@ -826,7 +872,7 @@ async def xendit_webhook_callback(
             detail="Webhook payload must be a JSON object",
         )
 
-    result = await process_xendit_webhook_core(payload, headers_dict)
+    result = await process_xendit_webhook_core(payload, headers_dict, raw_body=raw_body_str)
     http_code = result.get("http_status", 200)
     response_body = result.get("response", {})
 
@@ -845,8 +891,10 @@ async def aiohttp_xendit_webhook(request: web.Request) -> web.Response:
     """aiohttp webhook handler executing the identical core processor."""
     headers_dict = {k.lower(): v for k, v in request.headers.items()}
 
+    raw_body_str = ""
     try:
-        payload = await request.json()
+        raw_body_str = await request.text()
+        payload = json.loads(raw_body_str) if raw_body_str else None
     except Exception as err:
         logger.error(f"[Xendit aiohttp] Malformed JSON: {err}")
         return web.json_response({"error": "Malformed JSON payload"}, status=400)
@@ -856,7 +904,7 @@ async def aiohttp_xendit_webhook(request: web.Request) -> web.Response:
             status=400,
         )
 
-    result = await process_xendit_webhook_core(payload, headers_dict)
+    result = await process_xendit_webhook_core(payload, headers_dict, raw_body=raw_body_str)
     http_code = result.get("http_status", 200)
     response_body = result.get("response", {})
 
@@ -866,6 +914,7 @@ async def aiohttp_xendit_webhook(request: web.Request) -> web.Response:
 def register_xendit_routes(aiohttp_app: web.Application) -> None:
     """Register all Xendit webhook routes on the aiohttp runner."""
     routes = [
+        "/api/v1/webhooks/xendit",
         "/webhook/payment/xendit",
         "/api/v1/payments/xendit/callback",
         "/api/v1/payment/xendit/callback",
