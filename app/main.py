@@ -163,6 +163,12 @@ async def startup_event():
     except Exception as evo_w_err:
         logger.warning(f"[STARTUP] Could not start Evolution CAS cleanup worker: {evo_w_err}")
 
+    try:
+        from app.services.whatsapp.transaction_dispatcher import start_order_outbox_worker
+        start_order_outbox_worker(interval_seconds=15)
+    except Exception as outbox_w_err:
+        logger.warning(f"[STARTUP] Could not start Order Outbox retry worker: {outbox_w_err}")
+
 from app.core.logging_sanitizer import install_global_pii_sanitizer, sanitize_pii_recursive
 install_global_pii_sanitizer()
 

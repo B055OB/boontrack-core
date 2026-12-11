@@ -471,13 +471,8 @@ async def generate_fast_track_checkout_response(
                 selected_product = p
                 break
 
-    if not selected_product and product_key and str(product_key).replace("prod_", "").strip().lower() == "cpm-24jam":
-        selected_product = {
-            "id": "cpm-24jam",
-            "slug": "cpm-24jam",
-            "title": "Modul Praktis CPM 24 Jam",
-            "price": 1000,
-        }
+    # B01-R1: Do NOT fabricate synthetic 'cpm-24jam' product records.
+    # Only real active catalog rows from public.products are permitted.
 
     if not selected_product and products:
         selected_product = products[0]
@@ -516,6 +511,9 @@ async def generate_fast_track_checkout_response(
 
     clean_gateway = str(gateway or "seller_qris").strip().lower()
     if clean_gateway == "dana_bisnis":
+        # B01-R1: Unsupported provider MUST fail closed BEFORE generating QR or payment instructions.
+        raise ValueError("PAYMENT_PROVIDER_NOT_ALLOWED: DANA_BISNIS is outside the approved Option A contract.")
+    if False:  # legacy unreachable block retained for diff clarity
         from app.utils.qris_generator import get_dynamic_qris_string, get_qr_code_image_url
         amount = base_amount
         qr_string = get_dynamic_qris_string(amount=amount, invoice_id=external_id)

@@ -180,3 +180,138 @@ async def test_500_after_retry_is_a_dispatch_failure(monkeypatch):
     monkeypatch.setenv("BOONTRACK_INBOX_INTERNAL_URL", "https://inbox.test")
     with pytest.raises(RuntimeError, match="INBOX_DISPATCH_HTTP_503"):
         await dispatcher.forward_canonical_order_to_inbox("toko-a", TENANT_ID, payload, "INV-TOKO-A-ABC123")
+@pytest.mark.asyncio
+async def test_outbox_persists_and_recovers_after_worker_restart_on_timeout_and_500(monkeypatch, tmp_path):
+    """B01-R1: Timeout / HTTP 500 persists in SQLite WAL outbox and succeeds after worker restart."""
+    import json
+    import httpx
+
+    db_file = str(tmp_path / "order_outbox.sqlite3")
+    attempts = []
+
+    import app.core.security.inter_service_auth as auth_module
+    import app.services.whatsapp.evolution_security as evo_sec
+
+    monkeypatch.setattr(
+        evo_sec,
+        "resolve_canonical_tenant_record",
+        lambda slug: {"id": TENANT_ID, "slug": "toko-a"},
+    )
+    monkeypatch.setattr(
+        auth_module,
+        "create_inter_service_signed_headers",
+        lambda **kwargs: {
+            "X-Boontrack-Request-Id": kwargs["request_id"],
+            "Content-Type": "application/json",
+        },
+    )
+
+    class FlakyInboxClient:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *args):
+            return False
+
+        async def post(self, url, headers, content):
+            attempts.append((dict(headers), content))
+            idx = len(attempts)
+            if idx <= 2:
+                raise httpx.ReadTimeout("simulated timeout", request=httpx.Request("POST", url))
+            if idx <= 4:
+                return httpx.Response(500, text="internal error", request=httpx.Request("POST", url))
+            body = json.loads(content.decode("utf-8"))
+            return httpx.Response(
+                201,
+                json={
+                    "success": True,
+                    "tenant_id": TENANT_ID,
+                    "order_id": body["order_id"],
+                    "status": "PENDING",
+                    "idempotent": False,
+                },
+                request=httpx.Request("POST", url),
+            )
+
+    monkeypatch.setattr(dispatcher.httpx, "AsyncClient", FlakyInboxClient)
+    monkeypatch.setenv("BOONTRACK_INBOX_INTERNAL_URL", "https://inbox.test")
+
+    # 1. Initial call fails with timeout -> NOT acknowledged, durably queued in SQLite
+    first = await dispatcher.dispatch_order_durable(
+        tenant_slug="toko-a",
+        invoice=_single_invoice(),
+        buyer_name="Pembeli Uji",
+        buyer_phone="628123456789",
+        gateway_channel="unofficial_evolution",
+        db_path=db_file,
+        retry_backoff_seconds=0.0,
+    )
+    assert first["acknowledged"] is False
+    assert first["queued"] is True
+
+    # 2. Simulate worker restart hitting HTTP 500 -> stays PENDING
+    cycle1 = await dispatcher.process_order_outbox_once(db_path=db_file, retry_backoff_seconds=0.0)
+    assert cycle1["claimed"] == 1
+    assert cycle1["delivered"] == 0
+    assert cycle1["retried"] == 1
+
+    # 3. Second worker restart cycle succeeds -> DELIVERED
+    cycle2 = await dispatcher.process_order_outbox_once(db_path=db_file, retry_backoff_seconds=0.0)
+    assert cycle2["claimed"] == 1
+    assert cycle2["delivered"] == 1
+
+    # 4. Duplicate delivery returns acknowledged=True from outbox without extra HTTP call
+    count_before_dup = len(attempts)
+    dup = await dispatcher.dispatch_order_durable(
+        tenant_slug="toko-a",
+        invoice=_single_invoice(),
+        buyer_name="Pembeli Uji",
+        buyer_phone="628123456789",
+        gateway_channel="unofficial_evolution",
+        db_path=db_file,
+    )
+    assert dup["acknowledged"] is True
+    assert len(attempts) == count_before_dup
+    assert len({a[1] for a in attempts}) == 1
+    assert len({a[0]["Idempotency-Key"] for a in attempts}) == 1
+    assert len({a[0]["X-Boontrack-Request-Id"] for a in attempts}) == len(attempts)
+
+
+@pytest.mark.asyncio
+async def test_dana_bisnis_rejected_before_qr_generation(monkeypatch):
+    """B01-R1: Unsupported provider DANA_BISNIS must fail closed BEFORE generating QR."""
+    from app.services.whatsapp import commerce
+
+    monkeypatch.setattr(
+        commerce,
+        "get_tenant_products_from_db",
+        lambda slug: ("Toko A", [{"id": PRODUCT_ID, "slug": "produk-a", "title": "Produk A", "price": 50000}]),
+    )
+    with pytest.raises(ValueError, match="DANA_BISNIS"):
+        await commerce.generate_fast_track_checkout_response(
+            tenant_slug="toko-a",
+            from_phone="628123456789",
+            contact_name="Budi",
+            product_key="produk-a",
+            gateway="dana_bisnis",
+        )
+
+
+@pytest.mark.asyncio
+async def test_cpm_24jam_does_not_fabricate_synthetic_product(monkeypatch):
+    """B01-R1: Missing cpm-24jam in tenant catalog must NOT fabricate a synthetic product dict."""
+    from app.services.whatsapp import commerce
+
+    monkeypatch.setattr(commerce, "get_tenant_products_from_db", lambda slug: ("Toko Kosong", []))
+    caption, invoice, qr_bytes = await commerce.generate_fast_track_checkout_response(
+        tenant_slug="toko-kosong",
+        from_phone="628123456789",
+        contact_name="Budi",
+        product_key="cpm-24jam",
+    )
+    assert invoice == {}
+    assert qr_bytes == b""
+    assert "katalog produk" in caption.lower()

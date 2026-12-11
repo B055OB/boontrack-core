@@ -1422,21 +1422,45 @@ async def process_inbound_message(payload: InboundPayload):
             if is_tka:
                 fast_reply = re.sub(r"\b(Kak|Kakak)\b", "Ayah/Bunda", fast_reply, flags=re.IGNORECASE)
 
-            # Universal Webhook & Meta CAPI Event Dispatch
+            # B01-R1: Durable order persistence & Inbox acknowledgment BEFORE sending QR/payment instruction
+            from app.services.whatsapp.transaction_dispatcher import (
+                dispatch_order_durable,
+                dispatch_meta_capi_checkout_initiated,
+            )
             try:
-                from app.services.whatsapp.transaction_dispatcher import dispatch_checkout_events
-                asyncio.create_task(dispatch_checkout_events(
+                order_ack = await dispatch_order_durable(
                     tenant_slug=tenant_slug,
                     invoice=invoice,
                     buyer_name=extracted_name,
                     buyer_email=extracted_email,
                     buyer_phone=clean_phone,
                     gateway_channel="unofficial_evolution",
-                ))
-            except Exception as _ev_err:
-                logger.warning(f"[CHECKOUT EVENTS DISPATCH WARN] {_ev_err}")
-
-            if is_seller_qris:
+                )
+            except Exception as _ord_err:
+                order_ack = {"acknowledged": False, "error": str(_ord_err)}
+            if order_ack.get("acknowledged"):
+                try:
+                    asyncio.create_task(dispatch_meta_capi_checkout_initiated(
+                        tenant_slug=tenant_slug,
+                        invoice=invoice,
+                        buyer_name=extracted_name,
+                        buyer_email=extracted_email,
+                        buyer_phone=clean_phone,
+                    ))
+                except Exception as _ev_err:
+                    logger.warning(f"[CHECKOUT EVENTS DISPATCH WARN] {_ev_err}")
+            if not order_ack.get("acknowledged"):
+                logger.error(
+                    "[CHECKOUT ORDER NOT ACKNOWLEDGED] tenant=%s err=%s",
+                    tenant_slug,
+                    order_ack.get("error"),
+                )
+                reply_media_url = None
+                reply = (
+                    f"Mohon maaf {salutation_lead} *{extracted_name}*, sistem pencatatan pesanan sedang sinkronisasi. "
+                    f"Silakan tunggu sebentar atau klik ulang link toko berikut:\n{prod_checkout_url}"
+                )
+            elif is_seller_qris:
                 reply = (
                     f"Terima kasih {salutation_lead} *{extracted_name}*! 🙏\n\n"
                     f"Data pendaftaran {salutation_lead} telah kami catat:\n"
@@ -1524,22 +1548,46 @@ async def process_inbound_message(payload: InboundPayload):
                     from_phone=clean_phone,
                     contact_name=contact_name,
                 )
-                if fast_reply:
-                    reply = fast_reply
-                    if invoice and (invoice.get("media_url") or invoice.get("qr_code_url")):
-                        reply_media_url = invoice.get("media_url") or invoice.get("qr_code_url")
+                if fast_reply and invoice:
+                    from app.services.whatsapp.transaction_dispatcher import (
+                        dispatch_order_durable,
+                        dispatch_meta_capi_checkout_initiated,
+                    )
                     try:
-                        from app.services.whatsapp.transaction_dispatcher import dispatch_checkout_events
-                        asyncio.create_task(dispatch_checkout_events(
+                        order_ack = await dispatch_order_durable(
                             tenant_slug=tenant_slug,
                             invoice=invoice,
                             buyer_name=contact_name,
                             buyer_email="",
                             buyer_phone=clean_phone,
                             gateway_channel="unofficial_evolution",
-                        ))
-                    except Exception as _ev_err:
-                        logger.warning(f"[CHECKOUT EVENTS DISPATCH WARN] {_ev_err}")
+                        )
+                    except Exception as _ord_err:
+                        order_ack = {"acknowledged": False, "error": str(_ord_err)}
+                    if order_ack.get("acknowledged"):
+                        reply = fast_reply
+                        if invoice.get("media_url") or invoice.get("qr_code_url"):
+                            reply_media_url = invoice.get("media_url") or invoice.get("qr_code_url")
+                        try:
+                            asyncio.create_task(dispatch_meta_capi_checkout_initiated(
+                                tenant_slug=tenant_slug,
+                                invoice=invoice,
+                                buyer_name=contact_name,
+                                buyer_email="",
+                                buyer_phone=clean_phone,
+                            ))
+                        except Exception as _ev_err:
+                            logger.warning(f"[CHECKOUT EVENTS DISPATCH WARN] {_ev_err}")
+                    else:
+                        logger.error(
+                            "[GROWTH FAST TRACK ORDER NOT ACKNOWLEDGED] tenant=%s err=%s",
+                            tenant_slug,
+                            order_ack.get("error"),
+                        )
+                        reply_media_url = None
+                        reply = "Mohon maaf Kak, sistem pencatatan pesanan sedang sinkronisasi. Mohon coba kirim pesan lagi sebentar ya."
+                elif fast_reply:
+                    reply = fast_reply
             except Exception as ft_err:
                 logger.warning(f"[GROWTH FAST TRACK WARN] {ft_err}")
 
