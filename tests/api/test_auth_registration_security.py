@@ -533,8 +533,19 @@ class TestAuthRegistrationSecurity(unittest.TestCase):
         mock_req = DummyRequest(token=jwt_token)
 
         # Database returns active tenant and active owner
+        active_sub_state = {
+            "tenant_id": merchant_slug,
+            "slug": merchant_slug,
+            "tier": "STARTER",
+            "is_active": True,
+            "status": "active",
+            "subscription_status": "active",
+            "is_suspended": False,
+            "reason": None,
+        }
         with patch("app.routes.media_routes._query_db_tenant_active", return_value=(True, None)), \
-             patch("app.routes.media_routes._query_db_merchant_membership", return_value=({"is_active": True, "role": "owner"}, None)):
+             patch("app.routes.media_routes._query_db_merchant_membership", return_value=({"is_active": True, "role": "owner"}, None)), \
+             patch("app.core.subscription_guard.get_tenant_subscription_state", return_value=active_sub_state):
 
             auth_result = authorize_tenant_upload(mock_req, expected_slug=merchant_slug)
             self.assertEqual(auth_result["tenant_id"], merchant_slug)
