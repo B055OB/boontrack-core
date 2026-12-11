@@ -126,15 +126,21 @@ async def test_evolution_webhook_image_message_upload_r2(monkeypatch):
             }
         }
 
+        from app.routes.whatsapp_gateway_routes import process_evolution_webhook_payload
+
         with patch("httpx.AsyncClient.post", new_callable=AsyncMock) as mock_evo_send:
             mock_evo_send.return_value.status_code = 200
-            res = client.post(
+            # B07: HTTP webhook consumer on Core is retired (410 Gone); Inbox is Single Canonical Ingress
+            http_res = client.post(
                 "/api/v1/whatsapp/webhook/evolution/onlineboost",
                 json=payload,
                 headers={"x-evolution-webhook-secret": "test-evo-webhook-secret-123"},
             )
-            assert res.status_code == 200
-            data = res.json()
+            assert http_res.status_code == 410
+            assert http_res.json()["code"] == "EVOLUTION_WEBHOOK_RETIRED_USE_INBOX_CANONICAL"
+
+            # Internal media pipeline helper remains unit-testable directly without exposing parallel HTTP consumer
+            data = await process_evolution_webhook_payload(payload, "onlineboost")
             assert data["status"] == "success"
             assert data["media_url"] == expected_r2_url
 

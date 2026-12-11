@@ -2970,15 +2970,25 @@ async def process_evolution_webhook_payload(payload: Dict[str, Any], tenant_slug
 @tenant_reconnect_router.post("/webhook/evolution/{tenant_slug}", summary="Evolution API Webhook Direct per Tenant")
 @tenant_reconnect_router.post("/webhook/evolution", summary="Evolution API Webhook Direct Default")
 async def handle_evolution_webhook(request: Request, tenant_slug: Optional[str] = None):
-    """FastAPI handler untuk webhook Evolution API (fail-closed EVOLUTION_WEBHOOK_SECRET check)."""
+    # B07: Parallel Core Evolution webhook consumer is RETIRED (Inbox is Single Canonical Ingress).
+    # Keep fail-closed secret verification first (401/403), then return 410 Gone without processing.
     auth_ok, http_status, code, msg = verify_evolution_webhook_secret(request.headers)
     if not auth_ok:
         return JSONResponse(status_code=http_status, content={"success": False, "code": code, "error": msg})
-    try:
-        payload = await request.json()
-    except Exception:
-        return {"status": "error", "message": "Invalid JSON format"}
-    return await process_evolution_webhook_payload(payload, tenant_slug)
+    return JSONResponse(
+        status_code=status.HTTP_410_GONE,
+        content={
+            "success": False,
+            "status": "retired",
+            "code": "EVOLUTION_WEBHOOK_RETIRED_USE_INBOX_CANONICAL",
+            "canonical_ingress": "/api/v1/whatsapp/webhook/evolution/{instance}",
+            "error": "Core Evolution webhook consumer is retired (B07). Configure Evolution API to target BoonTrack Inbox canonical ingress.",
+        },
+        headers={
+            "Deprecation": "true",
+            "X-Boontrack-Canonical-Ingress": "/api/v1/whatsapp/webhook/evolution/{instance}",
+        },
+    )
 
 
 # --- INTERACTIVE LIST & BUTTON MENU HELPERS (Evolution API v2) ---
@@ -3041,23 +3051,25 @@ async def send_app_shop_catalog_endpoint(payload: SendAppShopCatalogPayload):
 
 # --- AIOHTTP WEBHOOK & INBOUND HANDLERS (Railway Active Runner) ---
 async def aiohttp_evolution_webhook_handler(request):
-    """aiohttp handler untuk webhook Evolution API pada runner aktif Railway (fail-closed EVOLUTION_WEBHOOK_SECRET check)."""
+    # B07: Parallel Core Evolution webhook consumer is RETIRED (Inbox is Single Canonical Ingress).
     from aiohttp import web
     auth_ok, http_status, code, msg = verify_evolution_webhook_secret(request.headers)
     if not auth_ok:
         return web.json_response({"success": False, "code": code, "error": msg}, status=http_status)
-    try:
-        payload = await request.json()
-    except Exception:
-        return web.json_response({"status": "error", "message": "Invalid JSON format"}, status=400)
-
-    tenant_slug = (
-        request.match_info.get("tenant_slug")
-        or request.query.get("tenant")
-        or request.query.get("tenant_slug")
+    return web.json_response(
+        {
+            "success": False,
+            "status": "retired",
+            "code": "EVOLUTION_WEBHOOK_RETIRED_USE_INBOX_CANONICAL",
+            "canonical_ingress": "/api/v1/whatsapp/webhook/evolution/{instance}",
+            "error": "Core Evolution webhook consumer is retired (B07). Configure Evolution API to target BoonTrack Inbox canonical ingress.",
+        },
+        status=410,
+        headers={
+            "Deprecation": "true",
+            "X-Boontrack-Canonical-Ingress": "/api/v1/whatsapp/webhook/evolution/{instance}",
+        },
     )
-    res = await process_evolution_webhook_payload(payload, tenant_slug)
-    return web.json_response(res)
 
 
 # ---------------------------------------------------------------------------
@@ -3083,20 +3095,21 @@ async def aiohttp_inbound_process_handler(request):
 
 
 async def perform_sync_gateway_webhook(public_base_url: Optional[str] = None) -> Dict[str, Any]:
-    backend_url = os.getenv("BACKEND_WEBHOOK_URL") or os.getenv("FASTAPI_BASE_URL") or public_base_url or "https://api.boontrack.com"
+    from app.services.whatsapp.evolution_security import resolve_canonical_evolution_webhook_config
+
     target_instance = "boontrack-gateway"
-    webhook_url = f"{backend_url.rstrip('/')}/api/v1/whatsapp/webhook/evolution/{target_instance}"
+    wh_ok, wh_code, wh_err, wh_cfg = resolve_canonical_evolution_webhook_config(target_instance)
+    if not wh_ok or not wh_cfg:
+        return {
+            "success": False,
+            "status_code": 503,
+            "code": wh_code,
+            "error": wh_err,
+        }
+    webhook_url = wh_cfg["url"]
     headers = get_evolution_headers()
 
-    payload = {
-        "webhook": {
-            "enabled": True,
-            "url": webhook_url,
-            "byEvents": False,
-            "base64": True,
-            "events": ["MESSAGES_UPSERT"]
-        }
-    }
+    payload = {"webhook": wh_cfg}
 
     try:
         async with httpx.AsyncClient(timeout=15.0) as client:

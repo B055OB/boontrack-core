@@ -376,53 +376,79 @@ def validate_tenant_entitlement_for_evolution(
             "Fitur WhatsApp Engine eksklusif untuk paket Ads Performance atau Team Scale.",
         )
 
-    # Check expiry timestamp if present
-    now_dt = datetime.now(timezone.utc)
-    sub_ends_raw = (
-        tenant_record.get("subscription_ends_at")
-        or meta.get("subscription_ends_at")
-        or tenant_record.get("trial_ends_at")
-        or meta.get("trial_ends_at")
+    # B09: Strict ISO expiry timestamp validation (malformed expiry MUST fail closed)
+    iso_ts_re = re.compile(
+        r"^\d{4}-\d{2}-\d{2}(?:[T\s]\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?(?:Z|[+-]\d{2}:?\d{2})?)?$",
+        re.IGNORECASE,
     )
-    if sub_ends_raw:
+
+    def _parse_strict_iso(raw_val: Any) -> Tuple[bool, Optional[datetime]]:
+        if raw_val is None:
+            return True, None
+        s = str(raw_val).strip()
+        if not s:
+            return True, None
+        if not iso_ts_re.match(s):
+            return False, None
         try:
-            end_dt = datetime.fromisoformat(str(sub_ends_raw).replace("Z", "+00:00"))
-            if end_dt.tzinfo is None:
-                end_dt = end_dt.replace(tzinfo=timezone.utc)
-            if end_dt <= now_dt:
-                # Check shop_subscriptions table before rejecting
-                active_found = False
-                if supabase_client is not None:
-                    try:
-                        s_res = (
-                            supabase_client.table("shop_subscriptions")
-                            .select("status, expires_at")
-                            .eq("tenant_id", str(tenant_record.get("id")))
-                            .eq("status", "ACTIVE")
-                            .order("expires_at", desc=True)
-                            .limit(1)
-                            .execute()
-                        )
-                        if s_res and getattr(s_res, "data", None):
-                            exp_raw = s_res.data[0].get("expires_at")
-                            if exp_raw:
-                                exp_dt = datetime.fromisoformat(str(exp_raw).replace("Z", "+00:00"))
-                                if exp_dt.tzinfo is None:
-                                    exp_dt = exp_dt.replace(tzinfo=timezone.utc)
-                                if exp_dt > now_dt:
-                                    active_found = True
-                    except Exception:
-                        pass
-                if not active_found:
-                    return False, "ENTITLEMENT_EXPIRED", "Masa aktif paket langganan tenant telah berakhir."
+            dt = datetime.fromisoformat(s.replace("Z", "+00:00"))
+            if dt.tzinfo is None:
+                dt = dt.replace(tzinfo=timezone.utc)
+            return True, dt
         except Exception:
-            pass
+            return False, None
+
+    now_dt = datetime.now(timezone.utc)
+    sub_meta = meta.get("subscription") if isinstance(meta.get("subscription"), Mapping) else {}
+    expiry_candidates = [
+        tenant_record.get("subscription_ends_at"),
+        meta.get("subscription_ends_at"),
+        tenant_record.get("trial_ends_at"),
+        meta.get("trial_ends_at"),
+        sub_meta.get("valid_until"),
+    ]
+
+    parsed_end_dt: Optional[datetime] = None
+    for candidate in expiry_candidates:
+        valid_ts, dt_val = _parse_strict_iso(candidate)
+        if not valid_ts:
+            return (
+                False,
+                "ENTITLEMENT_EXPIRY_MALFORMED",
+                "Format tanggal kedaluwarsa langganan tidak valid (fail-closed).",
+            )
+        if dt_val is not None and parsed_end_dt is None:
+            parsed_end_dt = dt_val
+
+    if parsed_end_dt is not None and parsed_end_dt <= now_dt:
+        # Check shop_subscriptions table before rejecting
+        active_found = False
+        if supabase_client is not None:
+            try:
+                s_res = (
+                    supabase_client.table("shop_subscriptions")
+                    .select("status, expires_at")
+                    .eq("tenant_id", str(tenant_record.get("id")))
+                    .eq("status", "ACTIVE")
+                    .order("expires_at", desc=True)
+                    .limit(1)
+                    .execute()
+                )
+                if s_res and getattr(s_res, "data", None):
+                    exp_ok, exp_dt = _parse_strict_iso(s_res.data[0].get("expires_at"))
+                    if exp_ok and exp_dt is not None and exp_dt > now_dt:
+                        active_found = True
+            except Exception:
+                active_found = False
+        if not active_found:
+            return False, "ENTITLEMENT_EXPIRED", "Masa aktif paket langganan tenant telah berakhir."
 
     return True, "ENTITLED", "Active entitlement verified."
 
 
 def has_valid_non_waba_consent(tenant_uuid: str, supabase_client: Any = None) -> bool:
-    """Checks explicit audit consent proof before provisioning QR."""
+    # B09: Canonical audit log proof (`public.whatsapp_consent_audit_logs`) is MANDATORY.
+    # Never fall back to mutable `whatsapp_connections.consent_*` columns.
     if not is_valid_tenant_uuid(tenant_uuid):
         return False
 
@@ -450,27 +476,16 @@ def has_valid_non_waba_consent(tenant_uuid: str, supabase_client: Any = None) ->
         )
         if audit_res and getattr(audit_res, "data", None):
             row = audit_res.data[0]
-            if row and row.get("accepted_at"):
+            accepted_raw = row.get("accepted_at") if isinstance(row, Mapping) else None
+            version_raw = row.get("consent_version") if isinstance(row, Mapping) else None
+            if version_raw != NON_WABA_CONSENT_VERSION or not accepted_raw:
+                return False
+            dt = datetime.fromisoformat(str(accepted_raw).strip().replace("Z", "+00:00"))
+            if dt is not None:
                 return True
     except Exception as audit_err:
-        logger.debug(f"[EVOLUTION_SECURITY] Consent audit lookup note: {audit_err}")
-
-    try:
-        conn_res = (
-            sb.table("whatsapp_connections")
-            .select("consent_version, consent_accepted_at")
-            .eq("tenant_id", tenant_uuid)
-            .eq("provider", "EVOLUTION")
-            .eq("consent_version", NON_WABA_CONSENT_VERSION)
-            .limit(1)
-            .execute()
-        )
-        if conn_res and getattr(conn_res, "data", None):
-            row = conn_res.data[0]
-            if row and row.get("consent_accepted_at"):
-                return True
-    except Exception as conn_err:
-        logger.debug(f"[EVOLUTION_SECURITY] Connection consent fallback note: {conn_err}")
+        logger.debug(f"[EVOLUTION_SECURITY] Consent audit lookup fail-closed: {audit_err}")
+        return False
 
     return False
 def resolve_canonical_evolution_webhook_config(

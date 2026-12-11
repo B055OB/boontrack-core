@@ -806,3 +806,93 @@ def test_b06_core_get_status_and_connect_are_strictly_readonly(monkeypatch):
 
         r_get_action = client.get("/api/v1/whatsapp/sessions/toko-a/connect?action=reconnect", headers=headers)
         assert r_get_action.status_code == 405
+def test_b07_core_evolution_webhook_routes_retired_410_and_no_parallel_consumer(monkeypatch):
+    # B07: Authenticated Evolution webhooks hitting Core return 410 Gone and NEVER invoke parallel consumer.
+    monkeypatch.setenv("EVOLUTION_WEBHOOK_SECRET", "real-webhook-secret-b07")
+
+    with patch(
+        "app.routes.whatsapp_gateway_routes.process_evolution_webhook_payload",
+        side_effect=AssertionError("Core HTTP webhook MUST NOT invoke parallel consumer"),
+    ):
+        r1 = client.post(
+            f"/api/v1/whatsapp/webhook/evolution/bt_{TENANT_A_UUID}",
+            headers={"x-evolution-webhook-secret": "real-webhook-secret-b07"},
+            json={"event": "messages.upsert", "instance": f"bt_{TENANT_A_UUID}", "data": {}},
+        )
+        assert r1.status_code == 410
+        assert r1.json()["code"] == "EVOLUTION_WEBHOOK_RETIRED_USE_INBOX_CANONICAL"
+        assert r1.headers.get("Deprecation") == "true"
+
+        r2 = client.post(
+            "/api/v1/whatsapp/webhook/evolution",
+            headers={"x-evolution-webhook-secret": "real-webhook-secret-b07"},
+            json={"event": "connection.update", "instance": f"bt_{TENANT_A_UUID}", "data": {"state": "open"}},
+        )
+        assert r2.status_code == 410
+        assert r2.json()["code"] == "EVOLUTION_WEBHOOK_RETIRED_USE_INBOX_CANONICAL"
+
+
+def test_b09_entitlement_rejects_malformed_expiry_and_consent_requires_canonical_audit_log():
+    # B09: Malformed expiry timestamp fails closed AND consent requires canonical whatsapp_consent_audit_logs row.
+    from app.services.whatsapp.evolution_security import (
+        has_valid_non_waba_consent,
+        validate_tenant_entitlement_for_evolution,
+    )
+
+    ok_bad, code_bad, _ = validate_tenant_entitlement_for_evolution(
+        {
+            "id": TENANT_A_UUID,
+            "slug": "toko-a",
+            "tier": "PRO_SCALE",
+            "status": "active",
+            "subscription_ends_at": "malformed-not-iso-ts",
+            "metadata": {},
+        }
+    )
+    assert ok_bad is False
+    assert code_bad == "ENTITLEMENT_EXPIRY_MALFORMED"
+
+    class OnlyConnConsentTable:
+        def __init__(self, table_name):
+            self.table_name = table_name
+
+        def select(self, *_a):
+            return self
+
+        def eq(self, *_a):
+            return self
+
+        def order(self, *_a, **_k):
+            return self
+
+        def limit(self, *_a):
+            return self
+
+        def execute(self):
+            if self.table_name == "whatsapp_consent_audit_logs":
+                return SimpleNamespace(data=[])
+            if self.table_name == "whatsapp_connections":
+                return SimpleNamespace(
+                    data=[{"consent_version": "non_waba_qr_v1", "consent_accepted_at": "2026-12-11T00:00:00Z"}]
+                )
+            return SimpleNamespace(data=[])
+
+    class FakeSbNoAudit:
+        def table(self, name):
+            return OnlyConnConsentTable(name)
+
+    assert has_valid_non_waba_consent(TENANT_A_UUID, supabase_client=FakeSbNoAudit()) is False
+
+    class MalformedAuditTable(OnlyConnConsentTable):
+        def execute(self):
+            if self.table_name == "whatsapp_consent_audit_logs":
+                return SimpleNamespace(
+                    data=[{"id": "a1", "consent_version": "non_waba_qr_v1", "accepted_at": "not-a-timestamp"}]
+                )
+            return SimpleNamespace(data=[])
+
+    class FakeSbMalformedAudit:
+        def table(self, name):
+            return MalformedAuditTable(name)
+
+    assert has_valid_non_waba_consent(TENANT_A_UUID, supabase_client=FakeSbMalformedAudit()) is False

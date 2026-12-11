@@ -113,16 +113,16 @@ class TestEvolutionWebhookIntegration(AioHTTPTestCase):
             mock_post.return_value.status_code = 200
             mock_post.return_value.text = '{"success": true}'
 
-            # Test direct POST to aiohttp route with valid webhook secret (fail-closed on unmapped instance)
+            # B07: Core aiohttp Evolution webhook consumer is retired (410 Gone; Inbox is Single Canonical Ingress)
             resp = await self.client.post(
                 "/api/v1/whatsapp/webhook/evolution/kurastorenkrw",
                 json=payload,
                 headers={"x-evolution-webhook-secret": "test-aiohttp-webhook-secret"},
             )
-            self.assertEqual(resp.status, 200)
+            self.assertEqual(resp.status, 410)
             data = await resp.json()
-            self.assertEqual(data.get("status"), "ignored")
-            self.assertEqual(data.get("reason"), "SECURITY_UNMAPPED_WHATSAPP_INSTANCE")
+            self.assertEqual(data.get("status"), "retired")
+            self.assertEqual(data.get("code"), "EVOLUTION_WEBHOOK_RETIRED_USE_INBOX_CANONICAL")
             self.assertFalse(mock_post.called)
 
 if __name__ == "__main__":
