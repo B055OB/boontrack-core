@@ -52,6 +52,7 @@ async def run_pending_qr_cleanup_cycle(
     lease_seconds: int = 120,
     batch_size: int = 25,
     http_client: Any = None,
+    post_cas_barrier: Any = None,
 ) -> Dict[str, Any]:
     """Executes one idempotent lease-locked Compare-and-Set cleanup cycle for expired PENDING_QR rows."""
     now = now_dt or datetime.now(timezone.utc)
@@ -292,32 +293,25 @@ async def run_pending_qr_cleanup_cycle(
             aborted_cas += 1
             continue
 
-        # Phase 4: Remote Evolution DELETE executes ONLY AFTER live state fence + atomic DB CAS fence succeed
-        if evo_url and evo_key and instance_name:
-            try:
-                if http_client is not None:
-                    del_res = await http_client.delete(
-                        f"{evo_url}/instance/delete/{instance_name}",
-                        headers={"apikey": evo_key},
-                    )
-                else:
-                    async with httpx.AsyncClient(timeout=10.0) as client:
-                        del_res = await client.delete(
-                            f"{evo_url}/instance/delete/{instance_name}",
-                            headers={"apikey": evo_key},
-                        )
-                if getattr(del_res, "status_code", 200) not in (200, 204, 404):
-                    logger.warning(
-                        f"[EVO CLEANUP] Evolution DELETE /instance/delete/{instance_name} returned {del_res.status_code}"
-                    )
-                    errors += 1
-                    continue
-            except Exception as del_err:
-                logger.warning(f"[EVO CLEANUP] Evolution delete failed for '{instance_name}': {del_err}")
-                errors += 1
-                continue
+        # Optional deterministic barrier hook placed strictly AFTER CAS and BEFORE any post-CAS action
+        # (used by B04 race tests to simulate connection flipping to 'open' / CONNECTED right after CAS).
+        if post_cas_barrier is not None:
+            barrier_res = post_cas_barrier(dict(row))
+            if asyncio.iscoroutine(barrier_res):
+                await barrier_res
 
-        # Phase 5: Release cleanup lease on already-fenced EXPIRED row
+        # Phase 4 (B04 Soft-Expire / Deferred Cleanup):
+        # Evolution API v2 does NOT support atomic conditional DELETE with fencing tokens.
+        # To eliminate the CAS-to-DELETE TOCTOU race (where a user scans QR right after CAS),
+        # this worker NEVER issues immediate remote DELETE /instance/delete/{instance_name}.
+        # The DB row is safely soft-expired to EXPIRED; if the user scans QR concurrently,
+        # Inbox CONNECTION_UPDATE ('open') seamlessly promotes the row back to CONNECTED without
+        # any active session ever being destroyed remotely.
+        logger.info(
+            f"[EVO CLEANUP B04 SOFT-EXPIRE] Row '{instance_name}' soft-expired to EXPIRED (deferred remote cleanup; 0 remote DELETE issued)."
+        )
+
+        # Phase 5: Release cleanup lease ONLY if row is still EXPIRED & held by this owner (never touches CONNECTED)
         if not used_rpc:
             try:
                 (
@@ -332,16 +326,20 @@ async def run_pending_qr_cleanup_cycle(
                     .eq("id", row_id)
                     .eq("cleanup_lease_owner", owner)
                     .eq("status", "EXPIRED")
+                    .eq("is_connected", False)
+                    .is_("connected_at", "null")
                     .execute()
                 )
             except Exception as rel_err:
-                logger.debug(f"[EVO CLEANUP] Post-delete lease release note for '{instance_name}': {rel_err}")
+                logger.debug(f"[EVO CLEANUP] Post-soft-expire lease release note for '{instance_name}': {rel_err}")
 
         cleaned += 1
 
     return {
         "claimed": len(claimed_rows),
         "cleaned": cleaned,
+        "remote_deleted": 0,
+        "mode": "SOFT_EXPIRE_DEFERRED",
         "aborted_cas": aborted_cas,
         "errors": errors,
         "lease_owner": owner,

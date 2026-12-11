@@ -278,6 +278,97 @@ async def get_evolution_session_status_readonly(
     }
 
 
+async def _configure_and_verify_evolution_webhook(
+    client: Any,
+    *,
+    instance_name: str,
+    headers: Dict[str, str],
+    canonical_webhook_cfg: Dict[str, Any],
+) -> Tuple[bool, str, str]:
+    # B03: Fail-closed webhook setup + mandatory read-back verification BEFORE returning QR.
+    import hmac as _hmac
+
+    expected_url = str(canonical_webhook_cfg.get("url") or "").strip().rstrip("/")
+    expected_secret = str(
+        (canonical_webhook_cfg.get("headers") or {}).get("x-evolution-webhook-secret") or ""
+    ).strip()
+    required_events = {str(ev).strip().upper() for ev in (canonical_webhook_cfg.get("events") or [])}
+
+    try:
+        set_res = await client.post(
+            f"{EVOLUTION_BASE_URL}/webhook/set/{instance_name}",
+            headers=headers,
+            json={"webhook": canonical_webhook_cfg},
+        )
+    except Exception as set_exc:
+        logger.error(f"[B03 WEBHOOK SETUP ERROR] /webhook/set/{instance_name} exception: {set_exc}")
+        return False, "WEBHOOK_SETUP_FAILED", f"Gagal mengonfigurasi webhook Evolution: {set_exc}"
+
+    set_status = int(getattr(set_res, "status_code", 0) or 0)
+    if set_status not in (200, 201):
+        logger.error(f"[B03 WEBHOOK SETUP FAILED] /webhook/set/{instance_name} returned HTTP {set_status}")
+        return False, "WEBHOOK_SETUP_FAILED", f"Evolution /webhook/set mengembalikan HTTP {set_status}."
+
+    try:
+        find_res = await client.get(
+            f"{EVOLUTION_BASE_URL}/webhook/find/{instance_name}",
+            headers=headers,
+        )
+    except Exception as find_exc:
+        logger.error(f"[B03 WEBHOOK READBACK ERROR] /webhook/find/{instance_name} exception: {find_exc}")
+        return False, "WEBHOOK_READBACK_FAILED", f"Gagal melakukan read-back webhook Evolution: {find_exc}"
+
+    find_status = int(getattr(find_res, "status_code", 0) or 0)
+    if find_status != 200:
+        logger.error(f"[B03 WEBHOOK READBACK FAILED] /webhook/find/{instance_name} returned HTTP {find_status}")
+        return False, "WEBHOOK_READBACK_FAILED", f"Evolution /webhook/find mengembalikan HTTP {find_status}."
+
+    try:
+        raw_find = find_res.json()
+    except Exception as json_exc:
+        return False, "WEBHOOK_READBACK_FAILED", f"Respons read-back webhook bukan JSON valid: {json_exc}"
+
+    wh_obj = raw_find.get("webhook") if isinstance(raw_find, dict) and isinstance(raw_find.get("webhook"), dict) else raw_find
+    if not isinstance(wh_obj, dict):
+        return False, "WEBHOOK_READBACK_MISMATCH", "Konfigurasi webhook hasil read-back tidak ditemukan."
+
+    if wh_obj.get("enabled") is False:
+        return False, "WEBHOOK_READBACK_MISMATCH", "Webhook Evolution berstatus disabled pada read-back."
+
+    actual_url = str(wh_obj.get("url") or "").strip().rstrip("/")
+    if not actual_url or actual_url != expected_url:
+        return (
+            False,
+            "WEBHOOK_READBACK_MISMATCH",
+            f"URL webhook read-back tidak cocok (expected '{expected_url}', got '{actual_url}').",
+        )
+
+    actual_events_raw = wh_obj.get("events") or []
+    actual_events = {str(ev).strip().upper() for ev in actual_events_raw} if isinstance(actual_events_raw, list) else set()
+    if not required_events.issubset(actual_events):
+        return (
+            False,
+            "WEBHOOK_READBACK_MISMATCH",
+            f"Daftar event webhook read-back tidak lengkap (missing: {sorted(required_events - actual_events)}).",
+        )
+
+    actual_headers_raw = wh_obj.get("headers") if isinstance(wh_obj.get("headers"), dict) else {}
+    actual_secret = ""
+    for hk, hv in actual_headers_raw.items():
+        if str(hk).strip().lower() == "x-evolution-webhook-secret":
+            actual_secret = str(hv or "").strip()
+            break
+
+    if not actual_secret or not _hmac.compare_digest(actual_secret.encode("utf-8"), expected_secret.encode("utf-8")):
+        return (
+            False,
+            "WEBHOOK_READBACK_MISMATCH",
+            "Header secret x-evolution-webhook-secret pada read-back tidak cocok (fail-closed).",
+        )
+
+    return True, "VERIFIED", "Evolution webhook setup & read-back verified."
+
+
 async def get_or_create_evolution_session(
     tenant_slug: str = "",
     tenant_id: Optional[str] = None,
@@ -542,16 +633,36 @@ async def get_or_create_evolution_session(
                     }
                 await asyncio.sleep(1.0)
 
-            # Configure webhook pointing strictly to Inbox Single Ingress with dedicated EVOLUTION_WEBHOOK_SECRET
-            if webhook_ok and canonical_webhook_cfg:
-                try:
-                    await client.post(
-                        f"{EVOLUTION_BASE_URL}/webhook/set/{instance_name}",
-                        headers=headers,
-                        json={"webhook": canonical_webhook_cfg},
-                    )
-                except Exception as hook_err:
-                    logger.debug(f"[Evolution Webhook Setup Note] {hook_err}")
+            # B03: Webhook configuration & read-back verification is MANDATORY (fail-closed) BEFORE returning QR
+            if not webhook_ok or not canonical_webhook_cfg:
+                return {
+                    "success": False,
+                    "status_code": 503,
+                    "status": "DEGRADED",
+                    "code": webhook_code,
+                    "disconnect_reason": webhook_code,
+                    "tenant_id": verified_tenant_id,
+                    "tenant_slug": verified_tenant_slug,
+                    "error": webhook_err,
+                }
+
+            wh_verified, wh_ver_code, wh_ver_err = await _configure_and_verify_evolution_webhook(
+                client,
+                instance_name=instance_name,
+                headers=headers,
+                canonical_webhook_cfg=canonical_webhook_cfg,
+            )
+            if not wh_verified:
+                return {
+                    "success": False,
+                    "status_code": 503,
+                    "status": "DEGRADED",
+                    "code": wh_ver_code,
+                    "disconnect_reason": wh_ver_code,
+                    "tenant_id": verified_tenant_id,
+                    "tenant_slug": verified_tenant_slug,
+                    "error": wh_ver_err,
+                }
 
             qr_res = await client.get(
                 f"{EVOLUTION_BASE_URL}/instance/connect/{instance_name}",
@@ -796,6 +907,19 @@ async def request_evolution_pairing_code(
                         logger.warning(f"[Evolution API] Restart note on {instance_name}: {restart_err}")
         except Exception as check_err:
             logger.warning(f"[Evolution API] Error saat memeriksa instance {instance_name}: {check_err}")
+
+        # B03: Enforce webhook setup & read-back verification BEFORE requesting pairing code
+        pair_wh_ok, pair_wh_code, pair_wh_err, pair_wh_cfg = resolve_canonical_evolution_webhook_config(instance_name)
+        if not pair_wh_ok or not pair_wh_cfg:
+            return {"success": False, "status_code": 503, "code": pair_wh_code, "error": pair_wh_err}
+        pair_ver_ok, pair_ver_code, pair_ver_err = await _configure_and_verify_evolution_webhook(
+            client,
+            instance_name=instance_name,
+            headers=headers,
+            canonical_webhook_cfg=pair_wh_cfg,
+        )
+        if not pair_ver_ok:
+            return {"success": False, "status_code": 503, "code": pair_ver_code, "error": pair_ver_err}
 
         # 2. Panggil GET /instance/connect/{instance}?number={clean_phone}
         connect_url = f"{EVOLUTION_BASE_URL}/instance/connect/{instance_name}?number={clean_phone}"

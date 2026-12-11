@@ -164,8 +164,17 @@ async def startup_event():
         logger.warning(f"[STARTUP] Could not start Evolution CAS cleanup worker: {evo_w_err}")
 
     try:
-        from app.services.whatsapp.transaction_dispatcher import start_order_outbox_worker
+        from app.services.whatsapp.transaction_dispatcher import (
+            start_order_outbox_worker,
+            validate_order_outbox_durability_config,
+        )
+        validate_order_outbox_durability_config()
         start_order_outbox_worker(interval_seconds=15)
+    except RuntimeError as outbox_durability_err:
+        if "ORDER_OUTBOX_PERSISTENT_STORAGE_REQUIRED" in str(outbox_durability_err):
+            logger.error(f"[STARTUP FATAL] {outbox_durability_err}")
+            raise
+        logger.warning(f"[STARTUP] Could not start Order Outbox retry worker: {outbox_durability_err}")
     except Exception as outbox_w_err:
         logger.warning(f"[STARTUP] Could not start Order Outbox retry worker: {outbox_w_err}")
 

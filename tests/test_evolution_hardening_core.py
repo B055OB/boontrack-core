@@ -260,6 +260,16 @@ async def test_lazy_create_requires_consent_and_uses_canonical_name_and_opaque_r
         async def get(self, url, **_kwargs):
             if "/instance/connectionState/" in url:
                 return SimpleNamespace(status_code=404, json=lambda: {})
+            if "/webhook/find/" in url:
+                return SimpleNamespace(
+                    status_code=200,
+                    json=lambda: {
+                        "enabled": True,
+                        "url": f"https://inbox.boontrack.test/api/v1/whatsapp/webhook/evolution/bt_{TENANT_A_UUID}",
+                        "events": ["MESSAGES_UPSERT", "CONNECTION_UPDATE", "QRCODE_UPDATED"],
+                        "headers": {"x-evolution-webhook-secret": "dedicated-webhook-secret-xyz"},
+                    },
+                )
             if "/instance/connect/" in url:
                 return SimpleNamespace(status_code=200, json=lambda: {"base64": "ZmFrZV9xcg==", "code": "2@qr"})
             return SimpleNamespace(status_code=404, json=lambda: {})
@@ -521,9 +531,10 @@ async def test_cas_cleanup_worker_expires_pending_qr_and_never_deletes_connected
     assert summary["cleaned"] == 1
     assert summary["aborted_cas"] == 1
 
-    # Expired PENDING_QR instance was deleted and marked EXPIRED
-    assert len(deleted_instances) == 1
-    assert f"bt_{TENANT_A_UUID}" in deleted_instances[0]
+    # B04 Soft-Expire / Deferred Cleanup: expired row marked EXPIRED with ZERO unfenced remote DELETE
+    assert len(deleted_instances) == 0
+    assert summary["remote_deleted"] == 0
+    assert summary["mode"] == "SOFT_EXPIRE_DEFERRED"
     assert rows[expired_id]["status"] == "EXPIRED"
 
     # Both pre-existing CONNECTED and raced-to-CONNECTED instances were NEVER deleted and remain CONNECTED!
@@ -571,6 +582,39 @@ async def test_b02_reservation_first_before_instance_create(monkeypatch):
         async def get(self, url, **_kwargs):
             if "/instance/connectionState/" in url:
                 return SimpleNamespace(status_code=404, json=lambda: {})
+            if "/webhook/find/" in url:
+                timeline.append("http:webhook_find")
+                return SimpleNamespace(
+                    status_code=200,
+                    json=lambda: {
+                        "enabled": True,
+                        "url": f"https://inbox.boontrack.test/api/v1/whatsapp/webhook/evolution/bt_{TENANT_A_UUID}",
+                        "events": ["MESSAGES_UPSERT", "CONNECTION_UPDATE", "QRCODE_UPDATED"],
+                        "headers": {"x-evolution-webhook-secret": "dedicated-webhook-secret-b02"},
+                    },
+                )
+            if "/webhook/find/" in url:
+                timeline.append("http:webhook_find")
+                return SimpleNamespace(
+                    status_code=200,
+                    json=lambda: {
+                        "enabled": True,
+                        "url": f"https://inbox.boontrack.test/api/v1/whatsapp/webhook/evolution/bt_{TENANT_A_UUID}",
+                        "events": ["MESSAGES_UPSERT", "CONNECTION_UPDATE", "QRCODE_UPDATED"],
+                        "headers": {"x-evolution-webhook-secret": "dedicated-webhook-secret-b02"},
+                    },
+                )
+            if "/webhook/find/" in url:
+                timeline.append("http:webhook_find")
+                return SimpleNamespace(
+                    status_code=200,
+                    json=lambda: {
+                        "enabled": True,
+                        "url": f"https://inbox.boontrack.test/api/v1/whatsapp/webhook/evolution/bt_{TENANT_A_UUID}",
+                        "events": ["MESSAGES_UPSERT", "CONNECTION_UPDATE", "QRCODE_UPDATED"],
+                        "headers": {"x-evolution-webhook-secret": "dedicated-webhook-secret-b02"},
+                    },
+                )
             if "/instance/connect/" in url:
                 timeline.append("http:connect")
                 return SimpleNamespace(status_code=200, json=lambda: {"base64": "ZmFrZV9xcg==", "code": "2@qr"})
@@ -896,3 +940,210 @@ def test_b09_entitlement_rejects_malformed_expiry_and_consent_requires_canonical
             return MalformedAuditTable(name)
 
     assert has_valid_non_waba_consent(TENANT_A_UUID, supabase_client=FakeSbMalformedAudit()) is False
+@pytest.mark.asyncio
+async def test_b03_webhook_setup_4xx_5xx_network_error_and_readback_mismatch_block_qr(monkeypatch):
+    # B03: Provider 4xx/5xx, network exception, or read-back mismatch MUST fail closed and NEVER return QR.
+    from app.services.whatsapp.evolution import get_or_create_evolution_session
+
+    monkeypatch.setenv("WHATSAPP_NON_WABA_ENABLED", "true")
+    monkeypatch.setenv("EVOLUTION_API_URL", "https://staging-evo.boontrack.test")
+    monkeypatch.setenv("EVOLUTION_API_KEY", "evo-api-key-only")
+    monkeypatch.setenv("EVOLUTION_WEBHOOK_SECRET", "dedicated-webhook-secret-b03-strict")
+    monkeypatch.setenv("BOONTRACK_INBOX_PUBLIC_URL", "https://inbox.boontrack.test")
+
+    sb = _make_fake_supabase_for_connect(has_consent=True)
+
+    def _run_case(mode: str):
+        connect_hits = []
+
+        class FaultyWebhookClient:
+            async def __aenter__(self):
+                return self
+
+            async def __aexit__(self, *args):
+                pass
+
+            async def get(self, url, **_kwargs):
+                if "/instance/connectionState/" in url:
+                    return SimpleNamespace(status_code=404, json=lambda: {})
+                if "/webhook/find/" in url:
+                    if mode == "find_net_err":
+                        raise RuntimeError("readback timeout")
+                    if mode == "find_mismatch_url":
+                        return SimpleNamespace(
+                            status_code=200,
+                            json=lambda: {
+                                "enabled": True,
+                                "url": "https://evil.example.com/hook",
+                                "events": ["MESSAGES_UPSERT", "CONNECTION_UPDATE", "QRCODE_UPDATED"],
+                                "headers": {"x-evolution-webhook-secret": "dedicated-webhook-secret-b03-strict"},
+                            },
+                        )
+                    if mode == "find_mismatch_secret":
+                        return SimpleNamespace(
+                            status_code=200,
+                            json=lambda: {
+                                "enabled": True,
+                                "url": f"https://inbox.boontrack.test/api/v1/whatsapp/webhook/evolution/bt_{TENANT_A_UUID}",
+                                "events": ["MESSAGES_UPSERT", "CONNECTION_UPDATE", "QRCODE_UPDATED"],
+                                "headers": {"x-evolution-webhook-secret": "wrong-secret"},
+                            },
+                        )
+                    return SimpleNamespace(status_code=500, json=lambda: {})
+                if "/instance/connect/" in url:
+                    connect_hits.append(url)
+                    return SimpleNamespace(status_code=200, json=lambda: {"base64": "SHOULD_NEVER_RETURN", "code": "2@qr"})
+                return SimpleNamespace(status_code=404, json=lambda: {})
+
+            async def post(self, url, **_kwargs):
+                if "/instance/create" in url:
+                    return SimpleNamespace(status_code=201, json=lambda: {})
+                if "/webhook/set/" in url:
+                    if mode == "set_500":
+                        return SimpleNamespace(status_code=500, json=lambda: {})
+                    if mode == "set_400":
+                        return SimpleNamespace(status_code=400, json=lambda: {})
+                    if mode == "set_net_err":
+                        raise RuntimeError("network disconnect")
+                    return SimpleNamespace(status_code=200, json=lambda: {"ok": True})
+                return SimpleNamespace(status_code=200, json=lambda: {})
+
+        return FaultyWebhookClient, connect_hits
+
+    for mode, expected_code in (
+        ("set_500", "WEBHOOK_SETUP_FAILED"),
+        ("set_400", "WEBHOOK_SETUP_FAILED"),
+        ("set_net_err", "WEBHOOK_SETUP_FAILED"),
+        ("find_net_err", "WEBHOOK_READBACK_FAILED"),
+        ("find_mismatch_url", "WEBHOOK_READBACK_MISMATCH"),
+        ("find_mismatch_secret", "WEBHOOK_READBACK_MISMATCH"),
+    ):
+        client_cls, connect_hits = _run_case(mode)
+        with patch("app.services.whatsapp_service.get_supabase", return_value=sb), patch(
+            "httpx.AsyncClient", lambda *a, **k: client_cls()
+        ):
+            res = await get_or_create_evolution_session("toko-a", tenant_id=TENANT_A_UUID)
+            assert res["success"] is False, f"mode={mode} should fail closed"
+            assert res["status_code"] == 503
+            assert res["code"] == expected_code
+            assert not res.get("base64")
+            assert not res.get("qr_image")
+            assert len(connect_hits) == 0
+
+
+@pytest.mark.asyncio
+async def test_b04_barrier_after_cas_connection_flips_open_never_deletes_remote():
+    # B04 Barrier Test: Pauses strictly AFTER DB CAS PENDING_QR->EXPIRED, simulates user scanning QR
+    # (provider flips to 'open' and Inbox webhook sets DB CONNECTED), and proves ZERO remote DELETE occurs.
+    now = datetime(2026, 12, 11, 10, 0, 0, tzinfo=timezone.utc)
+    raced_post_cas_id = "eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee"
+    rows = {
+        raced_post_cas_id: {
+            "id": raced_post_cas_id,
+            "tenant_id": TENANT_A_UUID,
+            "tenant_slug": "toko-a",
+            "instance_name": f"bt_{TENANT_A_UUID}",
+            "provider": "EVOLUTION",
+            "status": "PENDING_QR",
+            "is_connected": False,
+            "connected_at": None,
+            "qr_expires_at": (now - timedelta(minutes=2)).isoformat(),
+            "cleanup_lease_until": None,
+            "cleanup_lease_owner": None,
+        }
+    }
+    provider_state = {"state": "close"}
+    deleted_calls = []
+
+    class BarrierTable:
+        def __init__(self):
+            self._op = "select"
+            self._eqs = {}
+            self._nulls = set()
+            self._payload = None
+
+        def select(self, *_a):
+            self._op = "select"
+            return self
+
+        def update(self, payload):
+            self._op = "update"
+            self._payload = dict(payload)
+            return self
+
+        def eq(self, col, val):
+            self._eqs[col] = val
+            return self
+
+        def is_(self, col, val):
+            if val == "null":
+                self._nulls.add(col)
+            return self
+
+        def lte(self, *_a):
+            return self
+
+        def limit(self, *_a):
+            return self
+
+        def _matches(self, r):
+            for k, v in self._eqs.items():
+                if r.get(k) != v:
+                    return False
+            for col in self._nulls:
+                if r.get(col) is not None:
+                    return False
+            return True
+
+        def execute(self):
+            matched = [r for r in rows.values() if self._matches(r)]
+            if self._op == "select":
+                return SimpleNamespace(data=[dict(r) for r in matched])
+            out = []
+            for r in matched:
+                r.update(self._payload)
+                out.append(dict(r))
+            return SimpleNamespace(data=out)
+
+    class FakeSb:
+        def rpc(self, *_a, **_k):
+            raise RuntimeError("use python cas")
+
+        def table(self, _n):
+            return BarrierTable()
+
+    class SpyHttpClient:
+        async def get(self, url, headers=None):
+            return SimpleNamespace(status_code=200, json=lambda: {"instance": {"state": provider_state["state"]}})
+
+        async def delete(self, url, headers=None):
+            deleted_calls.append(url)
+            return SimpleNamespace(status_code=200)
+
+    barrier_triggered = {"count": 0}
+
+    async def flip_open_right_after_cas(_row):
+        barrier_triggered["count"] += 1
+        provider_state["state"] = "open"
+        rows[raced_post_cas_id]["status"] = "CONNECTED"
+        rows[raced_post_cas_id]["is_connected"] = True
+        rows[raced_post_cas_id]["connected_at"] = now.isoformat()
+        rows[raced_post_cas_id]["cleanup_lease_owner"] = None
+        rows[raced_post_cas_id]["cleanup_lease_until"] = None
+
+    summary = await run_pending_qr_cleanup_cycle(
+        supabase_client=FakeSb(),
+        evolution_base_url="https://staging-evo.boontrack.test",
+        evolution_api_key="evo-key",
+        now_dt=now,
+        lease_owner="worker-barrier-b04",
+        http_client=SpyHttpClient(),
+        post_cas_barrier=flip_open_right_after_cas,
+    )
+
+    assert barrier_triggered["count"] == 1
+    assert summary["mode"] == "SOFT_EXPIRE_DEFERRED"
+    assert summary["remote_deleted"] == 0
+    assert len(deleted_calls) == 0
+    assert rows[raced_post_cas_id]["status"] == "CONNECTED"
+    assert rows[raced_post_cas_id]["is_connected"] is True

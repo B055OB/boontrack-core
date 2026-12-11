@@ -214,6 +214,14 @@ async def forward_canonical_order_to_inbox(
                     response_body = response.json()
                 except Exception as exc:
                     raise RuntimeError("INBOX_DISPATCH_INVALID_RESPONSE_JSON") from exc
+                if not isinstance(response_body, dict):
+                    raise RuntimeError("INBOX_DISPATCH_INVALID_ACK_CONTRACT: response must be a JSON object")
+                if response_body.get("success") is not True:
+                    raise RuntimeError("INBOX_DISPATCH_INVALID_ACK_CONTRACT: response.success must be true")
+                if str(response_body.get("status") or "").strip().upper() != "PENDING":
+                    raise RuntimeError(
+                        f"INBOX_DISPATCH_INVALID_ACK_CONTRACT: response.status must be PENDING, got {response_body.get('status')!r}"
+                    )
                 if (
                     str(response_body.get("tenant_id") or "") != tenant_uuid
                     or str(response_body.get("order_id") or "") != str(payload["order_id"])
@@ -520,8 +528,66 @@ _OUTBOX_DEFAULT_DB = str(Path(tempfile.gettempdir()) / "boontrack_core_order_out
 _outbox_worker_task: Optional[asyncio.Task] = None
 
 
+def _is_test_runtime_env() -> bool:
+    return bool(
+        os.getenv("PYTEST_CURRENT_TEST")
+        or os.getenv("TEST_IN_DOCKER_INTERNAL_NET") == "1"
+        or str(os.getenv("ENVIRONMENT") or os.getenv("APP_ENV") or "").strip().lower() in ("test", "testing")
+    )
+
+
+def _is_ephemeral_db_path(raw_path: str) -> bool:
+    clean = str(raw_path or "").strip()
+    if not clean or clean == ":memory:" or clean.startswith("file::memory:"):
+        return True
+    normalized = clean.replace("\\", "/").lower()
+    if normalized.startswith("/tmp/") or normalized == "/tmp" or normalized.startswith("/var/tmp/"):
+        return True
+    try:
+        resolved = Path(clean).resolve()
+        temp_root = Path(tempfile.gettempdir()).resolve()
+        if resolved == temp_root or temp_root in resolved.parents:
+            return True
+    except Exception:
+        pass
+    return False
+
+
+def validate_order_outbox_durability_config(
+    db_path: Optional[str] = None,
+    *,
+    require_persistent: Optional[bool] = None,
+) -> str:
+    # B01-R1: Enforce configured persistent storage path outside ephemeral /tmp in non-test runtime.
+    enforce = (not _is_test_runtime_env()) if require_persistent is None else bool(require_persistent)
+    configured = (db_path if db_path is not None else os.getenv("BOONTRACK_ORDER_OUTBOX_DB") or "").strip()
+
+    if enforce:
+        if not configured:
+            raise RuntimeError(
+                "ORDER_OUTBOX_PERSISTENT_STORAGE_REQUIRED: BOONTRACK_ORDER_OUTBOX_DB must be configured to a persistent volume path."
+            )
+        if _is_ephemeral_db_path(configured):
+            raise RuntimeError(
+                f"ORDER_OUTBOX_PERSISTENT_STORAGE_REQUIRED: '{configured}' points to ephemeral/in-memory storage."
+            )
+        resolved_path = configured
+    else:
+        resolved_path = configured or _OUTBOX_DEFAULT_DB
+
+    try:
+        parent_dir = Path(resolved_path).parent
+        parent_dir.mkdir(parents=True, exist_ok=True)
+    except Exception as exc:
+        raise RuntimeError(
+            f"ORDER_OUTBOX_PERSISTENT_STORAGE_REQUIRED: cannot access persistent directory for '{resolved_path}': {exc}"
+        ) from exc
+
+    return resolved_path
+
+
 def get_order_outbox_db_path() -> str:
-    return (os.getenv("BOONTRACK_ORDER_OUTBOX_DB") or _OUTBOX_DEFAULT_DB).strip()
+    return validate_order_outbox_durability_config()
 
 
 class OrderDispatchOutbox:
@@ -855,8 +921,11 @@ async def dispatch_order_durable(
 
 
 def start_order_outbox_worker(interval_seconds: int = 15) -> Optional[asyncio.Task]:
-    """Starts the durable periodic order outbox retry worker."""
+    """Starts the durable periodic order outbox retry worker after validating persistent storage."""
     global _outbox_worker_task
+    # B01-R1: Fail startup immediately if durable outbox storage configuration is invalid
+    resolved_db = validate_order_outbox_durability_config()
+    OrderDispatchOutbox(db_path=resolved_db)
     if _outbox_worker_task is not None and not _outbox_worker_task.done():
         return _outbox_worker_task
 
