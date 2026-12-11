@@ -376,6 +376,10 @@ async def generate_cart_checkout_response(
         "unique_code": unique_code,
         "product_name": product_summary,
         "provider": "SELLER_NATIVE_QRIS",
+        "items": [
+            {"product_id": str(item.get("id") or ""), "quantity": 1}
+            for item in cart_items
+        ],
         "status": "PENDING",
         "is_manual": True,
         "qr_string": dynamic_qr_payload or raw_qris_string or "",
@@ -526,6 +530,7 @@ async def generate_fast_track_checkout_response(
             "unique_code": 0,
             "product_name": product_name,
             "provider": "DANA_BISNIS",
+            "product_id": str((selected_product or {}).get("id") or ""),
             "status": "PENDING",
             "is_manual": False,
             "qr_string": qr_string,
@@ -578,6 +583,7 @@ async def generate_fast_track_checkout_response(
             "unique_code": 0,
             "product_name": product_name,
             "provider": "xendit",
+            "product_id": str((selected_product or {}).get("id") or ""),
             "status": "PENDING",
             "is_manual": False,
             "qr_string": dynamic_qr_payload,
@@ -697,6 +703,7 @@ async def generate_fast_track_checkout_response(
         "unique_code": unique_code,
         "product_name": product_name,
         "provider": "SELLER_NATIVE_QRIS",
+        "product_id": str((selected_product or {}).get("id") or ""),
         "status": "PENDING",
         "is_manual": True,
         "qr_string": dynamic_qr_payload or raw_qris_string or "",

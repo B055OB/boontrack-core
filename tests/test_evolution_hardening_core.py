@@ -302,21 +302,66 @@ async def test_lazy_create_requires_consent_and_uses_canonical_name_and_opaque_r
 @pytest.mark.asyncio
 async def test_p0_03_single_writer_public_orders_removed_from_core(monkeypatch):
     # Ensure Core transaction_dispatcher NEVER touches supabase orders table
+    import json
+    import httpx
+    from app.services.whatsapp.transaction_dispatcher import derive_canonical_order_uuid
+
     mock_sb = MagicMock()
     mock_sb.table.side_effect = AssertionError("Core MUST NOT write to Supabase tables directly")
-    monkeypatch.delenv("BOONTRACK_INBOX_INTERNAL_URL", raising=False)
-    monkeypatch.delenv("BOONTRACK_INBOX_PUBLIC_URL", raising=False)
+    tenant_uuid = "11111111-1111-4111-8111-111111111111"
+    expected_order_id = derive_canonical_order_uuid(tenant_uuid, "INV-TEST-001")
+    assert expected_order_id == derive_canonical_order_uuid(tenant_uuid, "INV-TEST-001")
 
-    with patch("app.services.whatsapp_service.get_supabase", return_value=mock_sb):
+    monkeypatch.setenv("BOONTRACK_INBOX_INTERNAL_URL", "http://inbox.internal.local")
+    monkeypatch.setenv("INTER_SERVICE_SHARED_SECRET", "test-secret-key-for-p0-03")
+
+    captured_payload = {}
+
+    def _mock_handler(request: httpx.Request) -> httpx.Response:
+        sent = json.loads(request.content.decode("utf-8"))
+        captured_payload.update(sent)
+        return httpx.Response(
+            201,
+            json={
+                "success": True,
+                "tenant_id": sent["tenant_id"],
+                "order_id": sent["order_id"],
+                "status": "PENDING",
+                "idempotent": False,
+            },
+        )
+
+    transport = httpx.MockTransport(_mock_handler)
+    real_async_client = httpx.AsyncClient
+
+    def _client_factory(*args, **kwargs):
+        kwargs["transport"] = transport
+        return real_async_client(*args, **kwargs)
+
+    with patch("app.services.whatsapp_service.get_supabase", return_value=mock_sb), \
+         patch("app.services.whatsapp.evolution_security.resolve_canonical_tenant_record", return_value={"id": tenant_uuid, "slug": "toko-a"}), \
+         patch("httpx.AsyncClient", side_effect=_client_factory):
         res = await dispatch_universal_transaction_webhook(
             tenant_slug="toko-a",
-            invoice={"external_id": "INV-TEST-001", "amount": 50000, "product_name": "Produk A"},
+            invoice={
+                "external_id": "INV-TEST-001",
+                "product_id": "22222222-2222-4222-8222-222222222222",
+                "amount": 50000,
+                "product_name": "Produk A",
+                "provider": "native_qris",
+            },
             buyer_name="Budi",
             buyer_phone="628123456789",
             gateway_channel="unofficial_evolution",
         )
-        assert res["order_id"] == "INV-TEST-001"
-        assert res["event"] == "ORDER_PENDING"
+        assert captured_payload["order_id"] == expected_order_id
+        assert captured_payload["tenant_id"] == tenant_uuid
+        assert captured_payload["payment"]["provider"] == "native_qris"
+        assert res["success"] is True
+        assert res["order_id"] == expected_order_id
+        assert res["tenant_id"] == tenant_uuid
+        assert res["status"] == "PENDING"
+        assert res["idempotent"] is False
     mock_sb.table.assert_not_called()
 
     # Source invariant check on both files named in P0-03

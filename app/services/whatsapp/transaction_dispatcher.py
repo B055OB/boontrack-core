@@ -63,6 +63,172 @@ def extract_customer_name(text: str, fallback: str = "Kakak") -> str:
     return fb
 
 
+def derive_canonical_order_uuid(tenant_uuid: str, invoice_reference: str) -> str:
+    """Stable UUIDv5 derived only from canonical tenant UUID and invoice reference."""
+    canonical_tenant = str(uuid.UUID(str(tenant_uuid).strip()))
+    reference = str(invoice_reference or "").strip()
+    if not reference or len(reference) > 160:
+        raise ValueError("A stable invoice_reference (1..160 chars) is required for order identity.")
+    return str(uuid.uuid5(uuid.NAMESPACE_URL, f"boontrack:order:{canonical_tenant}:{reference}"))
+
+
+def _require_contract_integer(value: Any, field_name: str, *, minimum: int) -> int:
+    if isinstance(value, bool) or not isinstance(value, int) or value < minimum:
+        raise ValueError(f"{field_name} must be an integer >= {minimum}.")
+    return value
+
+
+def build_canonical_inbox_order_payload(
+    tenant_slug: str,
+    tenant_uuid: str,
+    invoice: Dict[str, Any],
+    buyer_name: str,
+    buyer_phone: Optional[str],
+    gateway_channel: str,
+) -> Dict[str, Any]:
+    """Build schema_version=1 payload from canonical invoice/product identity only."""
+    clean_slug = str(tenant_slug or "").strip().lower()
+    canonical_tenant = str(uuid.UUID(str(tenant_uuid).strip()))
+    invoice_reference = str(invoice.get("external_id") or invoice.get("order_id") or "").strip()
+    order_id = derive_canonical_order_uuid(canonical_tenant, invoice_reference)
+
+    raw_provider = str(invoice.get("provider") or "").strip().lower()
+    if raw_provider in ("seller_native_qris", "native_qris"):
+        provider = "native_qris"
+    elif raw_provider == "xendit":
+        provider = "xendit"
+    elif raw_provider == "dana_bisnis":
+        raise ValueError("PAYMENT_PROVIDER_NOT_ALLOWED: DANA_BISNIS is outside the approved Option A contract.")
+    else:
+        raise ValueError(f"PAYMENT_PROVIDER_NOT_ALLOWED: Unsupported provider '{raw_provider or 'missing'}'.")
+
+    channel = str(gateway_channel or "").strip()
+    if not clean_slug or not channel:
+        raise ValueError("Canonical tenant_slug and payment channel are required.")
+
+    invoice_amount = _require_contract_integer(invoice.get("amount"), "invoice.amount", minimum=1)
+    unique_code = _require_contract_integer(invoice.get("unique_code", 0), "invoice.unique_code", minimum=0)
+    payment_status = str(invoice.get("status") or "PENDING").upper()
+    if payment_status != "PENDING":
+        raise ValueError("Only PENDING invoices can be forwarded to the order-ingress endpoint.")
+    if provider == "xendit" and unique_code != 0:
+        raise ValueError("XENDIT contract requires unique_code=0.")
+
+    product_id = str(invoice.get("product_id") or "").strip()
+    raw_items = invoice.get("items")
+    has_product_id = bool(product_id)
+    has_items = isinstance(raw_items, list) and len(raw_items) > 0
+    if has_product_id == has_items:
+        raise ValueError("Exactly one canonical product_id or non-empty items[] must be supplied by commerce.py.")
+
+    payload: Dict[str, Any] = {
+        "schema_version": "1",
+        "tenant_slug": clean_slug,
+        "tenant_id": canonical_tenant,
+        "order_id": order_id,
+        "buyer": {
+            "name": str(buyer_name or "Pelanggan").strip() or "Pelanggan",
+            "phone": str(buyer_phone or "").strip(),
+        },
+        "payment": {
+            "provider": provider,
+            "channel": channel,
+            "currency": "IDR",
+            "invoice_amount": invoice_amount,
+            "unique_code": unique_code,
+            "invoice_reference": invoice_reference,
+            "status": payment_status,
+        },
+    }
+    if has_product_id:
+        payload["product_id"] = product_id
+    else:
+        normalized_items = []
+        for item in raw_items:
+            if not isinstance(item, dict):
+                raise ValueError("Each canonical invoice item must be an object.")
+            item_product_id = str(item.get("product_id") or item.get("productId") or "").strip()
+            if not item_product_id:
+                raise ValueError("Each invoice item must carry the authoritative product row id.")
+            normalized = {
+                "product_id": item_product_id,
+                "quantity": _require_contract_integer(item.get("quantity", 1), "items[].quantity", minimum=1),
+            }
+            variant_id = item.get("variant_id") or item.get("variantId")
+            if variant_id:
+                normalized["variant_id"] = str(variant_id)
+            normalized_items.append(normalized)
+        payload["items"] = normalized_items
+
+    return payload
+
+
+async def forward_canonical_order_to_inbox(
+    tenant_slug: str,
+    tenant_uuid: str,
+    payload: Dict[str, Any],
+    invoice_reference: str,
+) -> Dict[str, Any]:
+    """Sign and send identical raw JSON bytes; each network attempt gets a fresh Request-ID."""
+    inbox_base_url = (
+        os.getenv("BOONTRACK_INBOX_INTERNAL_URL")
+        or os.getenv("BOONTRACK_INBOX_PUBLIC_URL")
+        or ""
+    ).strip().rstrip("/")
+    if not inbox_base_url.startswith("https://") and not inbox_base_url.startswith("http://"):
+        raise RuntimeError("BOONTRACK_INBOX_INTERNAL_URL/PUBLIC_URL is missing or invalid; Inbox dispatch fails closed.")
+
+    from app.core.security.inter_service_auth import create_inter_service_signed_headers
+
+    raw_body = json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+    idempotency_key = f"core-order:{tenant_uuid}:{invoice_reference}"
+    if len(idempotency_key) > 255:
+        raise ValueError("Idempotency-Key exceeds public.orders.idempotency_key limit (255).")
+
+    last_error: Optional[Exception] = None
+    async with httpx.AsyncClient(timeout=8.0) as client:
+        for attempt in range(2):
+            request_id = str(uuid.uuid4())
+            signed_headers = create_inter_service_signed_headers(
+                authenticated_tenant_id=tenant_uuid,
+                body=raw_body,
+                request_id=request_id,
+            )
+            signed_headers["Idempotency-Key"] = idempotency_key
+
+            try:
+                response = await client.post(
+                    f"{inbox_base_url}/api/v1/tenants/{tenant_slug}/orders",
+                    headers=signed_headers,
+                    content=raw_body,
+                )
+            except httpx.RequestError as exc:
+                last_error = exc
+                logger.warning("[SINGLE-WRITER INBOX FORWARD] Network failure on attempt %s/2: %s", attempt + 1, exc)
+                if attempt == 0:
+                    continue
+                raise RuntimeError("INBOX_DISPATCH_NETWORK_FAILURE") from exc
+
+            if response.status_code in (200, 201):
+                try:
+                    response_body = response.json()
+                except Exception as exc:
+                    raise RuntimeError("INBOX_DISPATCH_INVALID_RESPONSE_JSON") from exc
+                if (
+                    str(response_body.get("tenant_id") or "") != tenant_uuid
+                    or str(response_body.get("order_id") or "") != str(payload["order_id"])
+                ):
+                    raise RuntimeError("INBOX_DISPATCH_RESPONSE_IDENTITY_MISMATCH")
+                return response_body
+
+            if 500 <= response.status_code <= 599 and attempt == 0:
+                last_error = RuntimeError(f"Inbox returned HTTP {response.status_code}")
+                continue
+            raise RuntimeError(f"INBOX_DISPATCH_HTTP_{response.status_code}: {response.text[:300]}")
+
+    raise RuntimeError("INBOX_DISPATCH_FAILED") from last_error
+
+
 async def dispatch_universal_transaction_webhook(
     tenant_slug: str,
     invoice: Dict[str, Any],
@@ -71,91 +237,84 @@ async def dispatch_universal_transaction_webhook(
     buyer_phone: Optional[str] = None,
     gateway_channel: str = "unofficial_evolution",
 ) -> Dict[str, Any]:
-    """
-    Mengirimkan webhook transaksi standar (ORDER_PENDING / INVOICE_CREATED)
-    secara universal baik untuk jalur Unofficial (Baileys/Evolution) maupun Official (Meta WABA).
-    """
+    """Forward transaction creation exclusively to Inbox; never write public.orders from Core."""
     clean_slug = str(tenant_slug or "").strip().lower()
-    order_id = str(invoice.get("external_id") or invoice.get("order_id") or f"INV-{uuid.uuid4().hex[:8].upper()}")
-    total_amount = int(invoice.get("amount") or 0)
-    base_amount = int(invoice.get("base_amount") or total_amount)
-    unique_code = int(invoice.get("unique_code") or 0)
-    product_name = str(invoice.get("product_name") or "Produk Digital")
+    if not clean_slug:
+        raise ValueError("TENANT_SLUG_REQUIRED")
 
-    webhook_payload = {
-        "event": "ORDER_PENDING",
-        "event_type": "INVOICE_CREATED",
-        "tenant_slug": clean_slug,
-        "order_id": order_id,
-        "product_name": product_name,
-        "total_amount": total_amount,
-        "base_amount": base_amount,
-        "unique_code": unique_code,
-        "buyer_name": buyer_name or "Pelanggan",
-        "buyer_email": buyer_email or "",
-        "buyer_phone": buyer_phone or "",
-        "gateway_channel": gateway_channel,
-        "status": "PENDING",
-        "currency": "IDR",
-        "qr_string": invoice.get("qr_string") or "",
-        "qr_code_url": invoice.get("qr_code_url") or "",
-        "created_at": datetime.now(timezone.utc).isoformat(),
-    }
+    from app.services.whatsapp.evolution_security import resolve_canonical_tenant_record
+
+    tenant_record = resolve_canonical_tenant_record(clean_slug)
+    if not tenant_record or not tenant_record.get("id"):
+        raise RuntimeError("CANONICAL_TENANT_RESOLUTION_FAILED")
+    tenant_uuid = str(uuid.UUID(str(tenant_record["id"])))
+    canonical_slug = str(tenant_record.get("slug") or clean_slug).strip().lower()
+    if not canonical_slug:
+        raise RuntimeError("CANONICAL_TENANT_SLUG_MISSING")
+
+    payload = build_canonical_inbox_order_payload(
+        tenant_slug=canonical_slug,
+        tenant_uuid=tenant_uuid,
+        invoice=invoice,
+        buyer_name=buyer_name,
+        buyer_phone=buyer_phone,
+        gateway_channel=gateway_channel,
+    )
+    invoice_reference = str(payload["payment"]["invoice_reference"])
 
     logger.info(
-        f"[UNIVERSAL WEBHOOK DISPATCH] {webhook_payload['event']} for '{clean_slug}' "
-        f"| order_id='{order_id}' | total=Rp{total_amount:,} (base=Rp{base_amount:,} + unique={unique_code}) "
-        f"| buyer='{buyer_name}' | channel='{gateway_channel}'"
+        "[SINGLE-WRITER INBOX FORWARD] tenant=%s order_id=%s invoice_reference=%s provider=%s channel=%s",
+        canonical_slug,
+        payload["order_id"],
+        invoice_reference,
+        payload["payment"]["provider"],
+        gateway_channel,
+    )
+    inbox_result = await forward_canonical_order_to_inbox(
+        tenant_slug=canonical_slug,
+        tenant_uuid=tenant_uuid,
+        payload=payload,
+        invoice_reference=invoice_reference,
     )
 
-    # 1. SINGLE-WRITER ARCHITECTURAL RULE (P0-03):
-    # boontrack-core MUST NEVER write or upsert directly to public.orders.
-    # Forward transaction creation events exclusively to boontrack-inbox ingress if configured.
-    inbox_base_url = (
-        os.getenv("BOONTRACK_INBOX_INTERNAL_URL")
-        or os.getenv("BOONTRACK_INBOX_PUBLIC_URL")
-        or ""
-    ).strip().rstrip("/")
-    if inbox_base_url and inbox_base_url.startswith("http"):
-        try:
-            from app.services.whatsapp.evolution_security import resolve_canonical_tenant_record
-            from app.core.security.inter_service_auth import create_inter_service_signed_headers
-
-            tenant_rec = resolve_canonical_tenant_record(clean_slug)
-            tenant_uuid = str((tenant_rec or {}).get("id") or clean_slug)
-            signed_headers = create_inter_service_signed_headers(
-                authenticated_tenant_id=tenant_uuid,
-                body=webhook_payload,
-            )
-            async with httpx.AsyncClient(timeout=8.0) as client:
-                inbox_res = await client.post(
-                    f"{inbox_base_url}/api/v1/tenants/{clean_slug}/orders",
-                    headers=signed_headers,
-                    json=webhook_payload,
-                )
-                logger.info(
-                    f"[SINGLE-WRITER INBOX FORWARD] Forwarded ORDER_PENDING for '{clean_slug}' -> {inbox_res.status_code}"
-                )
-        except Exception as fwd_err:
-            logger.warning(f"[SINGLE-WRITER INBOX FORWARD NOTE] {fwd_err}")
-
-    # 2. Tembakkan ke custom webhook URL tenant jika dikonfigurasi di metadata
+    # A tenant custom webhook may receive a copy only after Inbox has acknowledged the order.
     try:
         from app.services.onboarding_service import onboarding_service
-        tenant_details = onboarding_service.get_tenant_details_by_slug(clean_slug) or {}
+        tenant_details = onboarding_service.get_tenant_details_by_slug(canonical_slug) or {}
         tenant_meta = tenant_details.get("metadata") or (tenant_details.get("tenant", {}) or {}).get("metadata") or {}
         custom_hook = (
             tenant_meta.get("webhook_url")
             or (tenant_meta.get("payment_settings", {}) or {}).get("webhook_url")
         )
         if custom_hook and custom_hook.startswith("http"):
+            custom_payload = {
+                "event": "ORDER_PENDING",
+                "event_type": "INVOICE_CREATED",
+                "tenant_slug": canonical_slug,
+                "tenant_id": tenant_uuid,
+                "order_id": payload["order_id"],
+                "invoice_reference": invoice_reference,
+                "product_name": str(invoice.get("product_name") or "Produk Digital"),
+                "total_amount": int(invoice.get("amount") or 0),
+                "base_amount": int(invoice.get("base_amount") or invoice.get("amount") or 0),
+                "unique_code": int(invoice.get("unique_code") or 0),
+                "buyer_name": buyer_name or "Pelanggan",
+                "buyer_email": buyer_email or "",
+                "buyer_phone": buyer_phone or "",
+                "gateway_channel": gateway_channel,
+                "status": "PENDING",
+                "currency": "IDR",
+                "qr_string": invoice.get("qr_string") or "",
+                "qr_code_url": invoice.get("qr_code_url") or "",
+                "created_at": datetime.now(timezone.utc).isoformat(),
+            }
             async with httpx.AsyncClient(timeout=10.0) as client:
-                res = await client.post(custom_hook, json=webhook_payload)
-                logger.info(f"[TENANT CUSTOM WEBHOOK] Dispatched to {custom_hook}: {res.status_code}")
+                custom_response = await client.post(custom_hook, json=custom_payload)
+                logger.info("[TENANT CUSTOM WEBHOOK] Dispatched: %s", custom_response.status_code)
     except Exception as hook_err:
-        logger.warning(f"[TENANT CUSTOM WEBHOOK ERROR] {hook_err}")
+        logger.warning("[TENANT CUSTOM WEBHOOK ERROR] %s", hook_err)
 
-    return webhook_payload
+    return inbox_result
 
 
 async def dispatch_meta_capi_checkout_initiated(
@@ -320,6 +479,7 @@ async def dispatch_checkout_events(
     Fungsi orkestrator yang memicu Universal Webhook Dispatch dan Meta Conversions API
     secara bersamaan di latar belakang tanpa memblokir respon percakapan WhatsApp.
     """
+    webhook_error: Optional[Exception] = None
     try:
         await dispatch_universal_transaction_webhook(
             tenant_slug=tenant_slug,
@@ -330,6 +490,7 @@ async def dispatch_checkout_events(
             gateway_channel=gateway_channel,
         )
     except Exception as wh_err:
+        webhook_error = wh_err
         logger.error(f"[CHECKOUT EVENTS WEBHOOK ERROR] {wh_err}")
 
     try:
@@ -342,3 +503,6 @@ async def dispatch_checkout_events(
         )
     except Exception as capi_err:
         logger.error(f"[CHECKOUT EVENTS CAPI ERROR] {capi_err}")
+
+    if webhook_error is not None:
+        raise webhook_error
