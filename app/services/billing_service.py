@@ -18,23 +18,14 @@ from datetime import datetime, timezone, timedelta
 from typing import Dict, Any, Optional, Tuple
 from pydantic import BaseModel, Field
 
+from app.core.billing_pricing_ssot import CANONICAL_TIER_MONTHLY_PRICING_IDR
 from app.services.whatsapp_service import get_supabase
 from app.services.affiliate_service import affiliate_service
 
 logger = logging.getLogger("BILLING_SERVICE")
 
-# Standar Harga Tier Resmi Bulanan (Rupiah)
-TIER_MONTHLY_PRICING: Dict[str, int] = {
-    "FREE": 0,
-    "TRIAL": 0,
-    "SOLO_TRIAL": 0,
-    "SOLO": 149000,
-    "ADS_PERFORMANCE": 299000,
-    "ADS_PERF": 299000,
-    "PRO_SCALE": 349000,
-    "TEAM_SCALE": 749000,
-    "ENTERPRISE": 1490000,
-}
+# Standar Harga Tier Resmi Bulanan (Rupiah) - SSOT Terpusat
+TIER_MONTHLY_PRICING: Dict[str, int] = CANONICAL_TIER_MONTHLY_PRICING_IDR
 
 
 class ProrationResult(BaseModel):

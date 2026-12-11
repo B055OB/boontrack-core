@@ -70,11 +70,11 @@ def get_tenant_subscription_state(slug_or_id: str) -> Dict[str, Any]:
         supabase = None
 
     if not supabase:
-        # Fallback to permissive if DB unavailable
+        # Fail-closed when subscription DB is unavailable
         return {
-            "is_suspended": False,
-            "subscription_status": "active",
-            "reason": None,
+            "is_suspended": True,
+            "subscription_status": "suspended",
+            "reason": "Layanan verifikasi langganan tidak tersedia (fail-closed).",
         }
 
     try:
@@ -191,9 +191,9 @@ def get_tenant_subscription_state(slug_or_id: str) -> Dict[str, Any]:
     except Exception as exc:
         logger.error(f"Error checking subscription status for {clean_target}: {exc}")
         return {
-            "is_suspended": False,
-            "subscription_status": "active",
-            "reason": None,
+            "is_suspended": True,
+            "subscription_status": "suspended",
+            "reason": "Gagal memverifikasi status langganan (fail-closed).",
         }
 
 

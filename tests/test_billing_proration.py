@@ -62,16 +62,16 @@ async def test_prorata_formula_exact_calculation():
     Test 1: Memverifikasi formula resmi prorata:
     tagihan = round((sisa_hari / 30) * (harga_tier_baru - harga_tier_lama))
     """
-    # SOLO (149.000) -> PRO_SCALE (349.000) = Selisih 200.000
+    # SOLO (199.000) -> PRO_SCALE (299.000) = Selisih 100.000
     # 15 hari sisa
     old_p, new_p, amt_15 = billing_service.calculate_proration("SOLO", "PRO_SCALE", 15)
-    assert old_p == 149000
-    assert new_p == 349000
-    assert amt_15 == 100000  # (15/30) * 200.000
+    assert old_p == 199000
+    assert new_p == 299000
+    assert amt_15 == 50000  # (15/30) * 100.000
 
     # 30 hari sisa (full cycle)
     _, _, amt_30 = billing_service.calculate_proration("SOLO", "PRO_SCALE", 30)
-    assert amt_30 == 200000
+    assert amt_30 == 100000
 
     # 0 hari sisa
     _, _, amt_0 = billing_service.calculate_proration("SOLO", "PRO_SCALE", 0)
@@ -81,10 +81,10 @@ async def test_prorata_formula_exact_calculation():
     _, _, amt_downgrade = billing_service.calculate_proration("PRO_SCALE", "SOLO", 15)
     assert amt_downgrade == 0
 
-    # SOLO (149.000) -> TEAM_SCALE (749.000) = Selisih 600.000
-    # 10 hari sisa -> (10/30) * 600.000 = 200.000
+    # SOLO (199.000) -> TEAM_SCALE (499.000) = Selisih 300.000
+    # 10 hari sisa -> (10/30) * 300.000 = 100.000
     _, _, amt_team = billing_service.calculate_proration("SOLO", "TEAM_SCALE", 10)
-    assert amt_team == 200000
+    assert amt_team == 100000
 
 
 @pytest.mark.asyncio
@@ -103,7 +103,7 @@ async def test_billing_cycle_renewal_date_preserved():
     assert result.days_remaining == 20
     assert result.status == "pending"
     assert result.invoice_type == "UPGRADE_PRORATION"
-    assert result.prorated_amount == round((20 / 30.0) * (349000 - 149000))
+    assert result.prorated_amount == round((20 / 30.0) * (299000 - 199000))
     # Tanggal renewal tetap utuh
     assert result.renewal_date is not None
 
@@ -125,7 +125,7 @@ async def test_invoice_creation_and_payment_webhook_lifecycle():
     )
     invoice_id = proration.invoice_id
     assert proration.status == "pending"
-    assert proration.prorated_amount == 100000
+    assert proration.prorated_amount == 50000
 
     invoice = billing_service.get_invoice(invoice_id)
     assert invoice is not None
@@ -137,7 +137,7 @@ async def test_invoice_creation_and_payment_webhook_lifecycle():
     assert pay_res["success"] is True
     assert pay_res["status"] == "paid"
     assert pay_res["new_tier"] == "PRO_SCALE"
-    assert pay_res["amount_paid"] == 100000
+    assert pay_res["amount_paid"] == 50000
 
     # 3. Verifikasi status invoice terupdate
     updated_inv = billing_service.get_invoice(invoice_id)
@@ -148,7 +148,7 @@ async def test_invoice_creation_and_payment_webhook_lifecycle():
     comm = pay_res.get("commission_entry")
     assert comm is not None
     assert comm["status"] == "HOLDING"
-    assert comm["amount"] == 20000.0  # 20% dari Rp 100.000 kas terkumpul
+    assert comm["amount"] == 10000.0  # 20% dari Rp 50.000 kas terkumpul
     assert "Komisi Upgrade ke [PRO_SCALE] (Prorata [15] Hari)" in comm["description"]
 
 
