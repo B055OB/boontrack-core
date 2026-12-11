@@ -62,16 +62,16 @@ async def test_prorata_formula_exact_calculation():
     Test 1: Memverifikasi formula resmi prorata:
     tagihan = round((sisa_hari / 30) * (harga_tier_baru - harga_tier_lama))
     """
-    # SOLO (199.000) -> PRO_SCALE (299.000) = Selisih 100.000
+    # SOLO (99.000) -> PRO_SCALE (299.000) = Selisih 200.000
     # 15 hari sisa
     old_p, new_p, amt_15 = billing_service.calculate_proration("SOLO", "PRO_SCALE", 15)
-    assert old_p == 199000
+    assert old_p == 99000
     assert new_p == 299000
-    assert amt_15 == 50000  # (15/30) * 100.000
+    assert amt_15 == 100000  # (15/30) * 200.000
 
     # 30 hari sisa (full cycle)
     _, _, amt_30 = billing_service.calculate_proration("SOLO", "PRO_SCALE", 30)
-    assert amt_30 == 100000
+    assert amt_30 == 200000
 
     # 0 hari sisa
     _, _, amt_0 = billing_service.calculate_proration("SOLO", "PRO_SCALE", 0)
@@ -81,17 +81,18 @@ async def test_prorata_formula_exact_calculation():
     _, _, amt_downgrade = billing_service.calculate_proration("PRO_SCALE", "SOLO", 15)
     assert amt_downgrade == 0
 
-    # SOLO (199.000) -> TEAM_SCALE (499.000) = Selisih 300.000
-    # 10 hari sisa -> (10/30) * 300.000 = 100.000
+    # SOLO (99.000) -> TEAM_SCALE (499.000) = Selisih 400.000
+    # 10 hari sisa -> (10/30) * 400.000 = 133.333
     _, _, amt_team = billing_service.calculate_proration("SOLO", "TEAM_SCALE", 10)
-    assert amt_team == 100000
+    assert amt_team == 133333
 
 
 @pytest.mark.asyncio
-async def test_billing_cycle_renewal_date_preserved():
+async def test_billing_cycle_renewal_date_preserved(monkeypatch):
     """
     Test 2: Memverifikasi bahwa tanggal renewal (billing cycle) TIDAK BERUBAH saat upgrade prorata.
     """
+    monkeypatch.setenv("SAAS_BILLING_STAGE3_HOLD", "false")
     future_renewal = (datetime.now(timezone.utc) + timedelta(days=20)).isoformat()
     result = await billing_service.calculate_upgrade_proration(
         tenant_id_or_slug="test_tenant_cycle",
@@ -103,19 +104,20 @@ async def test_billing_cycle_renewal_date_preserved():
     assert result.days_remaining == 20
     assert result.status == "pending"
     assert result.invoice_type == "UPGRADE_PRORATION"
-    assert result.prorated_amount == round((20 / 30.0) * (299000 - 199000))
+    assert result.prorated_amount == round((20 / 30.0) * (299000 - 99000))
     # Tanggal renewal tetap utuh
     assert result.renewal_date is not None
 
 
 @pytest.mark.asyncio
-async def test_invoice_creation_and_payment_webhook_lifecycle():
+async def test_invoice_creation_and_payment_webhook_lifecycle(monkeypatch):
     """
     Test 3 & 4: Memverifikasi pembuatan invoice 'pending' dan event hook webhook saat pembayaran lunas:
     1. Status invoice menjadi 'paid'.
     2. Tier tenant diperbarui seketika.
     3. Komisi affiliate dicatat ke ledger dengan status 'HOLDING'.
     """
+    monkeypatch.setenv("SAAS_BILLING_STAGE3_HOLD", "false")
     # 1. Generate Invoice Prorata
     proration = await billing_service.calculate_upgrade_proration(
         tenant_id_or_slug="tenant_prorata_webhook_test",
@@ -125,7 +127,7 @@ async def test_invoice_creation_and_payment_webhook_lifecycle():
     )
     invoice_id = proration.invoice_id
     assert proration.status == "pending"
-    assert proration.prorated_amount == 50000
+    assert proration.prorated_amount == 100000
 
     invoice = billing_service.get_invoice(invoice_id)
     assert invoice is not None
@@ -137,7 +139,7 @@ async def test_invoice_creation_and_payment_webhook_lifecycle():
     assert pay_res["success"] is True
     assert pay_res["status"] == "paid"
     assert pay_res["new_tier"] == "PRO_SCALE"
-    assert pay_res["amount_paid"] == 50000
+    assert pay_res["amount_paid"] == 100000
 
     # 3. Verifikasi status invoice terupdate
     updated_inv = billing_service.get_invoice(invoice_id)
@@ -148,7 +150,7 @@ async def test_invoice_creation_and_payment_webhook_lifecycle():
     comm = pay_res.get("commission_entry")
     assert comm is not None
     assert comm["status"] == "HOLDING"
-    assert comm["amount"] == 10000.0  # 20% dari Rp 50.000 kas terkumpul
+    assert comm["amount"] == 20000.0  # 20% dari Rp 100.000 kas terkumpul
     assert "Komisi Upgrade ke [PRO_SCALE] (Prorata [15] Hari)" in comm["description"]
 
 
@@ -183,7 +185,7 @@ async def test_affiliate_commission_strict_cash_collected():
 
 
 @pytest.mark.asyncio
-async def test_prorated_upgrade_blocks_non_class_1_affiliate_zero_commission():
+async def test_prorated_upgrade_blocks_non_class_1_affiliate_zero_commission(monkeypatch):
     """
     Test 6 (CTO-PR24-REVIEW-003 Blocker B):
     End-to-end regression test verifying that prorated upgrade flow and writer
@@ -191,6 +193,7 @@ async def test_prorated_upgrade_blocks_non_class_1_affiliate_zero_commission():
     block non-Class 1 affiliates and Class 1 records missing positive identity link proof,
     producing 0 commission rows in `affiliate_commissions` and `self._commissions`.
     """
+    monkeypatch.setenv("SAAS_BILLING_STAGE3_HOLD", "false")
     comm_upserts = []
     mock_sb = MagicMock()
 

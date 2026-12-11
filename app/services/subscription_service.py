@@ -37,13 +37,13 @@ def get_tier_base_price(tier_name: str) -> int:
     """Mendapatkan harga dasar bulanan paket langganan resmi."""
     canonical = normalize_tier_name(tier_name)
     if canonical == "CHECKOUT_LITE":
-        return 59000
+        return 0
     if canonical == "ENTERPRISE":
         return 499000
     if canonical == "PRO_SCALE":
         return 299000
     if canonical == "STARTER":
-        return 199000
+        return 99000
     if canonical == "FREE":
         return 0
     return get_plan_pricing(canonical.lower())
@@ -241,7 +241,7 @@ def get_plan_pricing(plan_tier: str, amount: Optional[int] = None) -> int:
         return PLAN_PRICING[clean_tier]
     if amount and isinstance(amount, (int, float)) and amount > 0:
         return int(amount)
-    return 199000
+    return 99000
 
 
 async def create_subscription_invoice(
