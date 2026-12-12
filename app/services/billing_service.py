@@ -54,6 +54,7 @@ class ProrationResult(BaseModel):
     renewal_date: Optional[str]
     invoice_id: str
     invoice_type: str = "UPGRADE_PRORATION"
+    billing_mode: str = "UPGRADE_PRORATION"
     status: str = "pending"
     summary_message: str
 
@@ -117,6 +118,8 @@ class BillingService:
         tenant_id = clean_key
         tenant_slug = clean_key
         renewal_date_iso = None
+        tenant_status_db = ""
+        meta: Dict[str, Any] = {}
 
         if override_current_tier is not None and override_days_remaining is not None:
             current_tier = override_current_tier.strip().upper()
@@ -137,7 +140,7 @@ class BillingService:
                     is_uuid = False
 
                 query = supabase.table("tenants").select(
-                    "id, slug, tier, subscription_ends_at, trial_ends_at, metadata"
+                    "id, slug, tier, status, subscription_ends_at, trial_ends_at, metadata"
                 )
                 if is_uuid:
                     t_res = query.eq("id", clean_key).maybe_single().execute()
@@ -157,6 +160,8 @@ class BillingService:
             t_data = t_res.data
             tenant_id = t_data.get("id") or clean_key
             tenant_slug = t_data.get("slug") or clean_key
+            tenant_status_db = str(t_data.get("status") or "").strip().lower()
+            meta = t_data.get("metadata") if isinstance(t_data.get("metadata"), dict) else {}
             current_tier = (override_current_tier or t_data.get("tier") or "CHECKOUT_LITE").strip().upper()
 
             if override_days_remaining is not None:
@@ -180,17 +185,35 @@ class BillingService:
         if not renewal_date_iso:
             renewal_date_iso = (datetime.now(timezone.utc) + timedelta(days=days_remaining)).isoformat()
 
-        # 2. Eksekusi Formula Prorata
-        old_price, new_price, prorated_amount = self.calculate_proration(
-            current_tier=current_tier,
-            new_tier=clean_target_tier,
-            days_remaining=days_remaining,
+        # 2. Penentuan Mode Transaksi Otoritatif di Core (jangan percaya flag client/Inbox)
+        meta_sub_status = str(meta.get("subscription_status") or "").strip().lower()
+        is_trial_tenant = (
+            tenant_status_db == "trial"
+            or meta_sub_status == "trial"
+            or bool(meta.get("is_trial"))
+            or current_tier in ("FREE", "TRIAL")
         )
+        old_price = self.get_tier_price(current_tier)
+        new_price = self.get_tier_price(clean_target_tier)
+
+        if is_trial_tenant and new_price > 0:
+            billing_mode = "TRIAL_CONVERSION"
+            prorated_amount = int(new_price)
+        elif current_tier == clean_target_tier and new_price > 0:
+            billing_mode = "SAME_TIER_RENEWAL"
+            prorated_amount = int(new_price)
+        else:
+            billing_mode = "UPGRADE_PRORATION"
+            old_price, new_price, prorated_amount = self.calculate_proration(
+                current_tier=current_tier,
+                new_tier=clean_target_tier,
+                days_remaining=days_remaining,
+            )
 
         if read_only_preview:
             summary = (
-                f"Preview upgrade dari {current_tier} ke {clean_target_tier} (Sisa {days_remaining} hari). "
-                f"Estimasi Prorata: Rp {prorated_amount:,.0f}. Tanggal perpanjangan tetap: {renewal_date_iso[:10]}."
+                f"Preview {billing_mode} dari {current_tier} ke {clean_target_tier} (Sisa {days_remaining} hari). "
+                f"Estimasi Tagihan: Rp {prorated_amount:,.0f}. Tanggal perpanjangan tetap: {renewal_date_iso[:10]}."
             )
             return ProrationResult(
                 tenant_id=str(tenant_id),
@@ -204,7 +227,8 @@ class BillingService:
                 prorated_amount=prorated_amount,
                 renewal_date=renewal_date_iso,
                 invoice_id="",
-                invoice_type="UPGRADE_PRORATION_PREVIEW",
+                invoice_type=f"{billing_mode}_PREVIEW" if billing_mode != "UPGRADE_PRORATION" else "UPGRADE_PRORATION_PREVIEW",
+                billing_mode=billing_mode,
                 status="preview",
                 summary_message=summary,
             )
@@ -230,7 +254,8 @@ class BillingService:
             "amount_paid": 0,
             "renewal_date": renewal_date_iso,
             "status": "pending",
-            "invoice_type": "UPGRADE_PRORATION",
+            "invoice_type": billing_mode,
+            "billing_mode": billing_mode,
             "created_at": datetime.now(timezone.utc).isoformat(),
         }
 
@@ -268,7 +293,8 @@ class BillingService:
             prorated_amount=prorated_amount,
             renewal_date=renewal_date_iso,
             invoice_id=invoice_id,
-            invoice_type="UPGRADE_PRORATION",
+            invoice_type=billing_mode,
+            billing_mode=billing_mode,
             status="pending",
             summary_message=summary,
         )

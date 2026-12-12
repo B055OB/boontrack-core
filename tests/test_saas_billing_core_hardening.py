@@ -62,10 +62,11 @@ def _build_test_app() -> TestClient:
 class _DurableInMemorySupabaseStub:
     """Simulates durable PostgreSQL/Supabase tables across instances and restarts."""
 
-    def __init__(self, tenants_rows: List[Dict[str, Any]]):
+    def __init__(self, tenants_rows: List[Dict[str, Any]], *, fail_invoice_update: bool = False):
         self.tenants = list(tenants_rows)
         self.saas_billing_invoices: List[Dict[str, Any]] = []
         self.payment_intents: List[Dict[str, Any]] = []
+        self.fail_invoice_update = fail_invoice_update
 
     def table(self, name: str):
         return _TableQueryStub(self, name)
@@ -137,6 +138,8 @@ class _TableQueryStub:
             return MagicMock(data=[dict(self._payload)])
 
         if self._op == "update":
+            if self._table == "saas_billing_invoices" and self._db.fail_invoice_update:
+                raise RuntimeError("Simulated DB update failure after provider call")
             updated = []
             for r in rows:
                 if all(str(r.get(k, "")).lower() == str(v).lower() for k, v in self._filters.items()):
@@ -384,3 +387,431 @@ def test_7_subscription_guard_fail_closed_and_no_hardcoded_entitlements():
         resp = get_entitlements_endpoint("onlineboost")
         assert resp["plan_id"] == "starter"
         assert resp["max_seats"] == 1
+
+
+def test_8_authoritative_billing_modes_trial_conversion_same_tier_renewal_and_upgrade_proration():
+    """
+    P1: Core menentukan billing_mode langsung dari DB tenant (mengabaikan flag client/Inbox):
+    - TRIAL_CONVERSION: tenant trial -> paket berbayar = harga penuh 1 siklus.
+    - SAME_TIER_RENEWAL: tier aktif sama dengan tier target = harga penuh 1 siklus (bukan Rp0).
+    - UPGRADE_PRORATION: upgrade antar-tier berbayar = prorata sisa hari.
+    """
+    client = _build_test_app()
+    sub_end_15d = (datetime.now(timezone.utc) + timedelta(days=15, hours=1)).isoformat()
+    trial_end_5d = (datetime.now(timezone.utc) + timedelta(days=5, hours=1)).isoformat()
+
+    t_trial_id = str(uuid.uuid4())
+    t_renew_id = str(uuid.uuid4())
+    t_upg_id = str(uuid.uuid4())
+
+    db = _DurableInMemorySupabaseStub([
+        {
+            "id": t_trial_id,
+            "slug": "toko-trial",
+            "tier": "FREE",
+            "status": "trial",
+            "trial_ends_at": trial_end_5d,
+            "metadata": {"is_trial": True},
+        },
+        {
+            "id": t_renew_id,
+            "slug": "toko-renew",
+            "tier": "SOLO",
+            "status": "active",
+            "subscription_ends_at": sub_end_15d,
+            "metadata": {},
+        },
+        {
+            "id": t_upg_id,
+            "slug": "toko-upgrade",
+            "tier": "SOLO",
+            "status": "active",
+            "subscription_ends_at": sub_end_15d,
+            "metadata": {},
+        },
+    ])
+
+    with patch("app.services.billing_service.get_supabase", return_value=db):
+        # a) TRIAL_CONVERSION (even if client sends spoofed is_trial=False / days_remaining=5)
+        raw_trial = json.dumps({"tenant_id": t_trial_id, "new_tier": "PRO_SCALE", "is_trial": False, "days_remaining": 1})
+        r_trial = client.post(
+            "/api/v1/billing/prorate-upgrade",
+            content=raw_trial,
+            headers=create_inter_service_signed_headers(
+                t_trial_id, body=raw_trial, request_id=f"req-{uuid.uuid4().hex}"
+            ),
+        )
+        assert r_trial.status_code == 200
+        d_trial = r_trial.json()
+        assert d_trial["billing_mode"] == "TRIAL_CONVERSION"
+        assert d_trial["prorated_amount"] == 299000
+        assert d_trial["status"] == "preview"
+
+        # b) SAME_TIER_RENEWAL (SOLO -> SOLO = 99000, bukan 0)
+        raw_renew = json.dumps({"tenant_id": t_renew_id, "new_tier": "SOLO", "is_renewal": False})
+        r_renew = client.post(
+            "/api/v1/billing/prorate-upgrade",
+            content=raw_renew,
+            headers=create_inter_service_signed_headers(
+                t_renew_id, body=raw_renew, request_id=f"req-{uuid.uuid4().hex}"
+            ),
+        )
+        assert r_renew.status_code == 200
+        d_renew = r_renew.json()
+        assert d_renew["billing_mode"] == "SAME_TIER_RENEWAL"
+        assert d_renew["prorated_amount"] == 99000
+        assert d_renew["status"] == "preview"
+
+        # c) UPGRADE_PRORATION (SOLO -> PRO_SCALE sisa 15 hari = 100000)
+        raw_upg = json.dumps({"tenant_id": t_upg_id, "new_tier": "PRO_SCALE", "is_trial": True})
+        r_upg = client.post(
+            "/api/v1/billing/prorate-upgrade",
+            content=raw_upg,
+            headers=create_inter_service_signed_headers(
+                t_upg_id, body=raw_upg, request_id=f"req-{uuid.uuid4().hex}"
+            ),
+        )
+        assert r_upg.status_code == 200
+        d_upg = r_upg.json()
+        assert d_upg["billing_mode"] == "UPGRADE_PRORATION"
+        assert d_upg["prorated_amount"] == 100000
+        assert d_upg["status"] == "preview"
+
+
+def test_9_topup_idempotency_fingerprint_conflict_and_stored_row_projection(monkeypatch):
+    monkeypatch.setenv("SAAS_BILLING_STAGE3_HOLD", "false")
+    client = _build_test_app()
+    tenant_uuid = str(uuid.uuid4())
+    db = _DurableInMemorySupabaseStub([
+        {"id": tenant_uuid, "slug": "toko-fp", "name": "Toko FP", "metadata": {}}
+    ])
+    mock_xendit = MagicMock()
+    mock_xendit.create_invoice = AsyncMock(
+        return_value={"id": "xnd_fp_100", "invoice_url": "https://checkout.xendit.co/web/xnd_fp_100"}
+    )
+
+    idemp_key = f"fp-key-{uuid.uuid4().hex}"
+    b1 = json.dumps({"tenant_id": tenant_uuid, "package_id": "topup_100"})
+    b2_diff = json.dumps({"tenant_id": tenant_uuid, "package_id": "topup_250"})
+
+    with patch("app.services.xendit_service.xendit_service", mock_xendit), \
+         patch("app.services.whatsapp_service.get_supabase", return_value=db):
+        h1 = create_inter_service_signed_headers(tenant_uuid, body=b1, request_id=f"req-{uuid.uuid4().hex}")
+        h1["Idempotency-Key"] = idemp_key
+        r1 = client.post("/api/v1/billing/topup-session", content=b1, headers=h1)
+        assert r1.status_code == 200
+        assert r1.json()["package_id"] == "topup_100"
+
+        # Reuse same key with different package_id -> 409 IDEMPOTENCY_KEY_REUSED_WITH_DIFFERENT_REQUEST
+        h2 = create_inter_service_signed_headers(tenant_uuid, body=b2_diff, request_id=f"req-{uuid.uuid4().hex}")
+        h2["Idempotency-Key"] = idemp_key
+        r2 = client.post("/api/v1/billing/topup-session", content=b2_diff, headers=h2)
+        assert r2.status_code == 409
+        assert r2.json()["detail"]["error"] == "IDEMPOTENCY_KEY_REUSED_WITH_DIFFERENT_REQUEST"
+
+        # Retry same key & same package -> returns stored DB row values
+        h3 = create_inter_service_signed_headers(tenant_uuid, body=b1, request_id=f"req-{uuid.uuid4().hex}")
+        h3["Idempotency-Key"] = idemp_key
+        r3 = client.post("/api/v1/billing/topup-session", content=b1, headers=h3)
+        assert r3.status_code == 200
+        d3 = r3.json()
+        assert d3["idempotent"] is True
+        assert d3["package_id"] == "topup_100"
+        assert d3["sessions"] == 100
+        assert d3["amount"] == 49000
+        assert d3["invoice_id"] == "xnd_fp_100"
+        assert d3["invoice_url"] == "https://checkout.xendit.co/web/xnd_fp_100"
+        mock_xendit.create_invoice.assert_awaited_once()
+
+
+def test_10_topup_xendit_timeout_provider_unknown_and_external_id_reconciliation(monkeypatch):
+    monkeypatch.setenv("SAAS_BILLING_STAGE3_HOLD", "false")
+    client = _build_test_app()
+    tenant_uuid = str(uuid.uuid4())
+    db = _DurableInMemorySupabaseStub([
+        {"id": tenant_uuid, "slug": "toko-rec", "name": "Toko Rec", "metadata": {}}
+    ])
+
+    mock_xendit = MagicMock()
+    mock_xendit.create_invoice = AsyncMock(side_effect=TimeoutError("Xendit HTTP timeout"))
+    idemp_key = f"rec-key-{uuid.uuid4().hex}"
+    body = json.dumps({"tenant_id": tenant_uuid, "package_id": "topup_100"})
+
+    with patch("app.services.xendit_service.xendit_service", mock_xendit), \
+         patch("app.services.whatsapp_service.get_supabase", return_value=db):
+        h1 = create_inter_service_signed_headers(tenant_uuid, body=body, request_id=f"req-{uuid.uuid4().hex}")
+        h1["Idempotency-Key"] = idemp_key
+        r1 = client.post("/api/v1/billing/topup-session", content=body, headers=h1)
+        assert r1.status_code == 502
+        assert r1.json()["detail"]["error"] == "TOPUP_PROVIDER_UNKNOWN"
+        assert db.saas_billing_invoices[0]["status"] == "PROVIDER_UNKNOWN"
+        stored_ext_id = db.saas_billing_invoices[0]["external_id"]
+
+        # Retry: reconciliation by external_id finds existing invoice on Xendit -> recovers to PENDING & returns 200
+        mock_xendit.get_invoice_by_external_id = AsyncMock(
+            return_value={
+                "id": "xnd_recovered_100",
+                "external_id": stored_ext_id,
+                "invoice_url": "https://checkout.xendit.co/web/xnd_recovered_100",
+                "status": "PENDING",
+            }
+        )
+        h2 = create_inter_service_signed_headers(tenant_uuid, body=body, request_id=f"req-{uuid.uuid4().hex}")
+        h2["Idempotency-Key"] = idemp_key
+        r2 = client.post("/api/v1/billing/topup-session", content=body, headers=h2)
+        assert r2.status_code == 200
+        d2 = r2.json()
+        assert d2["idempotent"] is True
+        assert d2["invoice_id"] == "xnd_recovered_100"
+        assert d2["invoice_url"] == "https://checkout.xendit.co/web/xnd_recovered_100"
+        assert db.saas_billing_invoices[0]["status"] == "PENDING"
+        mock_xendit.get_invoice_by_external_id.assert_awaited_once_with(stored_ext_id)
+        mock_xendit.create_invoice.assert_awaited_once()
+
+
+def test_11_topup_db_update_failure_after_xendit_and_pending_provider_retry_never_return_200(monkeypatch):
+    monkeypatch.setenv("SAAS_BILLING_STAGE3_HOLD", "false")
+    client = _build_test_app()
+    tenant_uuid = str(uuid.uuid4())
+    db = _DurableInMemorySupabaseStub(
+        [{"id": tenant_uuid, "slug": "toko-fail", "name": "Toko Fail", "metadata": {}}],
+        fail_invoice_update=True,
+    )
+    mock_xendit = MagicMock()
+    mock_xendit.create_invoice = AsyncMock(
+        return_value={"id": "xnd_ok_but_db_fail", "invoice_url": "https://checkout.xendit.co/web/xnd_ok_but_db_fail"}
+    )
+
+    idemp_key = f"fail-upd-{uuid.uuid4().hex}"
+    body = json.dumps({"tenant_id": tenant_uuid, "package_id": "topup_100"})
+
+    with patch("app.services.xendit_service.xendit_service", mock_xendit), \
+         patch("app.services.whatsapp_service.get_supabase", return_value=db):
+        h1 = create_inter_service_signed_headers(tenant_uuid, body=body, request_id=f"req-{uuid.uuid4().hex}")
+        h1["Idempotency-Key"] = idemp_key
+        r1 = client.post("/api/v1/billing/topup-session", content=body, headers=h1)
+        assert r1.status_code == 503
+        assert r1.json()["detail"]["error"] == "TOPUP_PERSISTENCE_FAILED_AFTER_PROVIDER"
+
+        # Retry while row is still PENDING_PROVIDER with no invoice_url/qr_string -> NEVER returns 200
+        h2 = create_inter_service_signed_headers(tenant_uuid, body=body, request_id=f"req-{uuid.uuid4().hex}")
+        h2["Idempotency-Key"] = idemp_key
+        r2 = client.post("/api/v1/billing/topup-session", content=body, headers=h2)
+        assert r2.status_code == 409
+        assert r2.json()["detail"]["error"] == "TOPUP_IN_PROGRESS_PENDING_PROVIDER"
+
+
+def test_12_postgres_live_concurrent_topup_idempotency_race_and_unique_constraint(monkeypatch):
+    """
+    Live disposable PostgreSQL proof:
+    - Verifies uq_saas_billing_invoices_tenant_idempotency constraint exists in pg_constraint.
+    - Runs 2 concurrent POST /api/v1/billing/topup-session requests against real PostgreSQL.
+    - Proves only 1 DB claim wins and xendit_service.create_invoice is called at most once.
+    """
+    from concurrent.futures import ThreadPoolExecutor
+    from app.core.database import get_db_connection
+    from app.core.security.test_isolation_guard import is_disposable_services_required
+
+    try:
+        probe_conn = get_db_connection()
+    except Exception as conn_err:
+        if is_disposable_services_required():
+            raise
+        pytest.skip(f"Disposable PostgreSQL unavailable locally: {conn_err}")
+        return
+
+    monkeypatch.setenv("SAAS_BILLING_STAGE3_HOLD", "false")
+    tenant_uuid = str(uuid.uuid4())
+    tenant_slug = f"toko-pg-race-{uuid.uuid4().hex[:8]}"
+    idemp_key = f"pg-race-key-{uuid.uuid4().hex}"
+
+    # Verify unique constraint exists in PostgreSQL
+    with probe_conn.cursor() as cur:
+        cur.execute(
+            """
+            SELECT 1 FROM pg_constraint
+            WHERE conname = 'uq_saas_billing_invoices_tenant_idempotency'
+              AND conrelid = 'public.saas_billing_invoices'::regclass;
+            """
+        )
+        assert cur.fetchone() is not None, "Missing uq_saas_billing_invoices_tenant_idempotency in PostgreSQL"
+
+        cur.execute(
+            """
+            INSERT INTO public.tenants (id, name, slug, tier, status, is_active)
+            VALUES (%s, %s, %s, 'SOLO', 'ACTIVE', true);
+            """,
+            (tenant_uuid, f"Store {tenant_slug}", tenant_slug),
+        )
+    probe_conn.commit()
+    probe_conn.close()
+
+    class _PgTableQuery:
+        def __init__(self, table_name: str):
+            self._table = table_name
+            self._op = "select"
+            self._payload: Any = None
+            self._filters: Dict[str, Any] = {}
+
+        def select(self, *_args):
+            self._op = "select"
+            return self
+
+        def eq(self, col: str, val: Any):
+            self._filters[col] = val
+            return self
+
+        def limit(self, _n: int):
+            return self
+
+        def maybe_single(self):
+            return self
+
+        def insert(self, payload: Dict[str, Any]):
+            self._op = "insert"
+            self._payload = payload
+            return self
+
+        def update(self, payload: Dict[str, Any]):
+            self._op = "update"
+            self._payload = payload
+            return self
+
+        def execute(self):
+            conn = get_db_connection()
+            try:
+                with conn.cursor() as cur:
+                    if self._table == "tenants" and self._op == "select":
+                        cur.execute(
+                            "SELECT id::text, name, slug, metadata FROM public.tenants WHERE id::text = %s LIMIT 1;",
+                            (str(self._filters["id"]),),
+                        )
+                        r = cur.fetchone()
+                        if not r:
+                            return MagicMock(data=None)
+                        return MagicMock(data={"id": r[0], "name": r[1], "slug": r[2], "metadata": r[3] or {}})
+
+                    if self._table == "saas_billing_invoices" and self._op == "select":
+                        cur.execute(
+                            """
+                            SELECT external_id, xendit_invoice_id, invoice_url, qr_string, status,
+                                   target_code, gross_amount, request_fingerprint, metadata
+                            FROM public.saas_billing_invoices
+                            WHERE tenant_id = %s AND idempotency_key = %s
+                            LIMIT 1;
+                            """,
+                            (str(self._filters["tenant_id"]), str(self._filters["idempotency_key"])),
+                        )
+                        r = cur.fetchone()
+                        if not r:
+                            return MagicMock(data=[])
+                        return MagicMock(data=[{
+                            "external_id": r[0],
+                            "xendit_invoice_id": r[1],
+                            "invoice_url": r[2],
+                            "qr_string": r[3],
+                            "status": r[4],
+                            "target_code": r[5],
+                            "gross_amount": r[6],
+                            "request_fingerprint": r[7],
+                            "metadata": r[8] or {},
+                        }])
+
+                    if self._table == "saas_billing_invoices" and self._op == "insert":
+                        cur.execute(
+                            """
+                            INSERT INTO public.saas_billing_invoices
+                                (tenant_id, idempotency_key, request_fingerprint, external_id,
+                                 target_type, target_code, gross_amount, status, metadata)
+                            VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s::jsonb);
+                            """,
+                            (
+                                self._payload["tenant_id"],
+                                self._payload["idempotency_key"],
+                                self._payload.get("request_fingerprint"),
+                                self._payload.get("external_id"),
+                                self._payload.get("target_type"),
+                                self._payload.get("target_code"),
+                                self._payload.get("gross_amount", 0),
+                                self._payload.get("status", "PENDING_PROVIDER"),
+                                json.dumps(self._payload.get("metadata") or {}),
+                            ),
+                        )
+                        conn.commit()
+                        return MagicMock(data=[self._payload])
+
+                    if self._table == "saas_billing_invoices" and self._op == "update":
+                        cur.execute(
+                            """
+                            UPDATE public.saas_billing_invoices
+                            SET xendit_invoice_id = COALESCE(%s, xendit_invoice_id),
+                                invoice_url = COALESCE(%s, invoice_url),
+                                qr_string = COALESCE(%s, qr_string),
+                                status = %s,
+                                updated_at = NOW()
+                            WHERE tenant_id = %s AND idempotency_key = %s;
+                            """,
+                            (
+                                self._payload.get("xendit_invoice_id"),
+                                self._payload.get("invoice_url"),
+                                self._payload.get("qr_string"),
+                                self._payload.get("status", "PENDING"),
+                                str(self._filters["tenant_id"]),
+                                str(self._filters["idempotency_key"]),
+                            ),
+                        )
+                        conn.commit()
+                        return MagicMock(data=[self._payload])
+                return MagicMock(data=[])
+            finally:
+                conn.close()
+
+    class _PgSupabaseAdapter:
+        def table(self, name: str):
+            return _PgTableQuery(name)
+
+    mock_xendit = MagicMock()
+    mock_xendit.create_invoice = AsyncMock(
+        return_value={"id": "xnd_pg_race_1", "invoice_url": "https://checkout.xendit.co/web/xnd_pg_race_1"}
+    )
+
+    body = json.dumps({"tenant_id": tenant_uuid, "package_id": "topup_100"})
+    adapter = _PgSupabaseAdapter()
+
+    def _fire_request():
+        c = _build_test_app()
+        h = create_inter_service_signed_headers(tenant_uuid, body=body, request_id=f"req-{uuid.uuid4().hex}")
+        h["Idempotency-Key"] = idemp_key
+        return c.post("/api/v1/billing/topup-session", content=body, headers=h)
+
+    try:
+        with patch("app.services.xendit_service.xendit_service", mock_xendit), \
+             patch("app.services.whatsapp_service.get_supabase", return_value=adapter):
+            with ThreadPoolExecutor(max_workers=2) as pool:
+                f1 = pool.submit(_fire_request)
+                f2 = pool.submit(_fire_request)
+                r1, r2 = f1.result(timeout=15), f2.result(timeout=15)
+
+        assert {r1.status_code, r2.status_code}.issubset({200, 409})
+        assert 200 in {r1.status_code, r2.status_code}
+        mock_xendit.create_invoice.assert_awaited_once()
+
+        check_conn = get_db_connection()
+        try:
+            with check_conn.cursor() as cur:
+                cur.execute(
+                    "SELECT count(*) FROM public.saas_billing_invoices WHERE tenant_id = %s AND idempotency_key = %s;",
+                    (tenant_uuid, idemp_key),
+                )
+                assert cur.fetchone()[0] == 1
+        finally:
+            check_conn.close()
+    finally:
+        cleanup_conn = get_db_connection()
+        try:
+            with cleanup_conn.cursor() as cur:
+                cur.execute("DELETE FROM public.saas_billing_invoices WHERE tenant_id = %s;", (tenant_uuid,))
+                cur.execute("DELETE FROM public.tenants WHERE id::text = %s;", (tenant_uuid,))
+            cleanup_conn.commit()
+        finally:
+            cleanup_conn.close()

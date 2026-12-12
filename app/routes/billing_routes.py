@@ -10,10 +10,12 @@ Architectural Authority:
 """
 
 import hashlib
+import inspect
 import time
 import logging
 import uuid
 from typing import Any, Dict, Optional
+import httpx
 from fastapi import APIRouter, Body, Depends, Header, HTTPException, Query, status
 from pydantic import BaseModel, Field
 
@@ -288,43 +290,294 @@ async def topup_session_endpoint(
     customer_email = payload.customer_email or meta.get("email")
 
     effective_idemp_key = str(idempotency_key_header or payload.idempotency_key or "").strip()
+    request_fingerprint = hashlib.sha256(
+        f"{clean_tenant_id}:{payload.package_id}:{amount}:{sessions}".encode("utf-8")
+    ).hexdigest()
     if effective_idemp_key:
         idemp_digest = hashlib.sha256(
-            f"{clean_tenant_id}:{payload.package_id}:{effective_idemp_key}".encode("utf-8")
+            f"{clean_tenant_id}:{effective_idemp_key}".encode("utf-8")
         ).hexdigest()[:16]
         external_id = f"TOPUP-{clean_slug}-{sessions}-{idemp_digest}"
     else:
         external_id = f"TOPUP-{clean_slug}-{sessions}-{int(time.time())}"
 
+    def _has_valid_payment_instrument(row: Dict[str, Any]) -> bool:
+        return bool(str(row.get("invoice_url") or "").strip() or str(row.get("qr_string") or "").strip())
+
+    def _assert_fingerprint_matches(row: Dict[str, Any]) -> None:
+        row_meta = row.get("metadata") if isinstance(row.get("metadata"), dict) else {}
+        stored_fp = row.get("request_fingerprint") or row_meta.get("request_fingerprint")
+        stored_pkg = row.get("target_code") or row_meta.get("package_id")
+        stored_amount = row.get("gross_amount")
+        if (
+            (stored_fp and str(stored_fp) != request_fingerprint)
+            or (stored_pkg and str(stored_pkg) != str(payload.package_id))
+            or (stored_amount is not None and int(stored_amount) != int(amount))
+        ):
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail={
+                    "error": "IDEMPOTENCY_KEY_REUSED_WITH_DIFFERENT_REQUEST",
+                    "message": "Idempotency-Key sudah digunakan untuk permintaan/paket berbeda.",
+                },
+            )
+
     def _build_topup_response(row: Dict[str, Any], *, idempotent: bool) -> Dict[str, Any]:
+        if not _has_valid_payment_instrument(row):
+            raise HTTPException(
+                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                detail={
+                    "error": "TOPUP_PAYMENT_INSTRUMENT_MISSING",
+                    "status": str(row.get("status") or "UNKNOWN").upper(),
+                    "message": "Instrumen pembayaran belum tersedia (fail-closed).",
+                },
+            )
+        row_meta = row.get("metadata") if isinstance(row.get("metadata"), dict) else {}
+        row_pkg = str(row.get("target_code") or row_meta.get("package_id") or "")
+        row_pkg_info = TOPUP_PACKAGE_CATALOG_SSOT.get(row_pkg) or {}
+        row_sessions = int(
+            row.get("sessions")
+            or row_meta.get("sessions")
+            or row_pkg_info.get("sessions")
+            or 0
+        )
+        row_amount = int(
+            row.get("gross_amount")
+            if row.get("gross_amount") is not None
+            else (row.get("amount") if row.get("amount") is not None else row_pkg_info.get("amount") or 0)
+        )
+        row_invoice_id = row.get("xendit_invoice_id") or row.get("invoice_id") or row.get("external_id")
+        row_invoice_url = row.get("invoice_url")
+        row_external_id = row.get("external_id") or external_id
+        row_status = str(row.get("status") or "PENDING").strip().upper()
         return {
             "status": "success",
-            "invoice_id": row.get("xendit_invoice_id") or row.get("invoice_id") or row.get("external_id") or external_id,
-            "invoice_url": row.get("invoice_url"),
-            "external_id": row.get("external_id") or external_id,
-            "sessions": sessions,
-            "amount": amount,
-            "package_id": payload.package_id,
+            "invoice_status": row_status,
+            "invoice_id": row_invoice_id,
+            "invoice_url": row_invoice_url,
+            "qr_string": row.get("qr_string"),
+            "external_id": row_external_id,
+            "sessions": row_sessions,
+            "amount": row_amount,
+            "package_id": row_pkg,
             "tenant_id": clean_tenant_id,
             "tenant_slug": clean_slug,
             "idempotency_key": effective_idemp_key or None,
             "idempotent": idempotent,
-            "message": f"Invoice Xendit untuk +{sessions} sesi AI berhasil diterbitkan.",
+            "message": f"Invoice Xendit untuk +{row_sessions} sesi AI berhasil diterbitkan.",
         }
+
+    def _mark_provider_unknown(target_external_id: str, err_code: str, err_msg: str) -> None:
+        if not effective_idemp_key:
+            return
+        try:
+            supabase.table("saas_billing_invoices").update({
+                "status": "PROVIDER_UNKNOWN",
+                "metadata": {
+                    "request_fingerprint": request_fingerprint,
+                    "package_id": payload.package_id,
+                    "sessions": sessions,
+                    "provider_error": err_code,
+                    "provider_error_message": str(err_msg)[:500],
+                },
+            }).eq("tenant_id", clean_tenant_id).eq("idempotency_key", effective_idemp_key).execute()
+        except Exception as mark_err:
+            logger.error(f"[TOPUP_MARK_PROVIDER_UNKNOWN_ERROR] {target_external_id}: {mark_err}")
+
+    async def _reconcile_xendit_by_external_id(target_external_id: str) -> Optional[Dict[str, Any]]:
+        lookup_fn = getattr(xendit_service, "get_invoice_by_external_id", None)
+        if callable(lookup_fn):
+            res_lookup = lookup_fn(target_external_id)
+            if inspect.isawaitable(res_lookup):
+                res_lookup = await res_lookup
+            return res_lookup if isinstance(res_lookup, dict) else None
+
+        api_url = getattr(xendit_service, "api_url", None)
+        get_auth_header = getattr(xendit_service, "get_auth_header", None)
+        if api_url and callable(get_auth_header):
+            headers = {"Authorization": get_auth_header()}
+            async with httpx.AsyncClient(timeout=15.0) as client:
+                resp = await client.get(
+                    f"{api_url}/v2/invoices",
+                    params={"external_id": target_external_id},
+                    headers=headers,
+                )
+            if resp.status_code == 404:
+                return None
+            if resp.status_code >= 400:
+                raise RuntimeError(f"Xendit reconciliation HTTP {resp.status_code}: {resp.text}")
+            items = resp.json()
+            if isinstance(items, list) and items:
+                return items[0]
+            if isinstance(items, dict) and items.get("id"):
+                return items
+            return None
+        return None
+
+    async def _handle_existing_topup_row(row: Dict[str, Any]) -> Dict[str, Any]:
+        _assert_fingerprint_matches(row)
+        row_status = str(row.get("status") or "").strip().upper()
+        row_external_id = str(row.get("external_id") or external_id)
+
+        if row_status == "PENDING_PROVIDER":
+            if _has_valid_payment_instrument(row):
+                return _build_topup_response(row, idempotent=True)
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail={
+                    "error": "TOPUP_IN_PROGRESS_PENDING_PROVIDER",
+                    "status": "PENDING_PROVIDER",
+                    "external_id": row_external_id,
+                    "message": "Pembuatan invoice sedang diproses oleh provider dan belum memiliki instrumen pembayaran valid.",
+                },
+            )
+
+        if row_status == "PROVIDER_UNKNOWN":
+            try:
+                existing_provider_inv = await _reconcile_xendit_by_external_id(row_external_id)
+            except Exception as rec_err:
+                logger.error(f"[TOPUP_RECONCILE_ERROR] {row_external_id}: {rec_err}")
+                raise HTTPException(
+                    status_code=status.HTTP_502_BAD_GATEWAY,
+                    detail={
+                        "error": "TOPUP_PROVIDER_UNKNOWN_RECOVERY_FAILED",
+                        "status": "PROVIDER_UNKNOWN",
+                        "external_id": row_external_id,
+                        "message": f"Gagal melakukan rekonsiliasi provider berdasarkan external_id: {rec_err}",
+                    },
+                )
+
+            if existing_provider_inv and (
+                existing_provider_inv.get("invoice_url")
+                or existing_provider_inv.get("web_pay_url")
+                or existing_provider_inv.get("qr_string")
+            ):
+                rec_url = existing_provider_inv.get("invoice_url") or existing_provider_inv.get("web_pay_url")
+                rec_qr = existing_provider_inv.get("qr_string")
+                rec_inv_id = existing_provider_inv.get("id") or row_external_id
+                prov_st = str(existing_provider_inv.get("status") or "PENDING").strip().upper()
+                mapped_status = "SETTLED" if prov_st in ("PAID", "SETTLED") else "PENDING"
+                try:
+                    supabase.table("saas_billing_invoices").update({
+                        "xendit_invoice_id": rec_inv_id,
+                        "invoice_url": rec_url,
+                        "qr_string": rec_qr,
+                        "status": mapped_status,
+                    }).eq("tenant_id", clean_tenant_id).eq("idempotency_key", effective_idemp_key).execute()
+                except Exception as rec_upd_err:
+                    logger.error(f"[TOPUP_RECONCILE_PERSIST_ERROR] {row_external_id}: {rec_upd_err}")
+                    raise HTTPException(
+                        status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                        detail={
+                            "error": "TOPUP_PERSISTENCE_FAILED_AFTER_PROVIDER",
+                            "external_id": row_external_id,
+                            "message": f"Rekonsiliasi provider berhasil namun gagal menyimpan ke DB: {rec_upd_err}",
+                        },
+                    )
+                merged = {
+                    **row,
+                    "xendit_invoice_id": rec_inv_id,
+                    "invoice_url": rec_url,
+                    "qr_string": rec_qr,
+                    "status": mapped_status,
+                }
+                return _build_topup_response(merged, idempotent=True)
+
+            # Provider confirmed no invoice exists for row_external_id -> safe to re-issue using stored DB values
+            row_meta = row.get("metadata") if isinstance(row.get("metadata"), dict) else {}
+            row_pkg = str(row.get("target_code") or row_meta.get("package_id") or payload.package_id)
+            row_pkg_info = TOPUP_PACKAGE_CATALOG_SSOT.get(row_pkg) or {}
+            row_sessions = int(row.get("sessions") or row_meta.get("sessions") or row_pkg_info.get("sessions") or sessions)
+            row_amount = int(row.get("gross_amount") if row.get("gross_amount") is not None else amount)
+            try:
+                reissued = await xendit_service.create_invoice(
+                    external_id=row_external_id,
+                    amount=row_amount,
+                    product_name=f"Top-Up Kuota Sesi AI (+{row_sessions} Sesi) - {tenant_name}",
+                    customer_phone=customer_phone,
+                    customer_email=customer_email,
+                    tenant_id=clean_slug,
+                )
+            except Exception as reissue_err:
+                _mark_provider_unknown(row_external_id, "XENDIT_REISSUE_FAILED", str(reissue_err))
+                raise HTTPException(
+                    status_code=status.HTTP_502_BAD_GATEWAY,
+                    detail={
+                        "error": "TOPUP_PROVIDER_UNKNOWN",
+                        "status": "PROVIDER_UNKNOWN",
+                        "external_id": row_external_id,
+                        "message": f"Gagal menerbitkan ulang invoice Xendit saat recovery: {reissue_err}",
+                    },
+                )
+
+            re_url = reissued.get("invoice_url") or reissued.get("web_pay_url")
+            re_qr = reissued.get("qr_string")
+            re_inv_id = reissued.get("id") or row_external_id
+            if not (str(re_url or "").strip() or str(re_qr or "").strip()):
+                _mark_provider_unknown(row_external_id, "INVALID_PROVIDER_RESPONSE", "Missing payment instrument")
+                raise HTTPException(
+                    status_code=status.HTTP_502_BAD_GATEWAY,
+                    detail={
+                        "error": "TOPUP_INVALID_PROVIDER_RESPONSE",
+                        "status": "PROVIDER_UNKNOWN",
+                        "external_id": row_external_id,
+                        "message": "Provider tidak mengembalikan instrumen pembayaran valid.",
+                    },
+                )
+            try:
+                supabase.table("saas_billing_invoices").update({
+                    "xendit_invoice_id": re_inv_id,
+                    "invoice_url": re_url,
+                    "qr_string": re_qr,
+                    "status": "PENDING",
+                }).eq("tenant_id", clean_tenant_id).eq("idempotency_key", effective_idemp_key).execute()
+            except Exception as re_upd_err:
+                logger.error(f"[TOPUP_REISSUE_PERSIST_ERROR] {row_external_id}: {re_upd_err}")
+                raise HTTPException(
+                    status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                    detail={
+                        "error": "TOPUP_PERSISTENCE_FAILED_AFTER_PROVIDER",
+                        "external_id": row_external_id,
+                        "message": f"Gagal menyimpan instrumen pembayaran hasil recovery ke DB: {re_upd_err}",
+                    },
+                )
+            merged = {
+                **row,
+                "xendit_invoice_id": re_inv_id,
+                "invoice_url": re_url,
+                "qr_string": re_qr,
+                "status": "PENDING",
+            }
+            return _build_topup_response(merged, idempotent=True)
+
+        if row_status in ("PENDING", "PAID", "SETTLED"):
+            return _build_topup_response(row, idempotent=True)
+
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail={
+                "error": f"TOPUP_INVOICE_{row_status or 'TERMINAL'}",
+                "status": row_status or "UNKNOWN",
+                "external_id": row_external_id,
+                "message": f"Invoice dengan idempotency key ini berstatus {row_status}.",
+            },
+        )
 
     # Durable & Atomic DB Idempotency Claim (zero in-memory cache)
     if effective_idemp_key:
         try:
             existing = (
                 supabase.table("saas_billing_invoices")
-                .select("external_id, xendit_invoice_id, invoice_url, status, target_code")
+                .select("*")
                 .eq("tenant_id", clean_tenant_id)
                 .eq("idempotency_key", effective_idemp_key)
                 .limit(1)
                 .execute()
             )
             if existing and existing.data:
-                return _build_topup_response(existing.data[0], idempotent=True)
+                return await _handle_existing_topup_row(existing.data[0])
+        except HTTPException:
+            raise
         except Exception as lookup_err:
             logger.error(f"[TOPUP_IDEMPOTENCY_LOOKUP_ERROR] {lookup_err}")
             raise HTTPException(
@@ -336,25 +589,31 @@ async def topup_session_endpoint(
             supabase.table("saas_billing_invoices").insert({
                 "tenant_id": clean_tenant_id,
                 "idempotency_key": effective_idemp_key,
+                "request_fingerprint": request_fingerprint,
                 "external_id": external_id,
                 "target_type": "TOPUP",
                 "target_code": payload.package_id,
                 "gross_amount": amount,
                 "status": "PENDING_PROVIDER",
+                "metadata": {
+                    "request_fingerprint": request_fingerprint,
+                    "package_id": payload.package_id,
+                    "sessions": sessions,
+                },
             }).execute()
         except Exception as claim_err:
             err_txt = str(claim_err).lower()
             if "23505" in err_txt or "duplicate" in err_txt or "unique" in err_txt:
                 existing_race = (
                     supabase.table("saas_billing_invoices")
-                    .select("external_id, xendit_invoice_id, invoice_url, status, target_code")
+                    .select("*")
                     .eq("tenant_id", clean_tenant_id)
                     .eq("idempotency_key", effective_idemp_key)
                     .limit(1)
                     .execute()
                 )
                 if existing_race and existing_race.data:
-                    return _build_topup_response(existing_race.data[0], idempotent=True)
+                    return await _handle_existing_topup_row(existing_race.data[0])
             logger.error(f"[TOPUP_IDEMPOTENCY_CLAIM_ERROR] {claim_err}")
             raise HTTPException(
                 status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
@@ -374,25 +633,63 @@ async def topup_session_endpoint(
         )
     except Exception as xerr:
         logger.error(f"[XENDIT_TOPUP_ERROR] {xerr}")
+        _mark_provider_unknown(external_id, "XENDIT_CREATE_ERROR", str(xerr))
         raise HTTPException(
-            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            detail=f"Gagal menerbitkan invoice Xendit: {str(xerr)}",
+            status_code=status.HTTP_502_BAD_GATEWAY,
+            detail={
+                "error": "TOPUP_PROVIDER_UNKNOWN",
+                "status": "PROVIDER_UNKNOWN",
+                "external_id": external_id,
+                "message": f"Gagal menerbitkan invoice Xendit (ditandai PROVIDER_UNKNOWN untuk recovery): {str(xerr)}",
+            },
         )
 
     invoice_url = inv_res.get("invoice_url") or inv_res.get("web_pay_url")
+    qr_string = inv_res.get("qr_string")
     invoice_id = inv_res.get("id") or external_id
+
+    if not (str(invoice_url or "").strip() or str(qr_string or "").strip()):
+        _mark_provider_unknown(external_id, "INVALID_PROVIDER_RESPONSE", "Missing invoice_url and qr_string")
+        raise HTTPException(
+            status_code=status.HTTP_502_BAD_GATEWAY,
+            detail={
+                "error": "TOPUP_INVALID_PROVIDER_RESPONSE",
+                "status": "PROVIDER_UNKNOWN",
+                "external_id": external_id,
+                "message": "Provider Xendit tidak mengembalikan instrumen pembayaran valid.",
+            },
+        )
 
     if effective_idemp_key:
         try:
             supabase.table("saas_billing_invoices").update({
                 "xendit_invoice_id": invoice_id,
                 "invoice_url": invoice_url,
+                "qr_string": qr_string,
                 "status": "PENDING",
             }).eq("tenant_id", clean_tenant_id).eq("idempotency_key", effective_idemp_key).execute()
         except Exception as upd_err:
-            logger.warning(f"[TOPUP_IDEMPOTENCY_UPDATE_WARN] {upd_err}")
+            logger.error(f"[TOPUP_IDEMPOTENCY_UPDATE_ERROR] {upd_err}")
+            _mark_provider_unknown(external_id, "DB_PERSIST_AFTER_XENDIT_FAILED", str(upd_err))
+            raise HTTPException(
+                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                detail={
+                    "error": "TOPUP_PERSISTENCE_FAILED_AFTER_PROVIDER",
+                    "external_id": external_id,
+                    "message": f"Gagal menyimpan instrumen pembayaran ke database setelah Xendit sukses: {upd_err}",
+                },
+            )
 
     return _build_topup_response(
-        {"external_id": external_id, "xendit_invoice_id": invoice_id, "invoice_url": invoice_url},
+        {
+            "external_id": external_id,
+            "xendit_invoice_id": invoice_id,
+            "invoice_url": invoice_url,
+            "qr_string": qr_string,
+            "target_code": payload.package_id,
+            "gross_amount": amount,
+            "sessions": sessions,
+            "status": "PENDING",
+        },
         idempotent=False,
     )

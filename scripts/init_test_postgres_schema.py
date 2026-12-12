@@ -1216,6 +1216,87 @@ def init_test_schema():
     WITH (security_invoker = true) AS
     SELECT * FROM public.conversation_sessions;
 
+    CREATE TABLE IF NOT EXISTS public.saas_billing_invoices (
+      id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+      invoice_id VARCHAR(150) UNIQUE,
+      tenant_id VARCHAR(100) NOT NULL,
+      tenant_slug VARCHAR(150),
+      idempotency_key VARCHAR(255),
+      request_fingerprint VARCHAR(128),
+      external_id VARCHAR(150),
+      xendit_external_id VARCHAR(150),
+      xendit_invoice_id VARCHAR(150),
+      invoice_url TEXT,
+      qr_string TEXT,
+      target_type VARCHAR(64),
+      target_code VARCHAR(100),
+      purchase_type VARCHAR(64),
+      target_sku VARCHAR(100),
+      duration_months INT,
+      gross_amount BIGINT NOT NULL DEFAULT 0,
+      ssot_amount_idr BIGINT,
+      proration_credit_idr BIGINT,
+      unique_code INT DEFAULT 0,
+      invoice_amount BIGINT,
+      payable_amount_idr BIGINT,
+      currency VARCHAR(16) DEFAULT 'IDR',
+      status VARCHAR(64) NOT NULL DEFAULT 'PENDING_PROVIDER',
+      payment_rail VARCHAR(64) DEFAULT 'XENDIT',
+      referral_code VARCHAR(100),
+      affiliate_id VARCHAR(100),
+      attribution_locked BOOLEAN DEFAULT FALSE,
+      attribution_source VARCHAR(100),
+      attribution_validation_status VARCHAR(100),
+      attribution_reason TEXT,
+      commission_eligible BOOLEAN DEFAULT FALSE,
+      eligibility_reason TEXT,
+      metadata JSONB DEFAULT '{}'::jsonb,
+      created_at TIMESTAMPTZ DEFAULT CURRENT_TIMESTAMP,
+      updated_at TIMESTAMPTZ DEFAULT CURRENT_TIMESTAMP,
+      CONSTRAINT uq_saas_billing_invoices_tenant_idempotency UNIQUE (tenant_id, idempotency_key)
+    );
+    ALTER TABLE public.saas_billing_invoices ADD COLUMN IF NOT EXISTS request_fingerprint VARCHAR(128);
+    ALTER TABLE public.saas_billing_invoices ADD COLUMN IF NOT EXISTS external_id VARCHAR(150);
+    ALTER TABLE public.saas_billing_invoices ADD COLUMN IF NOT EXISTS target_type VARCHAR(64);
+    ALTER TABLE public.saas_billing_invoices ADD COLUMN IF NOT EXISTS target_code VARCHAR(100);
+    DO $$
+    BEGIN
+      IF NOT EXISTS (
+        SELECT 1 FROM pg_constraint
+        WHERE conname = 'uq_saas_billing_invoices_tenant_idempotency'
+          AND conrelid = 'public.saas_billing_invoices'::regclass
+      ) THEN
+        ALTER TABLE public.saas_billing_invoices
+          ADD CONSTRAINT uq_saas_billing_invoices_tenant_idempotency UNIQUE (tenant_id, idempotency_key);
+      END IF;
+    END $$;
+    ALTER TABLE public.saas_billing_invoices ENABLE ROW LEVEL SECURITY;
+    ALTER TABLE public.saas_billing_invoices FORCE ROW LEVEL SECURITY;
+    DROP POLICY IF EXISTS tenant_isolation_saas_billing_invoices ON public.saas_billing_invoices;
+    CREATE POLICY tenant_isolation_saas_billing_invoices ON public.saas_billing_invoices
+      AS PERMISSIVE FOR ALL TO authenticated
+      USING (
+        tenant_id = public.current_app_tenant_slug()
+        OR tenant_id = public.try_cast_uuid(current_setting('app.current_tenant_id', true))::text
+      )
+      WITH CHECK (
+        tenant_id = public.current_app_tenant_slug()
+        OR tenant_id = public.try_cast_uuid(current_setting('app.current_tenant_id', true))::text
+      );
+    DROP POLICY IF EXISTS service_role_all_saas_billing_invoices ON public.saas_billing_invoices;
+    CREATE POLICY service_role_all_saas_billing_invoices ON public.saas_billing_invoices
+      AS PERMISSIVE FOR ALL TO service_role
+      USING (
+        tenant_id = public.current_app_tenant_slug()
+        OR tenant_id = public.try_cast_uuid(current_setting('app.current_tenant_id', true))::text
+        OR NULLIF(current_setting('app.current_tenant_id', true), '') IS NULL
+      )
+      WITH CHECK (
+        tenant_id = public.current_app_tenant_slug()
+        OR tenant_id = public.try_cast_uuid(current_setting('app.current_tenant_id', true))::text
+        OR NULLIF(current_setting('app.current_tenant_id', true), '') IS NULL
+      );
+
     -- 5. GRANTS FOR ROLE SECURITY
     GRANT USAGE ON SCHEMA public TO authenticated, anon, service_role, boontrack_test_app_user;
     GRANT ALL ON ALL TABLES IN SCHEMA public TO authenticated, anon, service_role, boontrack_test_app_user;
