@@ -196,8 +196,19 @@ class BillingService:
         old_price = self.get_tier_price(current_tier)
         new_price = self.get_tier_price(clean_target_tier)
 
+        is_free_tier_tenant = (
+            not is_trial_tenant
+            and (
+                current_tier in ("CHECKOUT_LITE", "FREE_FOREVER", "LITE", "ENTRY")
+                or old_price == 0
+            )
+        )
+
         if is_trial_tenant and new_price > 0:
             billing_mode = "TRIAL_CONVERSION"
+            prorated_amount = int(new_price)
+        elif is_free_tier_tenant and new_price > 0:
+            billing_mode = "FREE_TIER_CONVERSION"
             prorated_amount = int(new_price)
         elif current_tier == clean_target_tier and new_price > 0:
             billing_mode = "SAME_TIER_RENEWAL"

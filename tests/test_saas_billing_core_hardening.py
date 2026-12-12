@@ -815,3 +815,45 @@ def test_12_postgres_live_concurrent_topup_idempotency_race_and_unique_constrain
             cleanup_conn.commit()
         finally:
             cleanup_conn.close()
+
+
+def test_13_free_tier_conversion_checkout_lite_to_paid_tiers():
+    """CCC P1: Active CHECKOUT_LITE (Free Tier, no end date) -> paid tiers must charge full 1-cycle price."""
+    import asyncio
+    from unittest.mock import MagicMock, patch
+    from app.services.billing_service import BillingService
+
+    tenant_uuid = "11111111-2222-3333-4444-555555555555"
+    tenant_row = {
+        "id": tenant_uuid,
+        "slug": "free-tier-shop",
+        "tier": "CHECKOUT_LITE",
+        "status": "active",
+        "subscription_ends_at": None,
+        "trial_ends_at": None,
+        "metadata": {},
+    }
+
+    mock_sb = MagicMock()
+    mock_res = MagicMock()
+    mock_res.data = tenant_row
+    mock_sb.table.return_value.select.return_value.eq.return_value.maybe_single.return_value.execute.return_value = mock_res
+
+    svc = BillingService()
+
+    cases = [
+        ("STARTER", 99000),
+        ("PRO_SCALE", 299000),
+        ("TEAM_SCALE", 499000),
+    ]
+    with patch("app.services.billing_service.get_supabase", return_value=mock_sb):
+        for target_tier, expected_amount in cases:
+            result = asyncio.run(svc.calculate_upgrade_proration(
+                tenant_id_or_slug=tenant_uuid,
+                new_tier=target_tier,
+                read_only_preview=True,
+            ))
+            assert result.billing_mode == "FREE_TIER_CONVERSION", f"Expected FREE_TIER_CONVERSION for {target_tier}, got {result.billing_mode}"
+            assert result.prorated_amount == expected_amount, f"Expected {expected_amount} for {target_tier}, got {result.prorated_amount}"
+            assert result.current_tier_price == 0
+            assert result.new_tier_price == expected_amount
