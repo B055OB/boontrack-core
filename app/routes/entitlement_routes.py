@@ -73,81 +73,163 @@ class AICloseRequest(BaseModel):
 # =====================================================================
 # 3. Centralized Entitlement Service Layer
 # =====================================================================
-def get_tenant_entitlement(db: Session, tenant_slug: str) -> Dict[str, Any]:
-    clean_slug = str(tenant_slug or "").strip().lower()
-    if clean_slug in ("onlineboost", "default_tenant_growth", "pro_scale"):
-        return {
-            "tenant_slug": clean_slug,
-            "plan_id": "pro_scale",
-            "max_seats": 5,
-            "ai_closing_enabled": True,
-            "omnichannel_enabled": True
-        }
+_PRO_OR_HIGHER_PLANS = frozenset({"pro_scale", "ads_performance", "enterprise", "team_scale", "scale"})
 
-    query = text("""
-        SELECT tenant_slug, plan_id, max_seats, ai_closing_enabled 
-        FROM tenant_entitlements 
-        WHERE tenant_slug = :slug
-    """)
-    result = db.execute(query, {"slug": clean_slug}).mappings().first()
-    
-    if not result:
-        return {
-            "tenant_slug": clean_slug,
-            "plan_id": "growth",
-            "max_seats": 1,
-            "ai_closing_enabled": False,
-            "omnichannel_enabled": False
-        }
-    return dict(result)
 
-def can_use(db: Session, tenant_slug: str, feature_key: str) -> bool:
+def _normalize_plan_id(raw_plan: Optional[str]) -> str:
+    clean = str(raw_plan or "starter").strip().lower().replace("-", "_").replace(" ", "_")
+    if clean in ("pro_scale", "ads_performance", "growth_tracking", "proscale"):
+        return "pro_scale"
+    if clean in ("enterprise", "team_scale", "scale"):
+        return "enterprise"
+    if clean in ("checkout_lite", "checkoutlite", "lite"):
+        return "checkout_lite"
+    if clean in ("free", "free_forever"):
+        return "free"
+    return "starter"
+
+
+def get_tenant_entitlement(db: Optional[Session], tenant_slug: str) -> Dict[str, Any]:
     clean_slug = str(tenant_slug or "").strip().lower()
-    if clean_slug in ("onlineboost", "default_tenant_growth"):
-        return True
+    if db is not None and clean_slug:
+        query = text("""
+            SELECT tenant_slug, plan_id, max_seats, ai_closing_enabled
+            FROM tenant_entitlements
+            WHERE tenant_slug = :slug
+        """)
+        result = db.execute(query, {"slug": clean_slug}).mappings().first()
+        if result:
+            row_dict = dict(result)
+            norm_plan = _normalize_plan_id(row_dict.get("plan_id"))
+            row_dict["plan_id"] = norm_plan
+            row_dict["omnichannel_enabled"] = norm_plan in _PRO_OR_HIGHER_PLANS
+            return row_dict
+
+    return {
+        "tenant_slug": clean_slug,
+        "plan_id": "starter",
+        "max_seats": 1,
+        "ai_closing_enabled": False,
+        "omnichannel_enabled": False,
+    }
+
+
+def can_use(db: Optional[Session], tenant_slug: str, feature_key: str) -> bool:
     entitlement = get_tenant_entitlement(db, tenant_slug)
-    if feature_key in ("AI_CLOSING", "OMNICHANNEL", "CHATWOOT"):
-        return True
+    if feature_key == "AI_CLOSING":
+        return bool(entitlement.get("ai_closing_enabled", False))
+    if feature_key in ("OMNICHANNEL", "CHATWOOT"):
+        return bool(entitlement.get("omnichannel_enabled", False))
     return False
 
-def get_limit(db: Session, tenant_slug: str, limit_key: str) -> int:
-    clean_slug = str(tenant_slug or "").strip().lower()
-    if clean_slug in ("onlineboost", "default_tenant_growth"):
-        return 5
+
+def get_limit(db: Optional[Session], tenant_slug: str, limit_key: str) -> int:
     entitlement = get_tenant_entitlement(db, tenant_slug)
     if limit_key == "SEATS":
         return int(entitlement.get("max_seats", 1))
     return 0
 
-def count_occupied_seats(db: Session, tenant_slug: str) -> int:
+
+def count_occupied_seats(db: Optional[Session], tenant_slug: str) -> int:
+    if db is None:
+        return 1
     query = text("""
-        SELECT COUNT(*) FROM tenant_members 
-        WHERE tenant_slug = :slug 
+        SELECT COUNT(*) FROM tenant_members
+        WHERE tenant_slug = :slug
           AND status IN ('ACTIVE', 'INVITED')
     """)
     return db.execute(query, {"slug": tenant_slug}).scalar() or 0
+
+
+def _resolve_entitlement_response(tenant_slug: str) -> Dict[str, Any]:
+    clean_slug = str(tenant_slug or "").strip().lower()
+    plan_id = "starter"
+    max_seats = 1
+    occupied_seats = 1
+    ai_closing_enabled = False
+    omnichannel_enabled = False
+
+    if _SessionFactory and clean_slug:
+        db = _SessionFactory()
+        try:
+            ent = get_tenant_entitlement(db, clean_slug)
+            plan_id = _normalize_plan_id(ent.get("plan_id"))
+            max_seats = int(ent.get("max_seats", 1))
+            ai_closing_enabled = bool(ent.get("ai_closing_enabled", False))
+            omnichannel_enabled = bool(ent.get("omnichannel_enabled", False))
+            occupied_seats = count_occupied_seats(db, clean_slug)
+        except Exception:
+            pass
+        finally:
+            db.close()
+    elif clean_slug:
+        try:
+            from app.services.whatsapp_service import get_supabase
+            supabase = get_supabase()
+            if supabase:
+                t_res = (
+                    supabase.table("tenants")
+                    .select("tier, status, metadata")
+                    .eq("slug", clean_slug)
+                    .limit(1)
+                    .execute()
+                )
+                if t_res and t_res.data:
+                    t_row = t_res.data[0]
+                    meta = t_row.get("metadata") or {}
+                    raw_tier = t_row.get("tier") or meta.get("plan_tier") or "starter"
+                    plan_id = _normalize_plan_id(raw_tier)
+                    if plan_id == "enterprise":
+                        max_seats = 10
+                        ai_closing_enabled = True
+                        omnichannel_enabled = True
+                    elif plan_id == "pro_scale":
+                        max_seats = 5
+                        ai_closing_enabled = True
+                        omnichannel_enabled = True
+        except Exception:
+            pass
+
+    if plan_id == "enterprise":
+        plan_tier = "Enterprise"
+        plan_name = "Team Scale (Enterprise)"
+    elif plan_id == "pro_scale":
+        plan_tier = "Pro Scale"
+        plan_name = "Pro Scale (Multi-Agent & Omnichannel)"
+    elif plan_id == "checkout_lite":
+        plan_tier = "Checkout Lite"
+        plan_name = "Checkout Lite"
+    elif plan_id == "free":
+        plan_tier = "Free"
+        plan_name = "Free"
+    else:
+        plan_tier = "Starter"
+        plan_name = "Starter (Solo)"
+
+    is_multi_seat = plan_id in ("pro_scale", "enterprise") or max_seats > 1
+    return {
+        "success": True,
+        "tenant_id": clean_slug,
+        "plan_id": plan_id,
+        "plan_tier": plan_tier,
+        "plan_name": plan_name,
+        "max_seats": max_seats,
+        "occupied_seats": occupied_seats,
+        "ai_closing_enabled": ai_closing_enabled,
+        "custom_domain_enabled": True,
+        "can_add_staff": is_multi_seat,
+        "omnichannel_enabled": omnichannel_enabled,
+        "chatwoot_active": omnichannel_enabled,
+    }
+
 
 # =====================================================================
 # 4. FastAPI Endpoints
 # =====================================================================
 @router.get("/tenant/entitlements")
 @router.get("/tenants/{tenant_slug}/entitlements")
-def get_entitlements_endpoint(tenant_slug: str = "onlineboost"):
-    clean_slug = str(tenant_slug or "onlineboost").strip().lower()
-    is_pro = clean_slug in ("onlineboost", "default_tenant_growth", "pro_scale")
-    return {
-        "success": True,
-        "tenant_id": clean_slug,
-        "plan_tier": "Pro Scale" if is_pro else "Growth",
-        "plan_name": "Pro Scale (Multi-Agent & Omnichannel)" if is_pro else "Growth (Solo Starter)",
-        "max_seats": 5 if is_pro else 1,
-        "occupied_seats": 1,
-        "ai_closing_enabled": True if is_pro else False,
-        "custom_domain_enabled": True,
-        "can_add_staff": True if is_pro else False,
-        "omnichannel_enabled": True if is_pro else False,
-        "chatwoot_active": True if is_pro else False
-    }
+def get_entitlements_endpoint(tenant_slug: str = ""):
+    return _resolve_entitlement_response(tenant_slug)
 
 from sqlalchemy import create_engine
 from sqlalchemy.orm import sessionmaker
@@ -249,23 +331,8 @@ def invite_staff_member(
 # 5. aiohttp Handlers & Registration (Runner Aktif Server Railway)
 # =====================================================================
 async def aiohttp_get_entitlements(request: web.Request):
-    tenant_slug = request.query.get("tenant", request.query.get("tenant_slug", "onlineboost"))
-    clean_slug = str(tenant_slug or "onlineboost").strip().lower()
-    is_pro = clean_slug in ("onlineboost", "default_tenant_growth", "pro_scale")
-
-    return web.json_response({
-        "success": True,
-        "tenant_id": clean_slug,
-        "plan_tier": "Pro Scale" if is_pro else "Growth",
-        "plan_name": "Pro Scale (Multi-Agent & Omnichannel)" if is_pro else "Growth (Solo Starter)",
-        "max_seats": 5 if is_pro else 1,
-        "occupied_seats": 1,
-        "ai_closing_enabled": True if is_pro else False,
-        "custom_domain_enabled": True,
-        "can_add_staff": True if is_pro else False,
-        "omnichannel_enabled": True if is_pro else False,
-        "chatwoot_active": True if is_pro else False
-    })
+    tenant_slug = request.query.get("tenant", request.query.get("tenant_slug", ""))
+    return web.json_response(_resolve_entitlement_response(tenant_slug))
 
 def register_entitlement_routes(app: web.Application):
     app.router.add_get("/tenant/entitlements", aiohttp_get_entitlements)

@@ -899,6 +899,25 @@ jobs:
             exit 1
           }
 
+      - name: Run SaaS Billing Core Hardening, Gate 2 & Proration Regression Suites
+        env:
+          TEST_REDIS_URL: redis://127.0.0.1:6379/15
+        run: |
+          set -o pipefail
+          echo "=== SaaS Billing Core Hardening Regression Suite (Tested on $(git rev-parse HEAD)) ===" | tee /tmp/saas_billing_regression.log
+          git log -1 --format="Commit SHA: %H%nAuthor: %an%nDate: %ad%nMessage: %s" | tee -a /tmp/saas_billing_regression.log
+          python -m pytest \
+            tests/test_saas_billing_core_hardening.py \
+            tests/test_billing_proration.py \
+            tests/test_saas_billing_core_gate2.py \
+            -v -ra --tb=short 2>&1 | tee -a /tmp/saas_billing_regression.log || {
+            echo "## ❌ SaaS Billing Core Regression Suite Failure" >> $GITHUB_STEP_SUMMARY
+            echo '```' >> $GITHUB_STEP_SUMMARY
+            cat /tmp/saas_billing_regression.log >> $GITHUB_STEP_SUMMARY
+            echo '```' >> $GITHUB_STEP_SUMMARY
+            exit 1
+          }
+
       - name: Execute PostgreSQL Catalog RLS & Security Invoker Audit Gate
         run: |
           set -o pipefail

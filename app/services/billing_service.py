@@ -18,23 +18,27 @@ from datetime import datetime, timezone, timedelta
 from typing import Dict, Any, Optional, Tuple
 from pydantic import BaseModel, Field
 
+from app.core.billing_pricing_ssot import CANONICAL_TIER_MONTHLY_PRICING_IDR
+from app.services.saas_billing_service import is_stage3_billing_hold_active
 from app.services.whatsapp_service import get_supabase
 from app.services.affiliate_service import affiliate_service
 
 logger = logging.getLogger("BILLING_SERVICE")
 
-# Standar Harga Tier Resmi Bulanan (Rupiah)
-TIER_MONTHLY_PRICING: Dict[str, int] = {
-    "FREE": 0,
-    "TRIAL": 0,
-    "SOLO_TRIAL": 0,
-    "SOLO": 149000,
-    "ADS_PERFORMANCE": 299000,
-    "ADS_PERF": 299000,
-    "PRO_SCALE": 349000,
-    "TEAM_SCALE": 749000,
-    "ENTERPRISE": 1490000,
-}
+
+class BillingDatabaseUnavailableError(RuntimeError):
+    """Raised fail-closed when billing database is unavailable."""
+
+
+class BillingTenantNotFoundError(LookupError):
+    """Raised fail-closed when target tenant does not exist in DB."""
+
+
+class BillingStage3HoldError(PermissionError):
+    """Raised fail-closed when billing mutation is attempted under Stage 3 Hold."""
+
+# Standar Harga Tier Resmi Bulanan (Rupiah) - SSOT Terpusat
+TIER_MONTHLY_PRICING: Dict[str, int] = CANONICAL_TIER_MONTHLY_PRICING_IDR
 
 
 class ProrationResult(BaseModel):
@@ -50,6 +54,7 @@ class ProrationResult(BaseModel):
     renewal_date: Optional[str]
     invoice_id: str
     invoice_type: str = "UPGRADE_PRORATION"
+    billing_mode: str = "UPGRADE_PRORATION"
     status: str = "pending"
     summary_message: str
 
@@ -94,24 +99,38 @@ class BillingService:
         new_tier: str,
         override_days_remaining: Optional[int] = None,
         override_current_tier: Optional[str] = None,
+        read_only_preview: bool = False,
     ) -> ProrationResult:
         """
         Hitung tagihan upgrade berbasis sisa hari dalam siklus 30 hari.
         Tanggal renewal TIDAK BERUBAH.
-        Menghasilkan invoice berstatus 'pending'.
+        - Jika read_only_preview=True: murni menghitung & mengembalikan angka prorata tanpa membuat invoice/payment_intents.
+        - Jika read_only_preview=False: wajib lolos SAAS_BILLING_STAGE3_HOLD sebelum menerbitkan invoice/payment_intent.
         """
+        if not read_only_preview and is_stage3_billing_hold_active():
+            raise BillingStage3HoldError(
+                "BILLING_STAGE3_HOLD: Pembuatan invoice/payment intent ditolak saat Stage 3 Hold aktif."
+            )
+
         clean_target_tier = (new_tier or "PRO_SCALE").strip().upper()
         clean_key = str(tenant_id_or_slug or "").strip().lower()
 
-        # 1. Resolve Tenant Profile & Renewal Date
         tenant_id = clean_key
         tenant_slug = clean_key
-        current_tier = (override_current_tier or "SOLO").strip().upper()
         renewal_date_iso = None
-        days_remaining = override_days_remaining if override_days_remaining is not None else 15
+        tenant_status_db = ""
+        meta: Dict[str, Any] = {}
 
-        supabase = get_supabase()
-        if supabase and not override_current_tier:
+        if override_current_tier is not None and override_days_remaining is not None:
+            current_tier = override_current_tier.strip().upper()
+            days_remaining = int(override_days_remaining)
+        else:
+            supabase = get_supabase()
+            if not supabase:
+                raise BillingDatabaseUnavailableError(
+                    "BILLING_DB_UNAVAILABLE: Koneksi database billing tidak tersedia."
+                )
+
             try:
                 is_uuid = False
                 try:
@@ -120,43 +139,110 @@ class BillingService:
                 except (ValueError, AttributeError):
                     is_uuid = False
 
-                query = supabase.table("tenants").select("id, slug, tier, subscription_ends_at, trial_ends_at, metadata")
+                query = supabase.table("tenants").select(
+                    "id, slug, tier, status, subscription_ends_at, trial_ends_at, metadata"
+                )
                 if is_uuid:
                     t_res = query.eq("id", clean_key).maybe_single().execute()
                 else:
                     t_res = query.eq("slug", clean_key).maybe_single().execute()
+            except Exception as db_err:
+                logger.error(f"[BillingService] Tenant lookup DB failure: {db_err}")
+                raise BillingDatabaseUnavailableError(
+                    f"BILLING_DB_UNAVAILABLE: Gagal membaca data tenant: {db_err}"
+                ) from db_err
 
-                if t_res and t_res.data:
-                    t_data = t_res.data
-                    tenant_id = t_data.get("id") or clean_key
-                    tenant_slug = t_data.get("slug") or clean_key
-                    current_tier = (t_data.get("tier") or "SOLO").upper()
-                    
-                    if override_days_remaining is None:
-                        # Hitung sisa hari dari subscription_ends_at atau trial_ends_at
-                        end_str = t_data.get("subscription_ends_at") or t_data.get("trial_ends_at")
-                        if end_str:
-                            renewal_date_iso = end_str
-                            try:
-                                end_dt = datetime.fromisoformat(end_str.replace("Z", "+00:00"))
-                                now_dt = datetime.now(timezone.utc)
-                                delta = end_dt - now_dt
-                                days_remaining = max(1, delta.days)
-                            except Exception as parse_err:
-                                logger.debug(f"[BillingService] Date parse note: {parse_err}")
-            except Exception as e:
-                logger.warning(f"[BillingService] Tenant lookup warning: {e}")
+            if not t_res or not t_res.data:
+                raise BillingTenantNotFoundError(
+                    f"TENANT_NOT_FOUND: Tenant '{clean_key}' tidak ditemukan."
+                )
 
-        # Jika renewal_date belum diset, gunakan default berdasarkan days_remaining
+            t_data = t_res.data
+            tenant_id = t_data.get("id") or clean_key
+            tenant_slug = t_data.get("slug") or clean_key
+            tenant_status_db = str(t_data.get("status") or "").strip().lower()
+            meta = t_data.get("metadata") if isinstance(t_data.get("metadata"), dict) else {}
+            current_tier = (override_current_tier or t_data.get("tier") or "CHECKOUT_LITE").strip().upper()
+
+            if override_days_remaining is not None:
+                days_remaining = int(override_days_remaining)
+            else:
+                days_remaining = 0
+                end_str = t_data.get("subscription_ends_at") or t_data.get("trial_ends_at")
+                if end_str:
+                    renewal_date_iso = end_str
+                    try:
+                        end_dt = datetime.fromisoformat(str(end_str).replace("Z", "+00:00"))
+                        if end_dt.tzinfo is None:
+                            end_dt = end_dt.replace(tzinfo=timezone.utc)
+                        now_dt = datetime.now(timezone.utc)
+                        delta = end_dt - now_dt
+                        days_remaining = max(0, delta.days)
+                    except Exception as parse_err:
+                        logger.debug(f"[BillingService] Date parse note: {parse_err}")
+                        days_remaining = 0
+
         if not renewal_date_iso:
             renewal_date_iso = (datetime.now(timezone.utc) + timedelta(days=days_remaining)).isoformat()
 
-        # 2. Eksekusi Formula Prorata
-        old_price, new_price, prorated_amount = self.calculate_proration(
-            current_tier=current_tier,
-            new_tier=clean_target_tier,
-            days_remaining=days_remaining,
+        # 2. Penentuan Mode Transaksi Otoritatif di Core (jangan percaya flag client/Inbox)
+        meta_sub_status = str(meta.get("subscription_status") or "").strip().lower()
+        is_trial_tenant = (
+            tenant_status_db == "trial"
+            or meta_sub_status == "trial"
+            or bool(meta.get("is_trial"))
+            or current_tier in ("FREE", "TRIAL")
         )
+        old_price = self.get_tier_price(current_tier)
+        new_price = self.get_tier_price(clean_target_tier)
+
+        is_free_tier_tenant = (
+            not is_trial_tenant
+            and (
+                current_tier in ("CHECKOUT_LITE", "FREE_FOREVER", "LITE", "ENTRY")
+                or old_price == 0
+            )
+        )
+
+        if is_trial_tenant and new_price > 0:
+            billing_mode = "TRIAL_CONVERSION"
+            prorated_amount = int(new_price)
+        elif is_free_tier_tenant and new_price > 0:
+            billing_mode = "FREE_TIER_CONVERSION"
+            prorated_amount = int(new_price)
+        elif current_tier == clean_target_tier and new_price > 0:
+            billing_mode = "SAME_TIER_RENEWAL"
+            prorated_amount = int(new_price)
+        else:
+            billing_mode = "UPGRADE_PRORATION"
+            old_price, new_price, prorated_amount = self.calculate_proration(
+                current_tier=current_tier,
+                new_tier=clean_target_tier,
+                days_remaining=days_remaining,
+            )
+
+        if read_only_preview:
+            summary = (
+                f"Preview {billing_mode} dari {current_tier} ke {clean_target_tier} (Sisa {days_remaining} hari). "
+                f"Estimasi Tagihan: Rp {prorated_amount:,.0f}. Tanggal perpanjangan tetap: {renewal_date_iso[:10]}."
+            )
+            return ProrationResult(
+                tenant_id=str(tenant_id),
+                tenant_slug=tenant_slug,
+                current_tier=current_tier,
+                new_tier=clean_target_tier,
+                current_tier_price=old_price,
+                new_tier_price=new_price,
+                days_remaining=days_remaining,
+                total_cycle_days=30,
+                prorated_amount=prorated_amount,
+                renewal_date=renewal_date_iso,
+                invoice_id="",
+                invoice_type=f"{billing_mode}_PREVIEW" if billing_mode != "UPGRADE_PRORATION" else "UPGRADE_PRORATION_PREVIEW",
+                billing_mode=billing_mode,
+                status="preview",
+                summary_message=summary,
+            )
 
         invoice_id = f"INV-UPG-{clean_target_tier[:3]}-{uuid.uuid4().hex[:6].upper()}"
         summary = (
@@ -179,7 +265,8 @@ class BillingService:
             "amount_paid": 0,
             "renewal_date": renewal_date_iso,
             "status": "pending",
-            "invoice_type": "UPGRADE_PRORATION",
+            "invoice_type": billing_mode,
+            "billing_mode": billing_mode,
             "created_at": datetime.now(timezone.utc).isoformat(),
         }
 
@@ -187,9 +274,10 @@ class BillingService:
         self._invoices[invoice_id] = invoice_record
 
         # Simpan ke Supabase tabel payment_intents / invoices jika tersedia
-        if supabase:
+        supabase_write = get_supabase()
+        if supabase_write:
             try:
-                supabase.table("payment_intents").upsert({
+                supabase_write.table("payment_intents").upsert({
                     "tenant_id": str(tenant_id),
                     "order_id": invoice_id,
                     "amount": prorated_amount,
@@ -216,7 +304,8 @@ class BillingService:
             prorated_amount=prorated_amount,
             renewal_date=renewal_date_iso,
             invoice_id=invoice_id,
-            invoice_type="UPGRADE_PRORATION",
+            invoice_type=billing_mode,
+            billing_mode=billing_mode,
             status="pending",
             summary_message=summary,
         )

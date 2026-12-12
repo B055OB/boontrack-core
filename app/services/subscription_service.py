@@ -2,39 +2,14 @@ import logging
 import os
 from typing import Dict, Any, Optional
 from datetime import datetime, timedelta, timezone
+from app.core.billing_pricing_ssot import PLAN_PRICING_LOWER
 from app.services.whatsapp_service import get_supabase
 from app.services.affiliate_service import allocate_upgrade_commission, affiliate_service
 
 logger = logging.getLogger("SUBSCRIPTION_SERVICE")
 
-# 1. Mapping Harga Paket Langganan SaaS Toko (PLAN_PRICING)
-PLAN_PRICING = {
-    # 0. Checkout Lite -> CHECKOUT_LITE (Rp 59.000 / bln)
-    "checkout_lite": 59000,
-    "checkoutlite": 59000,
-    "lite": 59000,
-
-    # 3 Official Plan Tiers
-    # 1. Solo / Starter -> STARTER (Rp 199.000 / bln)
-    "starter": 199000,
-    "solo": 199000,
-    "solo_trial": 199000,
-
-    # 2. Ads Performance -> PRO_SCALE (Rp 299.000 / bln)
-    "ads_performance": 299000,
-    "pro_scale": 299000,
-    "proscale": 299000,
-    "growth_tracking": 299000,
-
-    # 3. Team Scale -> ENTERPRISE (Rp 499.000 / bln)
-    "team_scale": 499000,
-    "enterprise": 499000,
-    "scale": 499000,
-
-    # Backward Compatibility
-    "growth": 199000,
-    "free": 0,
-}
+# 1. Mapping Harga Paket Langganan SaaS Toko (SSOT Terpusat)
+PLAN_PRICING = PLAN_PRICING_LOWER
 
 # Alias for backward compatibility
 TIER_PRICING = PLAN_PRICING
@@ -62,13 +37,13 @@ def get_tier_base_price(tier_name: str) -> int:
     """Mendapatkan harga dasar bulanan paket langganan resmi."""
     canonical = normalize_tier_name(tier_name)
     if canonical == "CHECKOUT_LITE":
-        return 59000
+        return 0
     if canonical == "ENTERPRISE":
         return 499000
     if canonical == "PRO_SCALE":
         return 299000
     if canonical == "STARTER":
-        return 199000
+        return 99000
     if canonical == "FREE":
         return 0
     return get_plan_pricing(canonical.lower())
@@ -266,7 +241,7 @@ def get_plan_pricing(plan_tier: str, amount: Optional[int] = None) -> int:
         return PLAN_PRICING[clean_tier]
     if amount and isinstance(amount, (int, float)) and amount > 0:
         return int(amount)
-    return 199000
+    return 99000
 
 
 async def create_subscription_invoice(
@@ -286,13 +261,13 @@ async def create_subscription_invoice(
     clean_tier = str(plan_tier).strip().lower().replace("-", "_").replace(" ", "_")
     canonical_tier = normalize_tier_name(clean_tier)
 
-    # Kalkulasi prorata jika mode upgrade
+    # Kalkulasi prorata jika mode upgrade (selalu gunakan nominal otoritatif backend, abaikan amount klien)
     if is_upgrade:
         if not proration_data:
             proration_data = calculate_upgrade_proration(clean_slug, canonical_tier)
-        final_amount = amount or proration_data.get("final_upgrade_amount") or get_plan_pricing(clean_tier, amount)
+        final_amount = int(proration_data.get("final_upgrade_amount") or get_plan_pricing(clean_tier))
     else:
-        final_amount = get_plan_pricing(clean_tier, amount)
+        final_amount = get_plan_pricing(clean_tier)
     
     xendit_secret_key = os.getenv("XENDIT_SECRET_KEY", "xnd_development_dummy_key_2026")
     prefix_ext = "sub_upgrade" if is_upgrade else "sub"
