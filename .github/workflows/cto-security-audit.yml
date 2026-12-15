@@ -907,6 +907,7 @@ jobs:
           echo "=== SaaS Billing Core Hardening Regression Suite (Tested on $(git rev-parse HEAD)) ===" | tee /tmp/saas_billing_regression.log
           git log -1 --format="Commit SHA: %H%nAuthor: %an%nDate: %ad%nMessage: %s" | tee -a /tmp/saas_billing_regression.log
           python -m pytest \
+            tests/test_wave1_saas_billing_direct_qris.py \
             tests/test_saas_billing_core_hardening.py \
             tests/test_billing_proration.py \
             tests/test_saas_billing_core_gate2.py \

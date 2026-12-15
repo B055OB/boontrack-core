@@ -953,6 +953,20 @@ async def _default_xendit_http_post(
         return resp.status_code, body if isinstance(body, dict) else None
 
 
+async def _default_xendit_qris_http_post(
+    url: str, headers: Dict[str, str], payload: Dict[str, Any]
+) -> Tuple[int, Optional[Dict[str, Any]]]:
+    if os.environ.get("PYTEST_CURRENT_TEST") and url.startswith("https://api.xendit.co"):
+        raise ConnectionError("Blocked unmocked live Xendit /qr_codes call during pytest")
+    async with httpx.AsyncClient(timeout=15.0) as client:
+        resp = await client.post(url, headers=headers, json=payload)
+        try:
+            body = resp.json()
+        except Exception:
+            body = None
+        return resp.status_code, body if isinstance(body, dict) else None
+
+
 async def _default_xendit_http_get(
     url: str, headers: Dict[str, str]
 ) -> Tuple[int, Any]:
@@ -1006,6 +1020,11 @@ def _build_existing_invoice_response(
 ) -> Dict[str, Any]:
     inv_status = str(inv.get("status") or "PENDING").strip().upper()
     inv_amount = int(inv.get("invoice_amount") or inv.get("payable_amount_idr") or 0)
+    inv_meta = inv.get("metadata") if isinstance(inv.get("metadata"), dict) else {}
+    resolved_external_id = inv.get("xendit_external_id") or inv.get("invoice_id")
+    resolved_qr_id = inv.get("qr_id") or inv_meta.get("qr_id")
+    resolved_reference_id = inv.get("reference_id") or inv_meta.get("reference_id") or resolved_external_id
+    resolved_expires_at = inv.get("expires_at") or inv_meta.get("expires_at")
     resp: Dict[str, Any] = {
         "success": True,
         "status_code": 200,
@@ -1013,9 +1032,12 @@ def _build_existing_invoice_response(
         "invoice": inv,
         "invoice_id": inv.get("invoice_id"),
         "provider_invoice_id": inv.get("xendit_invoice_id"),
-        "external_id": inv.get("xendit_external_id") or inv.get("invoice_id"),
+        "external_id": resolved_external_id,
+        "reference_id": resolved_reference_id,
         "invoice_url": inv.get("invoice_url"),
         "qr_string": inv.get("qr_string"),
+        "qr_id": resolved_qr_id,
+        "expires_at": resolved_expires_at,
         "gross_amount": int(inv.get("gross_amount") or inv.get("ssot_amount_idr") or 0),
         "ssot_amount_idr": int(inv.get("ssot_amount_idr") or inv_amount),
         "proration_credit_idr": int(inv.get("proration_credit_idr") or 0),
@@ -1063,6 +1085,7 @@ async def create_saas_billing_invoice(
     now: Optional[datetime] = None,
     supabase: Any = None,
     http_post: Optional[Callable] = None,
+    qris_http_post: Optional[Callable] = None,
     http_get: Optional[Callable] = None,
     enforce_stage3_hold: bool = True,
 ) -> Dict[str, Any]:
@@ -1610,84 +1633,175 @@ async def create_saas_billing_invoice(
     if effective_email:
         xendit_payload["payer_email"] = effective_email
 
+    # 1. Primary Direct Dynamic QRIS via Xendit /qr_codes (OnlineBoost pattern)
+    app_domain = (os.environ.get("APP_DOMAIN") or "https://api.boontrack.com").rstrip("/")
+    qris_callback_url = f"{app_domain}/api/v1/payments/xendit/callback"
+    qris_headers = {
+        "Authorization": f"Basic {basic_token}",
+        "Content-Type": "application/json",
+        "api-version": "2022-07-31",
+        "Idempotency-Key": f"qris:{clean_idempotency_key}" if clean_idempotency_key else xendit_external_id,
+    }
+    qris_payload: Dict[str, Any] = {
+        "reference_id": xendit_external_id,
+        "external_id": xendit_external_id,
+        "type": "DYNAMIC",
+        "currency": "IDR",
+        "amount": int(lifecycle["invoice_amount"]),
+        "callback_url": qris_callback_url,
+    }
+
+    direct_qr_string: Optional[str] = None
+    direct_qr_id: Optional[str] = None
+    direct_reference_id: Optional[str] = None
+    direct_expires_at: Optional[str] = None
+    qris_error_note: Optional[str] = None
+
+    should_attempt_direct_qris = qris_http_post is not None or http_post is None
+    if should_attempt_direct_qris:
+        qris_poster = qris_http_post or _default_xendit_qris_http_post
+        try:
+            q_status, q_data = await qris_poster(f"{xendit_api_url}/qr_codes", qris_headers, qris_payload)
+            if 200 <= q_status < 300 and isinstance(q_data, dict):
+                cand_qr = str(q_data.get("qr_string") or "").strip()
+                if cand_qr:
+                    direct_qr_string = cand_qr
+                    direct_qr_id = str(q_data.get("id") or q_data.get("qr_id") or "").strip() or None
+                    direct_reference_id = str(
+                        q_data.get("reference_id") or q_data.get("external_id") or xendit_external_id
+                    ).strip()
+                    direct_expires_at = str(
+                        q_data.get("expires_at") or q_data.get("expired_at") or ""
+                    ).strip() or None
+                else:
+                    qris_error_note = "XENDIT_QRIS_MISSING_QR_STRING"
+            else:
+                qris_error_note = f"XENDIT_QRIS_HTTP_{q_status}"
+        except Exception as qris_err:
+            qris_error_note = str(qris_err)
+            logger.warning(
+                "[SAAS_BILLING] Direct Dynamic QRIS (/qr_codes) failed for %s (%s); falling back to /v2/invoices.",
+                generated_invoice_id,
+                qris_err,
+            )
+
+    # 2. Fallback / Complementary Xendit Invoice (/v2/invoices)
     poster = http_post or _default_xendit_http_post
+    x_status: int = 0
+    x_data: Optional[Dict[str, Any]] = None
+    invoice_call_error: Optional[str] = None
+    invoice_call_status_code: int = 502
+    invoice_err_code: str = "XENDIT_INVOICE_FAILED"
+    invoice_err_msg: str = "Gagal menerbitkan invoice Xendit."
+    invoice_is_definitive_4xx: bool = False
+
     try:
         x_status, x_data = await poster(f"{xendit_api_url}/v2/invoices", xendit_headers, xendit_payload)
     except Exception as fetch_err:
-        # G2-06 & P1-B: CAS-protected PROVIDER_UNKNOWN; never downgrade concurrent SETTLED
-        concurrent_row = _mark_provider_outcome(
-            "PROVIDER_UNKNOWN",
-            "XENDIT_INVOICE_UNREACHABLE",
-            str(fetch_err),
-            {"provider_outcome": "AMBIGUOUS_NETWORK_OR_TIMEOUT"},
+        invoice_call_error = str(fetch_err)
+        invoice_err_code = "XENDIT_INVOICE_UNREACHABLE"
+        invoice_err_msg = (
+            "Status penerbitan invoice di Xendit belum terkonfirmasi (timeout/jaringan). "
+            "Gunakan retry dengan idempotency key yang sama atau jalur recovery."
         )
-        if concurrent_row and str(concurrent_row.get("status") or "").strip().upper() in ("SETTLED", "PENDING"):
-            return _build_existing_invoice_response(
-                concurrent_row,
-                target=target,
-                attribution=attribution,
-                is_upgrade=lifecycle["is_upgrade"],
-                is_renewal=lifecycle["is_renewal"],
-                idempotent_replay=False,
+        if direct_qr_string:
+            logger.warning(
+                "[SAAS_BILLING] Fallback /v2/invoices failed for %s (%s), continuing with primary Dynamic QRIS.",
+                generated_invoice_id,
+                fetch_err,
             )
-        return {
-            "success": False,
-            "status_code": 502,
-            "fail_closed": True,
-            "status": "PROVIDER_UNKNOWN",
-            "recoverable": True,
-            "invoice_id": generated_invoice_id,
-            "external_id": xendit_external_id,
-            "error": "XENDIT_INVOICE_UNREACHABLE",
-            "message": "Status penerbitan invoice di Xendit belum terkonfirmasi (timeout/jaringan). Gunakan retry dengan idempotency key yang sama atau jalur recovery.",
-            "attribution": attribution,
-            "is_upgrade": lifecycle["is_upgrade"],
-            "is_renewal": lifecycle["is_renewal"],
-        }
-
-    if x_status < 200 or x_status >= 300 or not isinstance(x_data, dict):
-        err_code = str((x_data or {}).get("error_code") or (x_data or {}).get("error") or "XENDIT_INVOICE_FAILED")
-        err_msg = str((x_data or {}).get("message") or "Gagal menerbitkan invoice Xendit.")
-        # G2-06: HTTP 5xx (or 408/429 or non-dict 2xx) -> PROVIDER_UNKNOWN; definitive 4xx -> PROVIDER_FAILED
-        is_definitive_4xx = (400 <= x_status < 500) and (x_status not in (408, 429))
-        local_err_status = "PROVIDER_FAILED" if is_definitive_4xx else "PROVIDER_UNKNOWN"
-        concurrent_row = _mark_provider_outcome(
-            local_err_status,
-            err_code,
-            err_msg,
-            {
-                "provider_http_status": x_status,
-                "provider_outcome": "DEFINITIVE_4XX" if is_definitive_4xx else "AMBIGUOUS_PROVIDER_ERROR",
-            },
-        )
-        if concurrent_row and str(concurrent_row.get("status") or "").strip().upper() in ("SETTLED", "PENDING"):
-            return _build_existing_invoice_response(
-                concurrent_row,
-                target=target,
-                attribution=attribution,
-                is_upgrade=lifecycle["is_upgrade"],
-                is_renewal=lifecycle["is_renewal"],
-                idempotent_replay=False,
+        else:
+            # G2-06 & P1-B: CAS-protected PROVIDER_UNKNOWN; never downgrade concurrent SETTLED
+            concurrent_row = _mark_provider_outcome(
+                "PROVIDER_UNKNOWN",
+                "XENDIT_INVOICE_UNREACHABLE",
+                str(fetch_err),
+                {"provider_outcome": "AMBIGUOUS_NETWORK_OR_TIMEOUT", "qris_error": qris_error_note},
             )
-        return {
-            "success": False,
-            "status_code": 403 if x_status == 403 else 502,
-            "fail_closed": True,
-            "status": local_err_status,
-            "recoverable": not is_definitive_4xx,
-            "invoice_id": generated_invoice_id,
-            "external_id": xendit_external_id,
-            "error": err_code,
-            "message": err_msg,
-            "attribution": attribution,
-            "is_upgrade": lifecycle["is_upgrade"],
-            "is_renewal": lifecycle["is_renewal"],
-        }
+            if concurrent_row and str(concurrent_row.get("status") or "").strip().upper() in ("SETTLED", "PENDING"):
+                return _build_existing_invoice_response(
+                    concurrent_row,
+                    target=target,
+                    attribution=attribution,
+                    is_upgrade=lifecycle["is_upgrade"],
+                    is_renewal=lifecycle["is_renewal"],
+                    idempotent_replay=False,
+                )
+            return {
+                "success": False,
+                "status_code": 502,
+                "fail_closed": True,
+                "status": "PROVIDER_UNKNOWN",
+                "recoverable": True,
+                "invoice_id": generated_invoice_id,
+                "external_id": xendit_external_id,
+                "error": "XENDIT_INVOICE_UNREACHABLE",
+                "message": invoice_err_msg,
+                "attribution": attribution,
+                "is_upgrade": lifecycle["is_upgrade"],
+                "is_renewal": lifecycle["is_renewal"],
+            }
 
-    provider_invoice_id = str(x_data.get("id") or "").strip()
-    external_id = str(x_data.get("external_id") or xendit_external_id).strip()
-    invoice_url = str(x_data.get("invoice_url") or x_data.get("web_pay_url") or "").strip() or None
-    qr_string = _extract_qr_string_from_xendit_response(x_data)
+    if invoice_call_error is None and (x_status < 200 or x_status >= 300 or not isinstance(x_data, dict)):
+        invoice_err_code = str((x_data or {}).get("error_code") or (x_data or {}).get("error") or "XENDIT_INVOICE_FAILED")
+        invoice_err_msg = str((x_data or {}).get("message") or "Gagal menerbitkan invoice Xendit.")
+        invoice_is_definitive_4xx = (400 <= x_status < 500) and (x_status not in (408, 429))
+        invoice_call_status_code = 403 if x_status == 403 else 502
+        invoice_call_error = f"HTTP_{x_status}:{invoice_err_code}"
+        if direct_qr_string:
+            logger.warning(
+                "[SAAS_BILLING] Fallback /v2/invoices returned HTTP %s for %s, continuing with primary Dynamic QRIS.",
+                x_status,
+                generated_invoice_id,
+            )
+        else:
+            local_err_status = "PROVIDER_FAILED" if invoice_is_definitive_4xx else "PROVIDER_UNKNOWN"
+            concurrent_row = _mark_provider_outcome(
+                local_err_status,
+                invoice_err_code,
+                invoice_err_msg,
+                {
+                    "provider_http_status": x_status,
+                    "provider_outcome": "DEFINITIVE_4XX" if invoice_is_definitive_4xx else "AMBIGUOUS_PROVIDER_ERROR",
+                    "qris_error": qris_error_note,
+                },
+            )
+            if concurrent_row and str(concurrent_row.get("status") or "").strip().upper() in ("SETTLED", "PENDING"):
+                return _build_existing_invoice_response(
+                    concurrent_row,
+                    target=target,
+                    attribution=attribution,
+                    is_upgrade=lifecycle["is_upgrade"],
+                    is_renewal=lifecycle["is_renewal"],
+                    idempotent_replay=False,
+                )
+            return {
+                "success": False,
+                "status_code": invoice_call_status_code,
+                "fail_closed": True,
+                "status": local_err_status,
+                "recoverable": not invoice_is_definitive_4xx,
+                "invoice_id": generated_invoice_id,
+                "external_id": xendit_external_id,
+                "error": invoice_err_code,
+                "message": invoice_err_msg,
+                "attribution": attribution,
+                "is_upgrade": lifecycle["is_upgrade"],
+                "is_renewal": lifecycle["is_renewal"],
+            }
+
+    inv_data_dict = x_data if (invoice_call_error is None and isinstance(x_data, dict)) else {}
+    provider_invoice_id = str(inv_data_dict.get("id") or direct_qr_id or "").strip()
+    external_id = str(
+        inv_data_dict.get("external_id") or direct_reference_id or xendit_external_id
+    ).strip()
+    invoice_url = str(inv_data_dict.get("invoice_url") or inv_data_dict.get("web_pay_url") or "").strip() or None
+    invoice_qr_string = _extract_qr_string_from_xendit_response(inv_data_dict) if inv_data_dict else None
+    qr_string = direct_qr_string or invoice_qr_string
+    resolved_reference_id = direct_reference_id or external_id
+    resolved_expires_at = direct_expires_at or (
+        str(inv_data_dict.get("expiry_date") or "").strip() or None
+    )
 
     if not provider_invoice_id:
         concurrent_row = _mark_provider_outcome(
@@ -1756,9 +1870,9 @@ async def create_saas_billing_invoice(
         }
 
     qris_info = (
-        x_data.get("available_qr_codes")
-        if isinstance(x_data.get("available_qr_codes"), list)
-        else ([{"qr_code_type": "QRIS", "qr_string": qr_string}] if qr_string else None)
+        inv_data_dict.get("available_qr_codes")
+        if isinstance(inv_data_dict.get("available_qr_codes"), list)
+        else ([{"qr_code_type": "QRIS", "qr_string": qr_string, "qr_id": direct_qr_id}] if qr_string else None)
     )
 
     try:
@@ -1774,8 +1888,13 @@ async def create_saas_billing_invoice(
                     **reserved_metadata,
                     "provider_invoice_id": provider_invoice_id,
                     "external_id": external_id,
+                    "reference_id": resolved_reference_id,
                     "invoice_url": invoice_url,
+                    "qr_id": direct_qr_id,
+                    "expires_at": resolved_expires_at,
                     "qris_info": qris_info,
+                    **({"qris_error": qris_error_note} if qris_error_note else {}),
+                    **({"invoice_fallback_error": invoice_call_error} if invoice_call_error else {}),
                 },
                 "updated_at": format_wib_iso(),
             })
@@ -1857,8 +1976,11 @@ async def create_saas_billing_invoice(
         "invoice_id": generated_invoice_id,
         "provider_invoice_id": provider_invoice_id,
         "external_id": external_id,
+        "reference_id": resolved_reference_id,
         "invoice_url": invoice_url,
         "qr_string": qr_string,
+        "qr_id": direct_qr_id,
+        "expires_at": resolved_expires_at,
         "gross_amount": lifecycle["gross_amount"],
         "ssot_amount_idr": target["ssot_amount_idr"],
         "proration_credit_idr": lifecycle["proration_credit_idr"],
@@ -2063,6 +2185,24 @@ async def recover_pending_provider_invoice(
         return {"success": False, "status_code": 503, "outcome": "RECOVERY_UPDATE_FAILED", "error": str(err)}
 
 
+def is_saas_billing_reference_in_db(reference_id: str, supabase: Any = None) -> bool:
+    """Checks whether reference_id / external_id belongs to a persisted saas_billing_invoices record."""
+    clean_ref = str(reference_id or "").strip()
+    if not clean_ref:
+        return False
+    db = supabase if supabase is not None else _default_supabase_getter()
+    if db is None:
+        return False
+    try:
+        for col in ("xendit_external_id", "invoice_id", "xendit_invoice_id"):
+            res = db.table("saas_billing_invoices").select("invoice_id").eq(col, clean_ref).limit(1).execute()
+            if getattr(res, "data", None):
+                return True
+    except Exception as err:
+        logger.debug("[SAAS_BILLING] is_saas_billing_reference_in_db check error for %s: %s", clean_ref, err)
+    return False
+
+
 def is_saas_billing_webhook_payload(payload: Dict[str, Any], external_id: str = "") -> bool:
     """Identifies whether an inbound Xendit webhook payload belongs to SaaS Billing."""
     if not isinstance(payload, dict):
@@ -2227,6 +2367,9 @@ async def settle_saas_billing_webhook(
     raw_paid_amount = body.get("paid_amount")
     if raw_paid_amount is None:
         raw_paid_amount = data_obj.get("paid_amount")
+    is_qr_payment_event = str(body.get("event") or "").strip().lower() == "qr.payment"
+    if raw_paid_amount is None and (is_qr_payment_event or data_obj.get("qr_id") or data_obj.get("reference_id")):
+        raw_paid_amount = data_obj.get("amount") if data_obj.get("amount") is not None else body.get("amount")
 
     parsed_paid_amount: Optional[int] = None
     if is_settled:
@@ -2295,6 +2438,8 @@ async def settle_saas_billing_webhook(
         body.get("paid_at")
         or body.get("updated")
         or data_obj.get("updated")
+        or data_obj.get("created")
+        or body.get("created")
         or body.get("created_at")
         or cur_now.isoformat()
     )
