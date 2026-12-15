@@ -30,6 +30,7 @@ from aiohttp import web
 from app.core.database import get_db_connection, normalize_db_row
 from app.services.xendit_service import xendit_service
 from app.services.saas_billing_service import (
+    is_saas_billing_reference_in_db,
     is_saas_billing_webhook_payload,
     settle_saas_billing_webhook,
 )
@@ -467,8 +468,15 @@ async def process_xendit_webhook_core(
             }
         }
 
-    # Step 1B: Authoritative SaaS Billing Single-Ingress Settlement (Gate 2 - Opsi 2)
-    if is_saas_billing_webhook_payload(payload, external_id):
+    # Step 1B: Authoritative SaaS Billing Single-Ingress Settlement (Gate 2 - Opsi 2 + Wave 1 qr.payment)
+    event_name = str(payload.get("event") or "").strip().lower()
+    qr_reference_id = str(data_obj.get("reference_id") or "").strip()
+    is_saas_webhook = is_saas_billing_webhook_payload(payload, external_id) or (
+        event_name == "qr.payment"
+        and bool(qr_reference_id)
+        and is_saas_billing_reference_in_db(qr_reference_id)
+    )
+    if is_saas_webhook:
         lowered_headers = {str(k).lower(): str(v) for k, v in (headers or {}).items()}
         saas_res = await settle_saas_billing_webhook(
             raw_body=raw_body or json.dumps(payload, sort_keys=True, separators=(",", ":")),
