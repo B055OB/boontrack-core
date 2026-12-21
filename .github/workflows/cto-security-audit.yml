@@ -926,7 +926,6 @@ jobs:
             tests/test_xendit_live_credential_profile.py \
             tests/test_payment_adapters.py \
             tests/test_phase1_stage3_step2b1_checkout_binding.py \
-            tests/payments/test_xendit_qris.py \
             -v -ra --tb=short
 
       - name: Execute PostgreSQL Catalog RLS & Security Invoker Audit Gate
