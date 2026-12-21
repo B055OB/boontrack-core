@@ -318,6 +318,36 @@ class TestPaymentWebhookCallbackHandler(unittest.TestCase):
         patcher.start()
         self.addCleanup(patcher.stop)
 
+    def test_orders_tenant_id_schema_matches_production_uuid_columns(self):
+        """The disposable CI schema must preserve Production UUID-to-UUID tenant joins."""
+        conn = get_db_connection()
+        cur = conn.cursor()
+        try:
+            cur.execute(
+                """
+                SELECT table_name, column_name, data_type
+                FROM information_schema.columns
+                WHERE table_schema = 'public'
+                  AND (
+                    (table_name = 'orders' AND column_name = 'tenant_id')
+                    OR (table_name = 'tenants' AND column_name = 'id')
+                  )
+                ORDER BY table_name, column_name;
+                """
+            )
+            schema_columns = cur.fetchall()
+            self.assertEqual(
+                schema_columns,
+                [
+                    ("orders", "tenant_id", "uuid"),
+                    ("tenants", "id", "uuid"),
+                ],
+                "Disposable PostgreSQL schema must match Production UUID tenant columns.",
+            )
+        finally:
+            cur.close()
+            conn.close()
+
     def test_webhook_invalid_token_returns_401(self):
         order_id = f"ORD-INVTOK-{uuid.uuid4().hex[:8]}"
         self._seed_tenant_and_order(

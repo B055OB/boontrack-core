@@ -45,6 +45,58 @@ except Exception:
     pass
 
 
+@pytest.fixture(scope="session")
+def ensure_canonical_test_tenant_uuid():
+    """Seed a tenant in disposable PostgreSQL and return its canonical UUID."""
+    import uuid
+
+    from app.core.database import get_db_connection
+    from app.core.security.test_isolation_guard import verify_connected_postgres_is_disposable
+
+    def _ensure(tenant_slug: str, *, name: str | None = None) -> str:
+        slug = str(tenant_slug or "").strip().lower()
+        if not slug:
+            raise ValueError("tenant_slug must be non-empty")
+
+        seeded_uuid = str(
+            uuid.uuid5(uuid.NAMESPACE_URL, f"boontrack-core-disposable-test-tenant:{slug}")
+        )
+        conn = get_db_connection()
+        cur = conn.cursor()
+        try:
+            verify_connected_postgres_is_disposable(conn)
+            cur.execute(
+                "SELECT id::text FROM public.tenants WHERE LOWER(slug) = LOWER(%s) LIMIT 1;",
+                (slug,),
+            )
+            row = cur.fetchone()
+            if row is None:
+                cur.execute(
+                    """
+                    INSERT INTO public.tenants (id, name, slug)
+                    VALUES (%s, %s, %s)
+                    ON CONFLICT (slug) DO UPDATE SET slug = EXCLUDED.slug
+                    RETURNING id::text;
+                    """,
+                    (seeded_uuid, name or f"Test {slug.replace('-', ' ').title()}", slug),
+                )
+                row = cur.fetchone()
+
+            if row is None or not row[0]:
+                raise RuntimeError(f"Unable to seed canonical disposable tenant for slug '{slug}'.")
+
+            conn.commit()
+            return str(row[0]).strip().lower()
+        except Exception:
+            conn.rollback()
+            raise
+        finally:
+            cur.close()
+            conn.close()
+
+    return _ensure
+
+
 def pytest_configure(config: pytest.Config) -> None:
     """Re-validate strict isolation targets before collecting any test modules."""
     try:
