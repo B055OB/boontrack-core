@@ -255,7 +255,11 @@ async def create_d2c_order_and_dispatch_qris(
     else:
         # Finding #6: Legacy fallback path evaluated separately. Explicit profile binding is None.
         try:
-            adapter = PaymentAdapterFactory.resolve(tenant_ctx, provider_override=provider_override)
+            adapter = PaymentAdapterFactory.resolve(
+                tenant_ctx,
+                provider_override=provider_override,
+                credential_mapper=mapper,
+            )
         except PaymentConfigurationError as cfg_err:
             raise HTTPException(
                 status_code=422,
@@ -277,6 +281,7 @@ async def create_d2c_order_and_dispatch_qris(
         "correlation_id": active_corr,
         "provider": bound_provider,
         "credential_profile_id": bound_profile_id,
+        "canonical_tenant_id": canonical_tenant_uuid,
     }
 
     target_tenant_id = canonical_tenant_uuid or str(getattr(tenant_ctx, "tenant_id", None) or merchant_slug)
@@ -369,15 +374,18 @@ async def create_d2c_order_and_dispatch_qris(
             qr_png_bytes = generate_qris_png_bytes(qr_string) if qr_string else b""
             expires_at = (datetime.now(timezone.utc) + timedelta(minutes=15)).isoformat()
         else:
-            # Default XENDIT
-            from app.services.xendit_service import xendit_service
-            xen_client = xendit_service
-            if checkout_profile and resolved_secret:
-                xen_client = copy.copy(xendit_service)
-                xen_client.secret_key = resolved_secret
-                xen_client.env = checkout_profile.environment
-
-            qris_data = await xen_client.create_dynamic_qris(
+            # All Shop Xendit checkouts use the same instance-bound Native PG adapter.
+            xendit_adapter = PaymentAdapterFactory.resolve(
+                tenant_ctx,
+                provider_override="XENDIT",
+                credential_mapper=mapper,
+            )
+            if not callable(getattr(xendit_adapter, "create_dynamic_qris", None)):
+                raise HTTPException(
+                    status_code=422,
+                    detail="UNSUPPORTED_PAYMENT_ADAPTER: Xendit adapter does not expose Dynamic QRIS dispatch.",
+                )
+            qris_data = await xendit_adapter.create_dynamic_qris(
                 external_id=order_id,
                 amount=total_amount,
                 tenant_id=merchant_slug,
@@ -406,6 +414,16 @@ async def create_d2c_order_and_dispatch_qris(
                     tenant_slug=merchant_slug,
                 )
         raise
+
+    if bound_provider == "DUITKU":
+        invoice_url = str(getattr(tx_resp, "payment_url", "") or "")
+    else:
+        invoice_url = str(
+            qris_data.get("invoice_url")
+            or qris_data.get("web_pay_url")
+            or qris_data.get("payment_url")
+            or ""
+        )
 
     # Commit trial order quota slot upon successful gateway dispatch
     if is_trial:
@@ -567,6 +585,8 @@ async def create_d2c_order_and_dispatch_qris(
         "total_amount": total_amount,
         "qr_string": qr_string,
         "qr_code_url": qr_code_url,
+        "invoice_url": invoice_url,
+        "web_pay_url": invoice_url,
         "expires_at": expires_at,
         "status": "PENDING",
         "correlation_id": active_corr,

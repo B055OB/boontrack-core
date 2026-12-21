@@ -11,13 +11,14 @@ Invariants:
 - Wires CredentialProfileMapper / api_credentials.secret_ref resolution inside Core server-side.
 - NEVER logs or stores plaintext provider secrets in tenant metadata.
 - Instantiates XenditAdapter with its own instance-resolved secret_key (zero global singleton reliance).
-- Explicitly EXCLUDES Midtrans, Duitku, Dodo, Direct Tenant rail (manual transfer, static QRIS), and any Production Xendit call.
+- Explicitly EXCLUDES Midtrans, Duitku, Dodo, Direct Tenant rail (manual transfer, static QRIS). Live Xendit requires an ACTIVE tenant-bound credential profile.
 - Fails closed on tenant identity, credential profile, environment, or channel validation failure.
 """
 
 from typing import Optional, Dict, Any, Union, TYPE_CHECKING
 import os
 import logging
+import uuid
 
 from app.schemas.context import TenantRuntimeContext
 from app.services.payment.base import PaymentAdapter, PaymentConfigurationError, PaymentAuthorizationError
@@ -49,7 +50,7 @@ class PaymentAdapterFactory:
       - Normalizes legacy PAYMENT_GATEWAY strictly server-side.
       - Rejects/ignores client-supplied payment routing hints (isGateway, isXendit, provider/rail overrides, or plaintext secrets).
       - Wires CredentialProfileMapper / api_credentials.secret_ref resolution inside Core server-side.
-      - Explicitly excludes Midtrans, Duitku, Dodo, Direct Tenant rail, Static QRIS, and any Production Xendit call.
+      - Explicitly excludes Midtrans, Duitku, Dodo, Direct Tenant rail, and Static QRIS. Live Xendit requires an ACTIVE tenant-bound credential profile.
     """
 
     @classmethod
@@ -100,7 +101,14 @@ class PaymentAdapterFactory:
                     )
 
         raw_rail = str(config.get("rail") or config.get("mode") or "").strip().upper()
-        raw_provider = str(provider_override or config.get("provider") or config.get("gateway") or "").strip().lower()
+        raw_provider = str(
+            provider_override
+            or config.get("active_provider")
+            or meta.get("active_provider")
+            or config.get("provider")
+            or config.get("gateway")
+            or ""
+        ).strip().lower()
 
         # Direct Tenant Rail -> DIRECT_TENANT_RAIL_DISABLED
         if raw_rail in ("MANUAL_TRANSFER", "DIRECT_TENANT", "STATIC_QRIS") or raw_provider in (
@@ -184,115 +192,173 @@ class PaymentAdapterFactory:
             )
         channel = "DYNAMIC_QRIS"
 
-        # 3. Wire CredentialProfileMapper & secret_ref resolution
+        # 3. Resolve outbound credentials and callback verification from the tenant's
+        # authoritative profile. Production is never authorized by a global env flag.
         from app.core.security.payment_auth_guard import CredentialProfileMapper
+
         mapper = credential_mapper or CredentialProfileMapper()
         secret_key = ""
         callback_token = ""
-        is_sandbox = True
+        profile = None
+        canonical_tenant_id = None
+
+        raw_tenant_id = getattr(context_or_config, "tenant_id", None)
+        if raw_tenant_id is None and isinstance(context_or_config, dict):
+            raw_tenant_id = (
+                context_or_config.get("tenant_id")
+                or context_or_config.get("id")
+                or meta.get("tenant_id")
+            )
+        if raw_tenant_id:
+            try:
+                canonical_tenant_id = str(uuid.UUID(str(raw_tenant_id).strip())).lower()
+            except (ValueError, TypeError, AttributeError):
+                canonical_tenant_id = None
 
         has_profiles = bool(
             meta.get("credential_profiles")
             or config.get("credential_profiles")
         )
         api_creds = config.get("api_credentials") or meta.get("api_credentials")
+        runtime_environment = str(
+            getattr(mapper, "runtime_environment", "sandbox") or "sandbox"
+        ).strip().lower()
 
         if has_profiles:
             try:
-                prof = mapper.resolve_checkout_profile(meta, requested_provider="XENDIT")
-                # DEF-15: Keep verification_secrets strictly for inbound webhook callback_token
-                active_secs = [s for s in prof.verification_secrets if s.status == "ACTIVE"]
-                if active_secs:
-                    callback_token = mapper.resolve_secret_ref(active_secs[0].secret_ref)
-                is_sandbox = (prof.environment == "sandbox")
+                profile = mapper.resolve_checkout_profile(meta, requested_provider="XENDIT")
             except (PaymentAuthorizationError, PaymentConfigurationError) as err:
                 raise PaymentConfigurationError(str(err)) from err
 
-            # DEF-15: Always resolve outbound secret_key from api_credentials.secret_ref (or outbound provider secret ref)
-            if isinstance(api_creds, dict) and (api_creds.get("secret_ref") or api_creds.get("secret_key_ref")):
-                sec_ref = api_creds.get("secret_ref") or api_creds.get("secret_key_ref")
-                secret_key = mapper.resolve_secret_ref(sec_ref)
-                if not callback_token:
-                    cb_ref = api_creds.get("callback_token_ref")
-                    if cb_ref:
-                        callback_token = mapper.resolve_secret_ref(cb_ref)
-                    else:
-                        callback_token = api_creds.get("callback_token") or ""
-                if "is_sandbox" in api_creds:
-                    is_sandbox = bool(api_creds.get("is_sandbox", True))
+            if not canonical_tenant_id:
+                raise PaymentConfigurationError(
+                    "Production-capable Xendit profile requires a canonical tenant UUID.",
+                    error_code="INVALID_CANONICAL_TENANT_ID",
+                    http_status=422,
+                )
+            if profile.canonical_tenant_id != canonical_tenant_id:
+                raise PaymentConfigurationError(
+                    "CREDENTIAL_PROFILE_TENANT_MISMATCH: Xendit credential profile does not belong to the authoritative tenant.",
+                    error_code="CREDENTIAL_PROFILE_TENANT_MISMATCH",
+                    http_status=403,
+                )
+            if (
+                profile.provider != "XENDIT"
+                or profile.profile_status != "ACTIVE"
+                or profile.environment != runtime_environment
+            ):
+                raise PaymentConfigurationError(
+                    "Xendit credential profile is not ACTIVE for the current runtime environment.",
+                    error_code="CREDENTIAL_PROFILE_ENVIRONMENT_MISMATCH",
+                    http_status=403,
+                )
+
+            active_secrets = [
+                secret for secret in profile.verification_secrets
+                if secret.status == "ACTIVE"
+            ]
+            if len(active_secrets) != 1:
+                raise PaymentAuthorizationError(
+                    "AMBIGUOUS_CREDENTIAL_SECRET_VERSION: Xendit profile must contain exactly one ACTIVE credential secret version.",
+                    error_code="AMBIGUOUS_CREDENTIAL_SECRET_VERSION",
+                    http_status=403,
+                )
+
+            try:
+                profile_secret = mapper.resolve_secret_ref(active_secrets[0].secret_ref)
+            except (PaymentAuthorizationError, PaymentConfigurationError) as err:
+                raise PaymentConfigurationError(
+                    "CREDENTIAL_SECRET_UNAVAILABLE: Active Xendit profile secret is unavailable."
+                ) from err
+            if not profile_secret or not str(profile_secret).strip():
+                raise PaymentConfigurationError(
+                    "CREDENTIAL_SECRET_UNAVAILABLE: Active Xendit profile secret is empty."
+                )
+
+            # CredentialSecretVersion is the authoritative server-side secret reference.
+            # It supplies the outbound key unless a distinct outbound API secret_ref exists;
+            # it also remains the callback verification token for this profile.
+            secret_key = str(profile_secret).strip()
+            callback_token = str(profile_secret).strip()
+
+            outbound_ref = None
+            if isinstance(api_creds, dict):
+                outbound_ref = api_creds.get("secret_ref") or api_creds.get("secret_key_ref")
+                if not outbound_ref and (api_creds.get("secret_key") or api_creds.get("api_key")):
+                    raise PaymentConfigurationError(
+                        "PLAINTEXT_PROVIDER_CREDENTIAL_REJECTED: Modern Xendit profiles require secret_ref pointers."
+                    )
+            if outbound_ref:
+                secret_key = mapper.resolve_secret_ref(str(outbound_ref))
             elif config.get("secret_ref"):
-                secret_key = mapper.resolve_secret_ref(config["secret_ref"])
-                if not callback_token:
-                    callback_token = config.get("callback_token") or ""
-                if "is_sandbox" in config:
-                    is_sandbox = bool(config.get("is_sandbox", True))
+                secret_key = mapper.resolve_secret_ref(str(config["secret_ref"]))
+            elif config.get("secret_key") or config.get("api_key"):
+                raw_outbound = config.get("secret_key") or config.get("api_key")
+                if not isinstance(raw_outbound, str) or not raw_outbound.startswith(("env://", "vault://")):
+                    raise PaymentConfigurationError(
+                        "PLAINTEXT_PROVIDER_CREDENTIAL_REJECTED: Modern Xendit profiles require secret_ref pointers."
+                    )
+                secret_key = mapper.resolve_secret_ref(raw_outbound)
+
+            is_sandbox = profile.environment == "sandbox"
+        else:
+            # Legacy Xendit configuration remains sandbox-only. A production runtime
+            # must have an explicit tenant-bound ACTIVE credential profile.
+            if runtime_environment == "production":
+                raise PaymentAuthorizationError(
+                    "CREDENTIAL_PROFILE_REQUIRED_FOR_PRODUCTION: Production Xendit requires an ACTIVE tenant credential profile.",
+                    error_code="CREDENTIAL_PROFILE_REQUIRED_FOR_PRODUCTION",
+                    http_status=403,
+                )
+
+            if isinstance(api_creds, dict):
+                sec_ref = api_creds.get("secret_ref") or api_creds.get("secret_key_ref")
+                if sec_ref:
+                    secret_key = mapper.resolve_secret_ref(str(sec_ref))
+                elif api_creds.get("secret_key") or api_creds.get("api_key"):
+                    raise PaymentConfigurationError(
+                        "PLAINTEXT_PROVIDER_CREDENTIAL_REJECTED: api_credentials must use a secret_ref pointer."
+                    )
+                cb_ref = api_creds.get("callback_token_ref")
+                if cb_ref:
+                    callback_token = mapper.resolve_secret_ref(str(cb_ref))
+                else:
+                    callback_token = str(api_creds.get("callback_token") or "")
+            elif config.get("secret_ref"):
+                secret_key = mapper.resolve_secret_ref(str(config["secret_ref"]))
+                callback_token = str(config.get("callback_token") or "")
             elif config.get("secret_key") or config.get("api_key"):
                 raw_sec = config.get("secret_key") or config.get("api_key")
                 if str(raw_sec).startswith(("env://", "vault://")):
                     secret_key = mapper.resolve_secret_ref(str(raw_sec))
                 else:
                     secret_key = str(raw_sec).strip()
-                if not callback_token:
-                    callback_token = config.get("callback_token") or ""
-            elif os.getenv("XENDIT_SECRET_KEY"):
-                secret_key = os.getenv("XENDIT_SECRET_KEY", "").strip()
+                callback_token = str(
+                    config.get("callback_token")
+                    or config.get("verification_token")
+                    or ""
+                ).strip()
 
-        elif isinstance(api_creds, dict):
-            sec_ref = api_creds.get("secret_ref") or api_creds.get("secret_key_ref")
-            if not sec_ref:
-                raise PaymentConfigurationError(
-                    "MISSING_PROVIDER_CREDENTIALS: api_credentials requires 'secret_ref' pointer URI."
-                )
-            secret_key = mapper.resolve_secret_ref(sec_ref)
-            cb_ref = api_creds.get("callback_token_ref")
-            if cb_ref:
-                callback_token = mapper.resolve_secret_ref(cb_ref)
-            else:
-                callback_token = api_creds.get("callback_token") or ""
-            is_sandbox = bool(api_creds.get("is_sandbox", True))
-        elif config.get("secret_ref"):
-            secret_key = mapper.resolve_secret_ref(config["secret_ref"])
-            callback_token = config.get("callback_token") or ""
             is_sandbox = bool(config.get("is_sandbox", True))
-        elif config.get("secret_key") or config.get("api_key"):
-            raw_sec = config.get("secret_key") or config.get("api_key")
-            if str(raw_sec).startswith(("env://", "vault://")):
-                secret_key = mapper.resolve_secret_ref(str(raw_sec))
-            else:
-                secret_key = str(raw_sec).strip()
-
-            callback_token = (
-                config.get("callback_token")
-                or config.get("verification_token")
-                or os.getenv("XENDIT_WEBHOOK_VERIFICATION_TOKEN")
-                or os.getenv("XENDIT_CALLBACK_TOKEN")
-                or ""
-            ).strip()
-            is_sandbox = config.get("is_sandbox")
-            if is_sandbox is None:
-                is_sandbox = (os.getenv("XENDIT_ENV", "sandbox").strip().lower() == "sandbox")
-        else:
-            # Missing credentials in config
-            pass
+            if not is_sandbox:
+                raise PaymentConfigurationError(
+                    "CREDENTIAL_PROFILE_REQUIRED_FOR_PRODUCTION: Legacy Xendit configuration cannot authorize Live payments.",
+                    error_code="CREDENTIAL_PROFILE_REQUIRED_FOR_PRODUCTION",
+                    http_status=403,
+                )
 
         if not secret_key:
             raise PaymentConfigurationError(
-                "MISSING_PROVIDER_CREDENTIALS: Xendit adapter requires a non-empty 'secret_key' "
-                "resolved from secret_ref or tenant configuration."
+                "MISSING_PROVIDER_CREDENTIALS: Xendit adapter requires a secret resolved from the tenant credential profile or sandbox configuration."
             )
 
-        # 4. Explicitly EXCLUDE any Production Xendit call (Deliverable 9)
-        env_xendit = os.getenv("XENDIT_ENV", "sandbox").strip().lower()
-        if not is_sandbox or env_xendit == "production":
-            raise PaymentConfigurationError(
-                "PRODUCTION_XENDIT_EXCLUDED: Production Xendit calls are explicitly excluded under current contract guardrails."
-            )
-
-        # 5. Return XenditAdapter with its own instance-resolved secret_key (zero global singleton)
         return XenditAdapter(
             secret_key=secret_key,
             callback_token=callback_token,
             is_sandbox=is_sandbox,
+            env=(profile.environment if profile else "sandbox"),
+            credential_profile=profile,
+            canonical_tenant_id=canonical_tenant_id,
         )
 
     @classmethod

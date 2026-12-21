@@ -919,6 +919,15 @@ jobs:
             exit 1
           }
 
+      - name: Run Global Xendit Credential-Profile Dispatch Regression Suites
+        run: |
+          set -o pipefail
+          python -m pytest \
+            tests/test_xendit_live_credential_profile.py \
+            tests/test_payment_adapters.py \
+            tests/test_phase1_stage3_step2b1_checkout_binding.py \
+            -v -ra --tb=short
+
       - name: Execute PostgreSQL Catalog RLS & Security Invoker Audit Gate
         run: |
           set -o pipefail

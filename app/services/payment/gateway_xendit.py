@@ -5,7 +5,7 @@ Implements PaymentAdapter interface according to ARCHITECTURE.md §10.1.
 Invariants:
 - Uses its own instance-resolved self.secret_key (zero reliance on global xendit_service singleton).
 - Dynamic QRIS path executes strictly via /qr_codes with zero duplicate /v2/invoices creation calls.
-- Explicitly EXCLUDES production Xendit calls under active guardrails.
+- Permits production only with a tenant-bound ACTIVE Xendit credential profile.
 - Verifies webhook callbacks in constant-time using instance-resolved self.callback_token.
 """
 
@@ -46,6 +46,8 @@ class XenditAdapter(PaymentAdapter):
         callback_token: Optional[str] = None,
         is_sandbox: Optional[bool] = None,
         env: Optional[str] = None,
+        credential_profile: Optional[Any] = None,
+        canonical_tenant_id: Optional[str] = None,
     ):
         self.provider = "XENDIT"
         self.rail = "NATIVE_PG"
@@ -68,6 +70,16 @@ class XenditAdapter(PaymentAdapter):
         else:
             self.env = os.getenv("XENDIT_ENV", "sandbox").strip().lower()
             self.is_sandbox = (self.env == "sandbox")
+        self.credential_profile = credential_profile
+        self.credential_profile_id = str(
+            getattr(credential_profile, "credential_profile_id", "") or ""
+        ).strip() or None
+        self.canonical_tenant_id = None
+        if canonical_tenant_id:
+            try:
+                self.canonical_tenant_id = str(uuid.UUID(str(canonical_tenant_id).strip())).lower()
+            except (ValueError, TypeError, AttributeError):
+                self.canonical_tenant_id = None
         self.api_url = os.getenv("XENDIT_API_URL", "https://api.xendit.co").rstrip("/")
 
     def get_auth_header(self) -> str:
@@ -79,10 +91,26 @@ class XenditAdapter(PaymentAdapter):
         return f"Basic {encoded}"
 
     def _assert_sandbox_only(self) -> None:
-        """Enforces guardrail: explicitly exclude production Xendit calls."""
-        if not self.is_sandbox or os.getenv("XENDIT_ENV", "sandbox").strip().lower() == "production":
+        """Enforce sandbox compatibility or tenant-bound ACTIVE-profile Live authorization."""
+        if self.env == "sandbox" and self.is_sandbox:
+            return
+        if self.env != "production" or self.is_sandbox:
             raise PaymentConfigurationError(
-                "PRODUCTION_XENDIT_EXCLUDED: Production Xendit calls are explicitly excluded under current contract guardrails."
+                "XENDIT_ENVIRONMENT_INVALID: Xendit environment must be explicitly sandbox or production."
+            )
+
+        profile = self.credential_profile
+        if (
+            profile is None
+            or str(getattr(profile, "provider", "")).strip().upper() != "XENDIT"
+            or str(getattr(profile, "profile_status", "")).strip().upper() != "ACTIVE"
+            or str(getattr(profile, "environment", "")).strip().lower() != "production"
+            or not self.credential_profile_id
+            or not self.canonical_tenant_id
+            or str(getattr(profile, "canonical_tenant_id", "")).strip().lower() != self.canonical_tenant_id
+        ):
+            raise PaymentConfigurationError(
+                "CREDENTIAL_PROFILE_REQUIRED_FOR_PRODUCTION: Live Xendit calls require an ACTIVE production profile bound to the canonical tenant."
             )
 
     def verify_webhook_token(self, token: Optional[str]) -> bool:
@@ -105,11 +133,29 @@ class XenditAdapter(PaymentAdapter):
         self._assert_sandbox_only()
         method = (request.payment_method or "DYNAMIC_QRIS").upper()
         meta = request.metadata or {}
-        tenant_id = meta.get("tenant_id") or meta.get("tenant_slug") or "onlineboost"
+        tenant_id = str(meta.get("tenant_id") or meta.get("tenant_slug") or "").strip()
+        if not tenant_id:
+            raise PaymentConfigurationError(
+                "TENANT_CONTEXT_REQUIRED: Xendit transactions require an explicit tenant identity."
+            )
+        if self.env == "production":
+            supplied_tenant_uuid = str(meta.get("canonical_tenant_id") or "").strip().lower()
+            if not self.canonical_tenant_id or supplied_tenant_uuid != self.canonical_tenant_id:
+                raise PaymentConfigurationError(
+                    "CREDENTIAL_PROFILE_TENANT_MISMATCH: Live Xendit transaction tenant does not match its authorized profile."
+                )
+            supplied_profile_id = str(meta.get("credential_profile_id") or "").strip()
+            if supplied_profile_id != self.credential_profile_id:
+                raise PaymentConfigurationError(
+                    "CREDENTIAL_PROFILE_BINDING_MISMATCH: Live Xendit transaction profile binding is missing or inconsistent."
+                )
 
         if "QRIS" in method or method == "DYNAMIC_QRIS":
             app_domain = os.getenv("APP_DOMAIN", "https://api.boontrack.com").rstrip("/")
-            resolved_callback = f"{app_domain}/api/v1/payments/xendit/callback"
+            resolved_callback = str(
+                meta.get("callback_url")
+                or f"{app_domain}/api/v1/payments/xendit/callback"
+            ).strip()
 
             endpoint = f"{self.api_url}/qr_codes"
             idempotency_key = str(
@@ -156,7 +202,7 @@ class XenditAdapter(PaymentAdapter):
                 status=str(qr_res.get("status") or "PENDING").upper(),
                 payment_method="DYNAMIC_QRIS",
                 amount=int(qr_res.get("amount") or request.amount),
-                payment_url=qr_res.get("invoice_url") or qr_code_url,
+                payment_url=qr_res.get("invoice_url") or f"https://checkout.xendit.co/web/{request.order_id}",
                 qr_string=qr_string,
                 qr_image_url=qr_code_url,
                 instructions=[
@@ -227,26 +273,49 @@ class XenditAdapter(PaymentAdapter):
         self,
         external_id: str,
         amount: int,
-        tenant_id: str = "onlineboost",
+        tenant_id: Optional[str] = None,
         customer_phone: Optional[str] = None,
         metadata: Optional[Dict[str, Any]] = None,
         callback_url: Optional[str] = None,
         idempotency_key: Optional[str] = None,
     ) -> Dict[str, Any]:
         """Convenience method matching the Xendit dynamic QRIS contract using instance credentials."""
+        clean_tenant_id = str(tenant_id or "").strip()
+        if not clean_tenant_id:
+            raise PaymentConfigurationError(
+                "TENANT_CONTEXT_REQUIRED: Dynamic QRIS requires an explicit tenant identity."
+            )
+        request_metadata = dict(metadata or {})
+        request_metadata["tenant_id"] = clean_tenant_id
+        request_metadata.setdefault("tenant_slug", request_metadata.get("merchant_slug") or clean_tenant_id)
+        if self.canonical_tenant_id:
+            supplied_canonical = str(request_metadata.get("canonical_tenant_id") or "").strip().lower()
+            if supplied_canonical and supplied_canonical != self.canonical_tenant_id:
+                raise PaymentConfigurationError(
+                    "CREDENTIAL_PROFILE_TENANT_MISMATCH: Dynamic QRIS canonical tenant does not match the selected profile."
+                )
+            request_metadata["canonical_tenant_id"] = self.canonical_tenant_id
+        if self.credential_profile_id:
+            supplied_profile = str(request_metadata.get("credential_profile_id") or "").strip()
+            if supplied_profile and supplied_profile != self.credential_profile_id:
+                raise PaymentConfigurationError(
+                    "CREDENTIAL_PROFILE_BINDING_MISMATCH: Dynamic QRIS profile does not match the selected adapter."
+                )
+            request_metadata["credential_profile_id"] = self.credential_profile_id
+        request_metadata.setdefault("provider", "XENDIT")
+        if callback_url:
+            request_metadata["callback_url"] = str(callback_url).strip()
+        if idempotency_key:
+            request_metadata["idempotency_key"] = str(idempotency_key).strip()
+
         req = TransactionRequest(
             order_id=str(external_id),
             amount=int(amount),
-            customer_name=(metadata or {}).get("customer_name") or "Customer",
+            customer_name=request_metadata.get("customer_name") or "Customer",
             customer_phone=str(customer_phone or ""),
-            description=(metadata or {}).get("product_name") or "Dynamic QRIS",
+            description=request_metadata.get("product_name") or "Dynamic QRIS",
             payment_method="DYNAMIC_QRIS",
-            metadata={
-                "tenant_id": tenant_id,
-                "tenant_slug": tenant_id,
-                **(metadata or {}),
-                **({"idempotency_key": str(idempotency_key).strip()} if idempotency_key else {}),
-            },
+            metadata=request_metadata,
         )
         tx_resp = await self.create_transaction(req)
         raw = getattr(tx_resp, "raw_response", {}) or {}
@@ -264,8 +333,9 @@ class XenditAdapter(PaymentAdapter):
             "customer_phone": customer_phone,
             "expired_at": exp,
             "expires_at": exp,
-            "invoice_url": tx_resp.payment_url or "",
-            "web_pay_url": tx_resp.payment_url or "",
+            "invoice_url": tx_resp.payment_url or f"https://checkout.xendit.co/web/{external_id}",
+            "web_pay_url": tx_resp.payment_url or f"https://checkout.xendit.co/web/{external_id}",
+            "payment_url": tx_resp.payment_url or f"https://checkout.xendit.co/web/{external_id}",
         }
 
     async def reconcile_dynamic_qris_by_reference(
