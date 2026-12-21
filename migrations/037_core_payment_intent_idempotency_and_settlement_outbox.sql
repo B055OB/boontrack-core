@@ -9,7 +9,7 @@
 --      - request_fingerprint VARCHAR(128)
 --      - initiation_state VARCHAR(64) NOT NULL DEFAULT 'INITIATING'
 --        CHECK (initiation_state IN ('INITIATING', 'ACTIVE', 'PROVIDER_UNKNOWN', 'PAID', 'EXPIRED', 'CANCELLED', 'QUARANTINED_LATE_SETTLEMENT'))
---      - Relaxes qr_string & expires_at NOT NULL constraints for in-flight INITIATING state.
+--      - Preserves existing qr_string/expires_at nullability and safely backfills legacy lifecycle states.
 --   3. Creates Core-owned public.payment_outbox_events:
 --      - event_id VARCHAR(128) NOT NULL UNIQUE
 --      - aggregate_id VARCHAR(150) NOT NULL
@@ -24,6 +24,10 @@
 -- =============================================================================
 
 BEGIN;
+
+-- Bound relation-lock and total statement time; abort rather than queue live checkout traffic.
+SET LOCAL lock_timeout = '5s';
+SET LOCAL statement_timeout = '30s';
 
 -- 1. Ensure public.payment_intents table exists with base columns
 CREATE TABLE IF NOT EXISTS public.payment_intents (
@@ -45,13 +49,33 @@ CREATE TABLE IF NOT EXISTS public.payment_intents (
 ALTER TABLE public.payment_intents
     ADD COLUMN IF NOT EXISTS idempotency_key VARCHAR(255),
     ADD COLUMN IF NOT EXISTS request_fingerprint VARCHAR(128),
-    ADD COLUMN IF NOT EXISTS initiation_state VARCHAR(64) NOT NULL DEFAULT 'INITIATING',
+    ADD COLUMN IF NOT EXISTS initiation_state VARCHAR(64),
     ADD COLUMN IF NOT EXISTS updated_at TIMESTAMPTZ DEFAULT CURRENT_TIMESTAMP;
 
--- Relax legacy NOT NULL on qr_string and expires_at for initial INITIATING state
+-- Conservative one-time lifecycle backfill for legacy rows.
+-- Paid evidence wins over stale expiry; expired rows never retain INITIATING
+-- or ACTIVE, regardless of whether a QR payload was persisted.
+UPDATE public.payment_intents
+SET initiation_state = CASE
+    WHEN UPPER(COALESCE(status, '')) IN ('PAID', 'SETTLED') THEN 'PAID'
+    WHEN UPPER(COALESCE(status, '')) IN ('CANCELLED', 'FAILED', 'VOID') THEN 'CANCELLED'
+    WHEN UPPER(COALESCE(status, '')) = 'EXPIRED' THEN 'EXPIRED'
+    WHEN expires_at IS NOT NULL AND expires_at <= CURRENT_TIMESTAMP THEN 'EXPIRED'
+    WHEN (
+        NULLIF(BTRIM(COALESCE(qr_string, '')), '') IS NOT NULL
+        OR NULLIF(BTRIM(COALESCE(qr_image_url, '')), '') IS NOT NULL
+    )
+      AND expires_at IS NOT NULL
+      AND expires_at > CURRENT_TIMESTAMP
+      AND UPPER(COALESCE(status, '')) IN ('ACTIVE', 'PENDING')
+        THEN 'ACTIVE'
+    ELSE 'PROVIDER_UNKNOWN'
+END
+WHERE initiation_state IS NULL;
+
 ALTER TABLE public.payment_intents
-    ALTER COLUMN qr_string DROP NOT NULL,
-    ALTER COLUMN expires_at DROP NOT NULL;
+    ALTER COLUMN initiation_state SET DEFAULT 'INITIATING',
+    ALTER COLUMN initiation_state SET NOT NULL;
 
 -- Idempotency Unique Constraint & Index
 DO $$
@@ -88,8 +112,6 @@ BEGIN
     END IF;
 END $$;
 
-CREATE INDEX IF NOT EXISTS idx_payment_intents_idempotency_key
-    ON public.payment_intents (idempotency_key);
 CREATE INDEX IF NOT EXISTS idx_payment_intents_fingerprint
     ON public.payment_intents (request_fingerprint);
 CREATE INDEX IF NOT EXISTS idx_payment_intents_initiation_state
@@ -99,7 +121,7 @@ CREATE INDEX IF NOT EXISTS idx_payment_intents_initiation_state
 CREATE TABLE IF NOT EXISTS public.payment_outbox_events (
     id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
     event_id VARCHAR(128) NOT NULL DEFAULT gen_random_uuid()::text,
-    aggregate_id VARCHAR(150),
+    aggregate_id VARCHAR(150) NOT NULL,
     event_type VARCHAR(64) NOT NULL,
     payload JSONB NOT NULL DEFAULT '{}'::jsonb,
     signature VARCHAR(255),
@@ -173,26 +195,39 @@ CREATE INDEX IF NOT EXISTS idx_payment_outbox_aggregate
 CREATE INDEX IF NOT EXISTS idx_payment_outbox_event_type
     ON public.payment_outbox_events (event_type);
 
--- Row Level Security (Strict P1, FORCE RLS, zero anonymous access)
+-- Row Level Security with explicit Data API privilege removal.
 ALTER TABLE public.payment_outbox_events ENABLE ROW LEVEL SECURITY;
 ALTER TABLE public.payment_outbox_events FORCE ROW LEVEL SECURITY;
 
-DO $$
+-- Supabase public-schema default ACLs can grant table access to anon/authenticated.
+-- This table uses UUID defaults (no sequence) and this migration creates no persistent functions.
+REVOKE ALL PRIVILEGES
+    ON TABLE public.payment_outbox_events
+    FROM PUBLIC, anon, authenticated;
+
+-- Core's privileged runtime/worker principal needs table privileges in addition to its RLS policy.
+GRANT ALL PRIVILEGES
+    ON TABLE public.payment_outbox_events
+    TO service_role;
+
+DO $acl$
 BEGIN
-    IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'service_role') THEN
-        IF NOT EXISTS (
-            SELECT 1 FROM pg_policies
-            WHERE schemaname = 'public'
-              AND tablename = 'payment_outbox_events'
-              AND policyname = 'service_role_all_payment_outbox_events'
-        ) THEN
-            CREATE POLICY service_role_all_payment_outbox_events
-                ON public.payment_outbox_events
-                AS PERMISSIVE FOR ALL TO service_role
-                USING (true)
-                WITH CHECK (true);
-        END IF;
+    IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'service_role') THEN
+        RAISE EXCEPTION 'Required Supabase role service_role does not exist';
     END IF;
-END $$;
+
+    IF NOT EXISTS (
+        SELECT 1 FROM pg_policies
+        WHERE schemaname = 'public'
+          AND tablename = 'payment_outbox_events'
+          AND policyname = 'service_role_all_payment_outbox_events'
+    ) THEN
+        CREATE POLICY service_role_all_payment_outbox_events
+            ON public.payment_outbox_events
+            AS PERMISSIVE FOR ALL TO service_role
+            USING (true)
+            WITH CHECK (true);
+    END IF;
+END $acl$;
 
 COMMIT;
