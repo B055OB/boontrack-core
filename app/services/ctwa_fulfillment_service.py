@@ -469,23 +469,33 @@ async def fulfill_onlineboost_ctwa_order(
     # Simpan ke tabel telegram_single_use_tokens dengan RLS
     try:
         from app.core.database import get_db_connection
-        conn_tok = get_db_connection()
-        with conn_tok.cursor() as cur_tok:
-            cur_tok.execute(f"SET LOCAL app.current_tenant_id = '{tenant_id}';")
-            tok_str = f"tok_{order_id}"
-            cur_tok.execute(
-                """
-                INSERT INTO public.telegram_single_use_tokens (
-                    token, order_id, invite_link, claimed, expires_at, created_at, tenant_id
-                ) VALUES (%s, %s, %s, FALSE, NOW() + INTERVAL '24 hours', NOW(), %s)
-                ON CONFLICT (token) DO UPDATE SET
-                    invite_link = EXCLUDED.invite_link,
-                    expires_at = EXCLUDED.expires_at;
-                """,
-                (tok_str, order_id, single_use_link, tenant_id)
-            )
-            conn_tok.commit()
-        conn_tok.close()
+        clean_tenant = str(tenant_id or "").strip()
+        if not clean_tenant:
+            raise ValueError("tenant_id is mandatory for tenant GUC configuration.")
+        conn_tok = None
+        try:
+            conn_tok = get_db_connection()
+            with conn_tok.cursor() as cur_tok:
+                cur_tok.execute(
+                    "SELECT set_config('app.current_tenant_id', %s, true);",
+                    (clean_tenant,),
+                )
+                tok_str = f"tok_{order_id}"
+                cur_tok.execute(
+                    """
+                    INSERT INTO public.telegram_single_use_tokens (
+                        token, order_id, invite_link, claimed, expires_at, created_at, tenant_id
+                    ) VALUES (%s, %s, %s, FALSE, NOW() + INTERVAL '24 hours', NOW(), %s)
+                    ON CONFLICT (token) DO UPDATE SET
+                        invite_link = EXCLUDED.invite_link,
+                        expires_at = EXCLUDED.expires_at;
+                    """,
+                    (tok_str, order_id, single_use_link, clean_tenant),
+                )
+                conn_tok.commit()
+        finally:
+            if conn_tok is not None:
+                conn_tok.close()
         logger.info(f"[CTWA FULFILLMENT] Recorded single-use invite link into telegram_single_use_tokens for order {order_id}")
     except Exception as _tok_err:
         logger.warning(f"[CTWA FULFILLMENT] Failed to record telegram_single_use_tokens: {_tok_err}")
