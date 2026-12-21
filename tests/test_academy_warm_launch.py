@@ -48,8 +48,14 @@ from app.services.academy_service import (
 )
 
 
+@pytest.fixture(scope="module")
+def onlineboost_tenant_uuid(ensure_canonical_test_tenant_uuid):
+    """Canonical UUID for the slug used by Academy route/session tests."""
+    return ensure_canonical_test_tenant_uuid("onlineboost", name="OnlineBoost")
+
+
 @pytest.fixture(autouse=True)
-def clean_academy_state(monkeypatch):
+def clean_academy_state(monkeypatch, onlineboost_tenant_uuid):
     """Reset state internal sebelum tiap test dijalankan.
     Legacy Warm Launch unit tests explicitly opt in to ENABLE_ACADEMY_DIRECT_CHECKOUT='true'
     to exercise the legacy checkout path while default-deny isolation is verified in
@@ -85,7 +91,7 @@ def test_academy_sku_configuration():
 # 2. TEST GENERATOR DYNAMIC QRIS INVOICE
 # ============================================================================
 
-def test_generate_dynamic_qris_invoice_with_unique_code():
+def test_generate_dynamic_qris_invoice_with_unique_code(onlineboost_tenant_uuid):
     """Validasi generator invoice QRIS: Rp 249.xxx (+ 3 digit kode unik), TTL 15 menit."""
     customer_name = "Budi Santoso"
     customer_email = "budi.alumni@gmail.com"
@@ -95,11 +101,16 @@ def test_generate_dynamic_qris_invoice_with_unique_code():
         customer_name=customer_name,
         customer_email=customer_email,
         customer_phone=customer_phone,
-        tenant_id="onlineboost",
+        tenant_id=onlineboost_tenant_uuid,
         use_unique_code=True,
     )
 
-    # 1. Struktur Invoice
+    # 1. Canonical persistence contract: UUID in tenant_id, slug remains tenant_slug.
+    assert invoice["tenant_id"] == onlineboost_tenant_uuid
+    assert invoice["canonical_tenant_id"] == onlineboost_tenant_uuid
+    assert invoice["tenant_slug"] == "onlineboost"
+
+    # 2. Struktur Invoice
     assert invoice["order_id"].startswith("BTA-ALUMNI-")
     assert invoice["sku"] == ACADEMY_SKU_NAME
     assert invoice["sku_id"] == ACADEMY_SKU_ID
@@ -128,12 +139,13 @@ def test_generate_dynamic_qris_invoice_with_unique_code():
     assert "http" in invoice["qr_image_url"]
 
 
-def test_generate_qris_invoice_without_unique_code():
+def test_generate_qris_invoice_without_unique_code(onlineboost_tenant_uuid):
     """Validasi generator invoice dengan kode unik nonaktif (tepat Rp 249.000)."""
     invoice = generate_academy_qris_invoice(
         customer_name="Siti Rahma",
         customer_email="siti@mayar.id",
         customer_phone="085711223344",
+        tenant_id=onlineboost_tenant_uuid,
         use_unique_code=False,
     )
     assert invoice["unique_code"] == 0
@@ -144,7 +156,7 @@ def test_generate_qris_invoice_without_unique_code():
 # 3. TEST IDEMPOTENCY LOCK: FINANCIAL_LEDGER & PAYMENT_EVENTS
 # ============================================================================
 
-def test_settle_academy_invoice_strict_idempotency():
+def test_settle_academy_invoice_strict_idempotency(onlineboost_tenant_uuid):
     """
     Uji penguncian idempotency key berbasis PostgreSQL:
     Settlement pertama berhasil; settlement ulang untuk order_id atau event_id yang sama
@@ -160,6 +172,7 @@ def test_settle_academy_invoice_strict_idempotency():
         customer_name="Alumni Mayar",
         customer_email="alumni@mayar.id",
         customer_phone="6281234567890",
+        tenant_id=onlineboost_tenant_uuid,
         use_unique_code=True,
     )
     order_id = invoice["order_id"]
@@ -339,7 +352,7 @@ async def test_state_1_issuing_payment_on_email_received():
 
 
 @pytest.mark.asyncio
-async def test_state_2_webhook_paid_handler_and_telegram_link():
+async def test_state_2_webhook_paid_handler_and_telegram_link(onlineboost_tenant_uuid):
     """
     STATE 2 (Webhook PAID Handler):
     Trigger saat status event = 'PAID'.
@@ -359,6 +372,7 @@ async def test_state_2_webhook_paid_handler_and_telegram_link():
         customer_name=customer_name,
         customer_email=customer_email,
         customer_phone=customer_phone,
+        tenant_id=onlineboost_tenant_uuid,
     )
     order_id = invoice["order_id"]
 
@@ -415,7 +429,7 @@ async def test_state_2_webhook_paid_handler_and_telegram_link():
 
 
 @pytest.mark.asyncio
-async def test_state_2_telegram_api_failure_truthful_pending_retry_no_fake_link():
+async def test_state_2_telegram_api_failure_truthful_pending_retry_no_fake_link(onlineboost_tenant_uuid):
     """Memverifikasi bahwa kegagalan API Telegram tidak menghasilkan link palsu (fail-closed)
     dan mengembalikan status TELEGRAM_INVITE_PENDING_RETRY dengan pesan yang jujur."""
     customer_name = "Agus Failover"
@@ -426,6 +440,7 @@ async def test_state_2_telegram_api_failure_truthful_pending_retry_no_fake_link(
         customer_name=customer_name,
         customer_email=customer_email,
         customer_phone=customer_phone,
+        tenant_id=onlineboost_tenant_uuid,
     )
     order_id = invoice["order_id"]
 
@@ -511,7 +526,7 @@ def test_fastapi_academy_sku_endpoint():
     assert data["settlement_price"] == 249000
 
 
-def test_fastapi_academy_invoice_endpoint():
+def test_fastapi_academy_invoice_endpoint(onlineboost_tenant_uuid):
     """POST /api/v1/academy/invoice harus mengembalikan DTO aman dengan PII email dimasking."""
     client = TestClient(app)
     payload = {
@@ -532,7 +547,7 @@ def test_fastapi_academy_invoice_endpoint():
     assert "rian@gmail.com" not in resp.text
 
 
-def test_fastapi_academy_paid_webhook_endpoint_and_idempotency():
+def test_fastapi_academy_paid_webhook_endpoint_and_idempotency(onlineboost_tenant_uuid):
     """POST /api/v1/academy/webhook/paid wajib ditolak 403; settlement terverifikasi menjaga idempotency."""
     client = TestClient(app)
 

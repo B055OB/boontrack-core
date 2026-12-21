@@ -733,11 +733,14 @@ def test_proof8_cross_tenant_invoice_access_and_settlement_denied():
 # =============================================================================
 
 
-def test_proof9_concurrent_unique_code_allocation_prevents_collisions(monkeypatch):
+def test_proof9_concurrent_unique_code_allocation_prevents_collisions(
+    monkeypatch, ensure_canonical_test_tenant_uuid
+):
     """Proof 9: Concurrent & savepoint-retried allocations produce unique active
     (tenant_id, base_amount, unique_code) entries enforced by PostgreSQL partial unique index.
     """
     unique_slug = f"tenant_conc_{uuid.uuid4().hex[:8]}"
+    unique_tenant_uuid = ensure_canonical_test_tenant_uuid(unique_slug)
 
     # 9a. Deterministic DB unique constraint collision & SAVEPOINT retry
     picks_1 = iter([777])
@@ -746,10 +749,13 @@ def test_proof9_concurrent_unique_code_allocation_prevents_collisions(monkeypatc
         customer_name="Conc 1",
         customer_email="conc1@test.local",
         customer_phone="628111000901",
-        tenant_id=unique_slug,
+        tenant_id=unique_tenant_uuid,
         use_unique_code=True,
     )
     assert inv_1["unique_code"] == 777
+    assert inv_1["tenant_id"] == unique_tenant_uuid
+    assert inv_1["canonical_tenant_id"] == unique_tenant_uuid
+    assert inv_1["tenant_slug"] == unique_slug
 
     # Clear RAM so DB unique_code state + savepoint retry are sole protections
     reset_academy_test_state()
@@ -760,7 +766,7 @@ def test_proof9_concurrent_unique_code_allocation_prevents_collisions(monkeypatc
         customer_name="Conc 2",
         customer_email="conc2@test.local",
         customer_phone="628111000902",
-        tenant_id=unique_slug,
+        tenant_id=unique_tenant_uuid,
         use_unique_code=True,
     )
     assert inv_2["unique_code"] == 778
@@ -769,13 +775,14 @@ def test_proof9_concurrent_unique_code_allocation_prevents_collisions(monkeypatc
     # 9b. Real parallel threads competing in PostgreSQL for same tenant_id + base_amount
     monkeypatch.undo()
     parallel_slug = f"tenant_par_{uuid.uuid4().hex[:8]}"
+    parallel_tenant_uuid = ensure_canonical_test_tenant_uuid(parallel_slug)
 
     def _create_one(idx: int) -> int:
         inv = generate_academy_qris_invoice(
             customer_name=f"Parallel Buyer {idx}",
             customer_email=f"par{idx}@test.local",
             customer_phone=f"628112200{idx:03d}",
-            tenant_id=parallel_slug,
+            tenant_id=parallel_tenant_uuid,
             use_unique_code=True,
         )
         return int(inv["unique_code"])
@@ -799,7 +806,7 @@ def test_proof9_concurrent_unique_code_allocation_prevents_collisions(monkeypatc
                 gross_amount, amount, customer_name, customer_phone, customer_email, status
             ) VALUES (%s, %s, %s, 'OB-BATCH1-249K', 'OB-BATCH1-249K', 'Test', %s, %s, 'C', '6281', 'c@t.id', 'PENDING');
             """,
-            (fake_oid, parallel_slug, parallel_slug, 249000 + colliding_code, 249000 + colliding_code),
+            (fake_oid, parallel_tenant_uuid, parallel_slug, 249000 + colliding_code, 249000 + colliding_code),
         )
         with pytest.raises(Exception) as uv_exc:
             cur.execute(
@@ -810,7 +817,15 @@ def test_proof9_concurrent_unique_code_allocation_prevents_collisions(monkeypatc
                     jti, cs_key_id, iat_epoch, exp_epoch, revoked, expires_at
                 ) VALUES (%s, %s, %s, %s, 'OB-BATCH1-249K', 249000, %s, %s, 'qr', 'ACTIVE', %s, 'k1', 1000, 1900, FALSE, NOW() + interval '15 minutes');
                 """,
-                (fake_oid, parallel_slug, parallel_slug, parallel_slug, colliding_code, 249000 + colliding_code, uuid.uuid4().hex),
+                (
+                    fake_oid,
+                    parallel_tenant_uuid,
+                    parallel_tenant_uuid,
+                    parallel_slug,
+                    colliding_code,
+                    249000 + colliding_code,
+                    uuid.uuid4().hex,
+                ),
             )
         assert getattr(uv_exc.value, "pgcode", None) == "23505"
         conn.rollback()
