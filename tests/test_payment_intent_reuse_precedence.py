@@ -7,6 +7,7 @@ operates inside a unique temporary schema on a disposable localhost database.
 from __future__ import annotations
 
 import os
+import re
 import uuid
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -15,6 +16,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import pytest
 from fastapi import HTTPException
 
+from app.core.security.payment_auth_guard import CanonicalTenantResolver
 from app.routes import payment as payment_route
 from app.routes.payment import _resolve_reused_payment_intent_status
 
@@ -740,3 +742,92 @@ def test_migration_037_rehearsal_on_disposable_pg():
             conn.commit()
         finally:
             conn.close()
+
+
+
+# Production public.orders has no `amount` or `sku_id` columns. This schema-aware
+# fake cursor makes an unsupported qualified SQL reference fail like PostgreSQL
+# (SQLSTATE 42703) while exercising the real CanonicalTenantResolver method.
+_RESOLVER_SCHEMA_ORDER_ID = "ORD-CANONICAL-RESOLVER-SCHEMA-PARITY"
+_RESOLVER_SCHEMA_TENANT_ID = "e12acd29-6c18-487b-ade7-5422878c1c36"
+_RESOLVER_PRODUCTION_ORDERS_COLUMNS = frozenset(
+    {"id", "tenant_id", "tenant_slug", "gross_amount", "product_id", "status"}
+)
+_RESOLVER_PRODUCTION_TENANTS_COLUMNS = frozenset({"id", "slug"})
+
+
+class _ProductionOrdersSchemaCursor:
+    def __init__(self):
+        self.row = None
+        self.executed_sql = None
+        self.closed = False
+
+    def execute(self, statement, params=None):
+        self.executed_sql = statement
+        assert params == (_RESOLVER_SCHEMA_ORDER_ID,)
+
+        for alias, column in re.findall(
+            r"\b([ot])\.([a-z_][a-z0-9_]*)\b",
+            statement,
+            flags=re.IGNORECASE,
+        ):
+            available = (
+                _RESOLVER_PRODUCTION_ORDERS_COLUMNS
+                if alias.lower() == "o"
+                else _RESOLVER_PRODUCTION_TENANTS_COLUMNS
+            )
+            assert column.lower() in available, (
+                f"SQL references missing Production column {alias}.{column}"
+            )
+
+        self.row = (
+            _RESOLVER_SCHEMA_ORDER_ID,
+            _RESOLVER_SCHEMA_TENANT_ID,
+            "onlineboost",
+            _RESOLVER_SCHEMA_TENANT_ID,
+            "onlineboost",
+            2000,
+            "sku-smoke-test",
+            "PENDING",
+        )
+
+    def fetchone(self):
+        return self.row
+
+    def close(self):
+        self.closed = True
+
+
+class _ProductionOrdersSchemaConnection:
+    def __init__(self):
+        self.cursor_instance = _ProductionOrdersSchemaCursor()
+        self.closed = False
+
+    def cursor(self):
+        return self.cursor_instance
+
+    def close(self):
+        self.closed = True
+
+
+def test_canonical_tenant_resolver_matches_production_orders_column_shape():
+    connection = _ProductionOrdersSchemaConnection()
+    resolver = CanonicalTenantResolver(lambda: connection)
+
+    context = resolver.resolve_order_tenant_strict(
+        order_id=_RESOLVER_SCHEMA_ORDER_ID
+    )
+
+    assert context.order_id == _RESOLVER_SCHEMA_ORDER_ID
+    assert context.canonical_tenant_id == _RESOLVER_SCHEMA_TENANT_ID
+    assert context.canonical_tenant_slug == "onlineboost"
+    assert context.gross_amount == 2000
+    assert context.sku_id == "sku-smoke-test"
+    assert context.order_status == "PENDING"
+    assert connection.cursor_instance.closed is True
+    assert connection.closed is True
+    assert connection.cursor_instance.executed_sql is not None
+    assert "COALESCE(o.gross_amount, 0) AS gross_amount" in connection.cursor_instance.executed_sql
+    assert "COALESCE(NULLIF(BTRIM(o.product_id), ''), '') AS sku_id" in connection.cursor_instance.executed_sql
+    assert "o.amount" not in connection.cursor_instance.executed_sql
+    assert "o.sku_id" not in connection.cursor_instance.executed_sql
