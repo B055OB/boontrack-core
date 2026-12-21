@@ -903,6 +903,16 @@ def test_05_atomic_settlement_persistence_and_ledger_outbox_invariants() -> None
     assert exc_ghost.value.error_code == "ORDER_NOT_FOUND"
     assert exc_ghost.value.http_status == 404
     assert "ORD-GHOST-404" not in db.orders
+def test_05a_settlement_order_join_compares_uuid_and_projects_canonical_tenant_as_text() -> None:
+    """Regression: orders.tenant_id and tenants.id are UUIDs; canonical_tenant_id stays TEXT."""
+    import inspect
+
+    source = " ".join(inspect.getsource(commit_verified_settlement_transaction).split()).upper()
+    assert "T.ID::TEXT AS CANONICAL_TENANT_ID" in source
+    assert "INNER JOIN TENANTS T ON O.TENANT_ID = T.ID" in source
+    assert "INNER JOIN TENANTS T ON O.TENANT_ID = T.ID::TEXT" not in source
+
+
 def test_06_composite_idempotency_conflicting_replay_and_late_settlement_quarantine() -> None:
     """Test Boundary #6: Duplicate idempotency on (provider, event_id) / (provider, provider_event_id),
     cross-provider composite key isolation, conflicting replay (409), and CTO Decision #4
