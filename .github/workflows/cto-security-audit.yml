@@ -702,6 +702,12 @@ jobs:
             tests/test_phase1_stage3_step1_provenance_authority.py::test_05a_settlement_join_uses_uuid_equality_and_preserves_string_tenant_id \
             -v -ra --tb=short
 
+      - name: Run Atomic Settlement Production Schema Parity & Xendit Callback E2E
+        run: |
+          set -euo pipefail
+          python tests/test_phase1_stage3_step1_provenance_authority.py --unit
+          python tests/test_phase1_stage3_step1_provenance_authority.py --pg-run
+
       - name: Run Dedicated Tenant Media Upload Security & Parity Test Suites
         run: |
           set -euo pipefail
