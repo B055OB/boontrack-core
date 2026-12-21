@@ -103,9 +103,9 @@ class PaymentAdapterFactory:
         raw_rail = str(config.get("rail") or config.get("mode") or "").strip().upper()
         raw_provider = str(
             provider_override
-            or config.get("provider")
             or config.get("active_provider")
             or meta.get("active_provider")
+            or config.get("provider")
             or config.get("gateway")
             or ""
         ).strip().lower()

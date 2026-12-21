@@ -415,12 +415,15 @@ async def create_d2c_order_and_dispatch_qris(
                 )
         raise
 
-    invoice_url = str(
-        qris_data.get("invoice_url")
-        or qris_data.get("web_pay_url")
-        or qris_data.get("payment_url")
-        or ""
-    )
+    if bound_provider == "DUITKU":
+        invoice_url = str(getattr(tx_resp, "payment_url", "") or "")
+    else:
+        invoice_url = str(
+            qris_data.get("invoice_url")
+            or qris_data.get("web_pay_url")
+            or qris_data.get("payment_url")
+            or ""
+        )
 
     # Commit trial order quota slot upon successful gateway dispatch
     if is_trial:
