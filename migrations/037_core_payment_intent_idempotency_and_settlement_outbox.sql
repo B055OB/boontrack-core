@@ -9,7 +9,7 @@
 --      - request_fingerprint VARCHAR(128)
 --      - initiation_state VARCHAR(64) NOT NULL DEFAULT 'INITIATING'
 --        CHECK (initiation_state IN ('INITIATING', 'ACTIVE', 'PROVIDER_UNKNOWN', 'PAID', 'EXPIRED', 'CANCELLED', 'QUARANTINED_LATE_SETTLEMENT'))
---      - Relaxes qr_string & expires_at NOT NULL constraints for in-flight INITIATING state.
+--      - Preserves existing qr_string/expires_at nullability and safely backfills legacy lifecycle states.
 --   3. Creates Core-owned public.payment_outbox_events:
 --      - event_id VARCHAR(128) NOT NULL UNIQUE
 --      - aggregate_id VARCHAR(150) NOT NULL
@@ -45,13 +45,33 @@ CREATE TABLE IF NOT EXISTS public.payment_intents (
 ALTER TABLE public.payment_intents
     ADD COLUMN IF NOT EXISTS idempotency_key VARCHAR(255),
     ADD COLUMN IF NOT EXISTS request_fingerprint VARCHAR(128),
-    ADD COLUMN IF NOT EXISTS initiation_state VARCHAR(64) NOT NULL DEFAULT 'INITIATING',
+    ADD COLUMN IF NOT EXISTS initiation_state VARCHAR(64),
     ADD COLUMN IF NOT EXISTS updated_at TIMESTAMPTZ DEFAULT CURRENT_TIMESTAMP;
 
--- Relax legacy NOT NULL on qr_string and expires_at for initial INITIATING state
+-- Conservative one-time lifecycle backfill for legacy rows.
+-- Paid evidence wins over stale expiry; expired rows never retain INITIATING
+-- or ACTIVE, regardless of whether a QR payload was persisted.
+UPDATE public.payment_intents
+SET initiation_state = CASE
+    WHEN UPPER(COALESCE(status, '')) IN ('PAID', 'SETTLED') THEN 'PAID'
+    WHEN UPPER(COALESCE(status, '')) IN ('CANCELLED', 'FAILED', 'VOID') THEN 'CANCELLED'
+    WHEN UPPER(COALESCE(status, '')) = 'EXPIRED' THEN 'EXPIRED'
+    WHEN expires_at IS NOT NULL AND expires_at <= CURRENT_TIMESTAMP THEN 'EXPIRED'
+    WHEN (
+        NULLIF(BTRIM(COALESCE(qr_string, '')), '') IS NOT NULL
+        OR NULLIF(BTRIM(COALESCE(qr_image_url, '')), '') IS NOT NULL
+    )
+      AND expires_at IS NOT NULL
+      AND expires_at > CURRENT_TIMESTAMP
+      AND UPPER(COALESCE(status, '')) IN ('ACTIVE', 'PENDING')
+        THEN 'ACTIVE'
+    ELSE 'PROVIDER_UNKNOWN'
+END
+WHERE initiation_state IS NULL OR initiation_state = 'INITIATING';
+
 ALTER TABLE public.payment_intents
-    ALTER COLUMN qr_string DROP NOT NULL,
-    ALTER COLUMN expires_at DROP NOT NULL;
+    ALTER COLUMN initiation_state SET DEFAULT 'INITIATING',
+    ALTER COLUMN initiation_state SET NOT NULL;
 
 -- Idempotency Unique Constraint & Index
 DO $$
@@ -88,8 +108,6 @@ BEGIN
     END IF;
 END $$;
 
-CREATE INDEX IF NOT EXISTS idx_payment_intents_idempotency_key
-    ON public.payment_intents (idempotency_key);
 CREATE INDEX IF NOT EXISTS idx_payment_intents_fingerprint
     ON public.payment_intents (request_fingerprint);
 CREATE INDEX IF NOT EXISTS idx_payment_intents_initiation_state
@@ -99,7 +117,7 @@ CREATE INDEX IF NOT EXISTS idx_payment_intents_initiation_state
 CREATE TABLE IF NOT EXISTS public.payment_outbox_events (
     id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
     event_id VARCHAR(128) NOT NULL DEFAULT gen_random_uuid()::text,
-    aggregate_id VARCHAR(150),
+    aggregate_id VARCHAR(150) NOT NULL,
     event_type VARCHAR(64) NOT NULL,
     payload JSONB NOT NULL DEFAULT '{}'::jsonb,
     signature VARCHAR(255),
