@@ -402,6 +402,7 @@ def test_migration_037_rehearsal_on_disposable_pg():
                         cur.execute(sql.SQL("CREATE ROLE {} NOLOGIN NOBYPASSRLS").format(sql.Identifier(role_name)))
 
             cur.execute(sql.SQL("CREATE SCHEMA {}").format(sql.Identifier(schema)))
+            cur.execute(sql.SQL("GRANT USAGE ON SCHEMA {} TO service_role").format(sql.Identifier(schema)))
             cur.execute(
                 sql.SQL(
                     "ALTER DEFAULT PRIVILEGES IN SCHEMA {} GRANT ALL PRIVILEGES ON TABLES TO anon, authenticated"
