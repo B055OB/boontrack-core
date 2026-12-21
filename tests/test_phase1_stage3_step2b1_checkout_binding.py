@@ -152,7 +152,7 @@ def mock_common_io():
     """Mock external messaging and gateways by default to isolate checkout logic."""
     with patch("app.services.checkout_flow_service.send_whatsapp_image", new_callable=AsyncMock) as m_wa_img, \
          patch("app.services.checkout_flow_service.send_whatsapp_text", new_callable=AsyncMock) as m_wa_txt, \
-         patch("app.services.checkout_flow_service.xendit_service.create_dynamic_qris", new_callable=AsyncMock) as m_xen, \
+         patch("app.services.payment.gateway_xendit.XenditAdapter.create_dynamic_qris", new_callable=AsyncMock) as m_xen, \
          patch("app.services.midtrans_service.midtrans_service.create_qris_charge", new_callable=AsyncMock) as m_mid:
         m_wa_img.return_value = {"status": "success"}
         m_wa_txt.return_value = {"status": "success"}
@@ -494,7 +494,7 @@ async def test_08_resolver_failure_produces_zero_partial_order():
     with patch("app.services.tenant_context_resolver.tenant_context_resolver.resolve_context", new_callable=AsyncMock) as m_res, \
          patch("app.core.database.get_db_connection") as m_db_conn, \
          patch("app.services.checkout_flow_service.get_supabase") as m_sb, \
-         patch("app.services.xendit_service.xendit_service.create_dynamic_qris", new_callable=AsyncMock) as m_xen, \
+         patch("app.services.payment.gateway_xendit.XenditAdapter.create_dynamic_qris", new_callable=AsyncMock) as m_xen, \
          patch("app.services.checkout_flow_service.send_whatsapp_image", new_callable=AsyncMock) as m_wa:
 
         m_res.return_value = ambiguous_ctx
@@ -538,6 +538,7 @@ async def test_09_legacy_checkout_flow_remains_compatible(mock_common_io):
         },
     )
 
+    legacy_mapper = CredentialProfileMapper(runtime_environment="sandbox")
     with patch("app.services.tenant_context_resolver.tenant_context_resolver.resolve_context", new_callable=AsyncMock) as m_res:
         m_res.return_value = legacy_ctx
 
@@ -547,6 +548,7 @@ async def test_09_legacy_checkout_flow_remains_compatible(mock_common_io):
             customer_phone="081234567896",
             items=[{"product_id": "prod_legacy", "title": "Legacy Item", "price": 150000, "quantity": 1}],
             total_amount=150000,
+            credential_mapper=legacy_mapper,
         )
 
         assert res["provider"] == "XENDIT"
@@ -829,7 +831,8 @@ async def test_15_interleaved_concurrent_checkouts_multi_tenant_isolation(mock_c
     5. Order metadata and responses contain zero plaintext secrets or cross-tenant contamination.
     """
     import hashlib
-    from app.services.xendit_service import xendit_service, XenditService
+    from app.services.xendit_service import xendit_service
+    from app.services.payment.gateway_xendit import XenditAdapter
     from app.services.midtrans_service import midtrans_service, MidtransService
     from app.services.payment.gateway_duitku import DuitkuAdapter
 
@@ -857,34 +860,29 @@ async def test_15_interleaved_concurrent_checkouts_multi_tenant_isolation(mock_c
     import copy as py_copy
     real_copy = py_copy.copy
 
-    def tracking_copy_xendit(obj):
-        res = real_copy(obj)
-        if isinstance(obj, XenditService):
-            async def interleaved_xendit_create(external_id, amount, tenant_id=None, customer_phone=None, metadata=None):
-                slug = (metadata or {}).get("merchant_slug")
-                captured_xen[slug] = {
-                    "secret_key": res.secret_key,
-                    "env": res.env,
-                    "instance_id": id(res),
-                }
-                if slug == "alpha-store":
-                    evt_xen_a.set()
-                    await asyncio.wait_for(evt_xen_b.wait(), timeout=5.0)
-                else:
-                    evt_xen_b.set()
-                    await asyncio.wait_for(evt_xen_a.wait(), timeout=5.0)
+    async def interleaved_xendit_create(self, external_id, amount, tenant_id=None, customer_phone=None, metadata=None, callback_url=None, idempotency_key=None):
+        slug = (metadata or {}).get("merchant_slug")
+        captured_xen[slug] = {
+            "secret_key": self.secret_key,
+            "env": self.env,
+            "instance_id": id(self),
+        }
+        if slug == "alpha-store":
+            evt_xen_a.set()
+            await asyncio.wait_for(evt_xen_b.wait(), timeout=5.0)
+        else:
+            evt_xen_b.set()
+            await asyncio.wait_for(evt_xen_a.wait(), timeout=5.0)
 
-                return {
-                    "external_id": external_id,
-                    "amount": amount,
-                    "qr_string": f"000201...XEN_{slug}",
-                    "qr_code_url": f"https://api.xendit.co/qr/{slug}.png",
-                }
-            res.create_dynamic_qris = interleaved_xendit_create
-        return res
+        return {
+            "external_id": external_id,
+            "amount": amount,
+            "qr_string": f"000201...XEN_{slug}",
+            "qr_code_url": f"https://api.xendit.co/qr/{slug}.png",
+        }
 
     with patch("app.services.tenant_context_resolver.tenant_context_resolver.resolve_context", side_effect=mock_resolver), \
-         patch("copy.copy", side_effect=tracking_copy_xendit):
+         patch.object(XenditAdapter, "create_dynamic_qris", new=interleaved_xendit_create):
 
         task_a = create_d2c_order_and_dispatch_qris(
             merchant_slug="alpha-store",
@@ -913,7 +911,7 @@ async def test_15_interleaved_concurrent_checkouts_multi_tenant_isolation(mock_c
         assert captured_xen["alpha-store"]["instance_id"] != captured_xen["beta-store"]["instance_id"]
         assert captured_xen["alpha-store"]["instance_id"] != id(xendit_service)
         assert captured_xen["beta-store"]["instance_id"] != id(xendit_service)
-        assert xendit_service.secret_key == initial_xendit_key  # Singleton unpolluted
+        assert xendit_service.secret_key == initial_xendit_key  # Legacy singleton remains untouched
 
         # Assert clean isolated responses
         assert res_a["tenant_id"] == TENANT_ALPHA_UUID
