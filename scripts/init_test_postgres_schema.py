@@ -338,10 +338,10 @@ def init_test_schema():
       ('tenant_alpha', 'Staff Alpha', 'staff_alpha@boontrack.com', 'admin', true)
     ON CONFLICT DO NOTHING;
 
-    -- Table: orders (Aligned with Migration 033 & Staging Baseline: tenant_id VARCHAR(100))
+    -- Table: orders (Production parity: canonical tenant_id UUID; keep tenant_slug for slug-scoped RLS)
     CREATE TABLE IF NOT EXISTS public.orders (
       id VARCHAR PRIMARY KEY,
-      tenant_id VARCHAR(100) NOT NULL,
+      tenant_id UUID NOT NULL,
       tenant_slug VARCHAR NOT NULL,
       sku_id VARCHAR(255),
       product_id VARCHAR,
@@ -371,11 +371,11 @@ def init_test_schema():
     CREATE POLICY p1_tenant_isolation_orders ON public.orders
       AS PERMISSIVE FOR ALL TO public
       USING (
-        tenant_id::text = public.try_cast_uuid(current_setting('app.current_tenant_id', true))::text
+        tenant_id = public.try_cast_uuid(current_setting('app.current_tenant_id', true))
         OR tenant_slug = NULLIF(current_setting('app.current_tenant_id', true), '')
       )
       WITH CHECK (
-        tenant_id::text = public.try_cast_uuid(current_setting('app.current_tenant_id', true))::text
+        tenant_id = public.try_cast_uuid(current_setting('app.current_tenant_id', true))
         OR tenant_slug = NULLIF(current_setting('app.current_tenant_id', true), '')
       );
 
