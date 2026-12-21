@@ -114,6 +114,7 @@ class _TrackingConnection:
     def __init__(self, raw):
         self.raw = raw
         self.roles_seen = []
+        self.autocommit_set_values = []
 
     @property
     def autocommit(self):
@@ -121,6 +122,7 @@ class _TrackingConnection:
 
     @autocommit.setter
     def autocommit(self, value):
+        self.autocommit_set_values.append(value)
         self.raw.autocommit = value
 
     def get_transaction_status(self):
@@ -143,9 +145,12 @@ class _AutocommitTrueConnection:
     def __init__(self):
         self.autocommit = True
         self.executed = []
+        self.cursor_calls = 0
         self.closed = False
 
     def cursor(self):
+        self.cursor_calls += 1
+        self.executed.append("CURSOR")
         raise AssertionError("SQL must not execute on an autocommit connection.")
 
     def rollback(self):
@@ -206,6 +211,8 @@ def test_replay_store_rejects_autocommit_true_before_any_sql():
         _sample_replay_claim(store)
 
     assert conn.executed == []
+    assert conn.cursor_calls == 0
+    assert conn.autocommit is True
     assert conn.closed is True
 
 
@@ -393,11 +400,13 @@ def test_migration_032_supabase_acl_atomic_replay_retention_and_double_apply():
         )
         try:
             store.claim_nonce_or_fail_closed(**claim)
+            assert tracked[-1].autocommit_set_values == [False]
             assert tracked[-1].roles_seen == ["service_role"]
             with pytest.raises(PaymentAuthorizationError) as duplicate:
                 store.claim_nonce_or_fail_closed(**claim)
             assert duplicate.value.error_code == "DUPLICATE_NONCE_REPLAY"
             assert duplicate.value.http_status == 403
+            assert tracked[-1].autocommit_set_values == [False]
             assert tracked[-1].roles_seen == ["service_role"]
         finally:
             PostgresAuthoritativeReplayStore.ATOMIC_CLAIM_SQL = original_claim
