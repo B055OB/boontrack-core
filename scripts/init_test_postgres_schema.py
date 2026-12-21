@@ -1226,24 +1226,24 @@ def init_test_schema():
     CREATE POLICY tenant_isolation_saas_billing_invoices ON public.saas_billing_invoices
       AS PERMISSIVE FOR ALL TO authenticated
       USING (
-        tenant_id = public.current_app_tenant_slug()
-        OR tenant_id = public.try_cast_uuid(current_setting('app.current_tenant_id', true))::text
+        tenant_id = public.current_app_tenant_uuid()
+        OR tenant_slug = public.current_app_tenant_slug()
       )
       WITH CHECK (
-        tenant_id = public.current_app_tenant_slug()
-        OR tenant_id = public.try_cast_uuid(current_setting('app.current_tenant_id', true))::text
+        tenant_id = public.current_app_tenant_uuid()
+        OR tenant_slug = public.current_app_tenant_slug()
       );
     DROP POLICY IF EXISTS service_role_all_saas_billing_invoices ON public.saas_billing_invoices;
     CREATE POLICY service_role_all_saas_billing_invoices ON public.saas_billing_invoices
       AS PERMISSIVE FOR ALL TO service_role
       USING (
-        tenant_id = public.current_app_tenant_slug()
-        OR tenant_id = public.try_cast_uuid(current_setting('app.current_tenant_id', true))::text
+        tenant_id = public.current_app_tenant_uuid()
+        OR tenant_slug = public.current_app_tenant_slug()
         OR NULLIF(current_setting('app.current_tenant_id', true), '') IS NULL
       )
       WITH CHECK (
-        tenant_id = public.current_app_tenant_slug()
-        OR tenant_id = public.try_cast_uuid(current_setting('app.current_tenant_id', true))::text
+        tenant_id = public.current_app_tenant_uuid()
+        OR tenant_slug = public.current_app_tenant_slug()
         OR NULLIF(current_setting('app.current_tenant_id', true), '') IS NULL
       );
 
