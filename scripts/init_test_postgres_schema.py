@@ -128,13 +128,13 @@ def init_test_schema():
     $$;
 
     -- Production parity: tenant_tier_enum + complete public.tenants column contract.
-    DO $ BEGIN
+    DO $tenant_tier$ BEGIN
       CREATE TYPE public.tenant_tier_enum AS ENUM (
         'FREE','STARTER','PRO_SCALE','ENTERPRISE','CHECKOUT_LITE',
         'ADS_PERFORMANCE','SOLO','TEAM_SCALE','FREE_FOREVER'
       );
     EXCEPTION WHEN duplicate_object THEN NULL;
-    END $;
+    END $tenant_tier$;
     CREATE SCHEMA IF NOT EXISTS auth;
     CREATE TABLE IF NOT EXISTS auth.users (id UUID PRIMARY KEY);
     CREATE TABLE IF NOT EXISTS public.contacts (id UUID PRIMARY KEY);
