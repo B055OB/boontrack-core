@@ -129,6 +129,7 @@ class _Step1TransactionalMockDB:
         self.fail_on_step: Optional[str] = None
         self.commit_count: int = 0
         self.rollback_count: int = 0
+        self.executed_sql: List[str] = []
         self._snapshot: Optional[Tuple[Any, Any, Any]] = None
 
     def connect(self) -> "_Step1TransactionalMockDB":
@@ -169,6 +170,7 @@ class _Step1MockCursor:
         self.rowcount: int = 0
 
     def execute(self, sql: str, params: Tuple[Any, ...] = ()) -> None:
+        self.db.executed_sql.append(sql)
         norm = " ".join(sql.split()).upper()
         if "FROM ORDERS O INNER JOIN TENANTS T" in norm:
             if self.db.fail_on_step == "select_order":
@@ -903,6 +905,29 @@ def test_05_atomic_settlement_persistence_and_ledger_outbox_invariants() -> None
     assert exc_ghost.value.error_code == "ORDER_NOT_FOUND"
     assert exc_ghost.value.http_status == 404
     assert "ORD-GHOST-404" not in db.orders
+def test_05a_settlement_join_uses_uuid_equality_and_preserves_string_tenant_id() -> None:
+    """Regression: JOIN compares UUID columns while the canonical projection stays text."""
+    db = _Step1TransactionalMockDB()
+    signer, verifier = _build_signer_and_verifier()
+    cap, raw_payload = _mint_xendit_cap_for_order("ORD-S1-XEN-01")
+
+    result = commit_verified_settlement_transaction(
+        capability=cap,
+        signer=signer,
+        verifier=verifier,
+        raw_webhook_payload=raw_payload,
+        db_conn_factory=db.connect,
+    )
+
+    assert db.executed_sql, "Settlement transaction did not issue its orders lock query"
+    orders_lock_sql = " ".join(db.executed_sql[0].split()).upper()
+    assert "INNER JOIN TENANTS T ON O.TENANT_ID = T.ID" in orders_lock_sql
+    assert "INNER JOIN TENANTS T ON O.TENANT_ID = T.ID::TEXT" not in orders_lock_sql
+    assert "T.ID::TEXT AS CANONICAL_TENANT_ID" in orders_lock_sql
+    assert isinstance(result["canonical_tenant_id"], str)
+    assert result["canonical_tenant_id"] == TENANT_A_UUID
+
+
 def test_06_composite_idempotency_conflicting_replay_and_late_settlement_quarantine() -> None:
     """Test Boundary #6: Duplicate idempotency on (provider, event_id) / (provider, provider_event_id),
     cross-provider composite key isolation, conflicting replay (409), and CTO Decision #4
