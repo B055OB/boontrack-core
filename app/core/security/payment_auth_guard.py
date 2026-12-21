@@ -29,6 +29,7 @@ import secrets
 import time
 from typing import Any, Callable, Dict, FrozenSet, List, Mapping, Optional, Sequence, Tuple
 import uuid
+from psycopg2.extensions import TRANSACTION_STATUS_INTRANS
 
 from app.services.payment.base import (
     PaymentAuthorizationError,
@@ -631,7 +632,38 @@ class PostgresAuthoritativeReplayStore:
         cur = None
         try:
             conn = self._db_conn_factory()
+
+            # Transaction-pooler safety: reject autocommit connections rather than
+            # silently changing their semantics after they have been handed to us.
+            # Pin False explicitly for this replay-store path and open the transaction
+            # before SET LOCAL so the role switch is scoped to the checked-out backend
+            # transaction, never to a pooled session.
+            if getattr(conn, "autocommit", None) is not False:
+                raise RuntimeError(
+                    "REPLAY_STORE_REQUIRES_AUTOCOMMIT_FALSE: refusing a connection "
+                    "without explicit autocommit=False."
+                )
+            conn.autocommit = False
+            if conn.autocommit is not False:
+                raise RuntimeError(
+                    "REPLAY_STORE_REQUIRES_AUTOCOMMIT_FALSE: could not pin autocommit=False."
+                )
+
             cur = conn.cursor()
+            cur.execute("BEGIN;")
+            get_transaction_status = getattr(conn, "get_transaction_status", None)
+            if (
+                not callable(get_transaction_status)
+                or get_transaction_status() != TRANSACTION_STATUS_INTRANS
+            ):
+                raise RuntimeError(
+                    "REPLAY_STORE_REQUIRES_ACTIVE_TRANSACTION: refusing SET LOCAL ROLE "
+                    "outside a confirmed active PostgreSQL transaction."
+                )
+
+            # The active transaction is now confirmed; local role state is scoped
+            # to this transaction and is cleared automatically by commit/rollback.
+            cur.execute("SET LOCAL ROLE service_role;")
             cur.execute(
                 self.ATOMIC_CLAIM_SQL,
                 (
