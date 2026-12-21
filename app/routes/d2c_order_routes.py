@@ -15,7 +15,6 @@ from app.services.checkout_flow_service import (
     reconcile_payment_webhook,
 )
 from app.services.order_fulfillment_service import handle_order_paid_fulfillment
-from app.services.xendit_service import xendit_service
 from app.services.meta_capi_service import send_meta_capi_purchase
 
 logger = logging.getLogger(__name__)
@@ -114,11 +113,25 @@ async def quick_qris_checkout_endpoint(
                 },
             )
         else:
-            qris_data = await xendit_service.create_qris_invoice(
-                tenant_slug=payload.merchant_slug,
+            if not callable(getattr(adapter, "create_dynamic_qris", None)):
+                raise HTTPException(
+                    status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                    detail="UNSUPPORTED_PAYMENT_ADAPTER: Storefront QRIS requires the Xendit Dynamic QRIS adapter.",
+                )
+            qris_data = await adapter.create_dynamic_qris(
+                external_id=f"INV-{payload.merchant_slug.upper()[:6]}-{uuid4().hex[:8].upper()}",
                 amount=payload.total_amount,
-                product_name=payload.product_name,
+                tenant_id=payload.merchant_slug,
                 customer_phone=payload.customer_phone,
+                metadata={
+                    "merchant_slug": payload.merchant_slug,
+                    "canonical_tenant_id": str(getattr(tenant_ctx, "tenant_id", "") or ""),
+                    "provider": getattr(adapter, "provider", "XENDIT"),
+                    "credential_profile_id": getattr(adapter, "credential_profile_id", None),
+                    "customer_name": payload.merchant_name or "Buyer",
+                    "product_name": payload.product_name,
+                    "correlation_id": resolved_corr_id,
+                },
             )
         return {
             "status": "success",

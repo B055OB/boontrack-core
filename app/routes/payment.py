@@ -178,7 +178,7 @@ def _route_reconciled_paid_to_trusted_settlement_authority(
 @payment_router.post(
     "/api/v1/payments/qris/create",
     response_model=CreateDynamicQRISResponse,
-    summary="Create Real Dynamic QRIS via Xendit Sandbox API",
+    summary="Create profile-bound Dynamic QRIS via Xendit Native Payment Gateway",
 )
 @payment_router.post(
     "/api/v1/payment/qris/create",
@@ -188,7 +188,7 @@ def _route_reconciled_paid_to_trusted_settlement_authority(
 @payment_router.post(
     "/api/v1/payments/initiate",
     response_model=CreateDynamicQRISResponse,
-    summary="Initiate Payment Intent via Xendit Dynamic QRIS",
+    summary="Initiate profile-bound Xendit Dynamic QRIS Payment Intent",
 )
 @payment_router.post(
     "/api/v1/payment/initiate",
@@ -279,16 +279,21 @@ async def create_dynamic_qris_endpoint(
             detail="Nominal pembayaran harus lebih besar dari 0",
         )
 
-    target_tenant = payload.tenant_slug or payload.tenant_id or "onlineboost"
+    target_tenant = str(payload.tenant_slug or payload.tenant_id or "").strip()
+    if not target_tenant:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail={
+                "error_code": "TENANT_CONTEXT_REQUIRED",
+                "message": "A canonical tenant slug or tenant ID is required for checkout.",
+            },
+        )
     order_id = payload.external_id or f"INV-{uuid4().hex[:8].upper()}"
 
     # 3. Authoritative server-side amount derivation
     sku = str(raw_meta.get("sku") or raw_meta.get("sku_id") or payload.product_name or "").strip()
-    clean_tenant = str(target_tenant).strip().lower()
-
     if (
-        clean_tenant in ("onlineboost", "online-boost")
-        or "OB-BATCH1-249K" in sku.upper()
+        "OB-BATCH1-249K" in sku.upper()
         or "BATCH 1" in str(payload.product_name or "").upper()
         or "CTWA" in str(payload.product_name or "").upper()
         or "CPM 24 JAM" in str(payload.product_name or "").upper()
@@ -427,6 +432,16 @@ async def create_dynamic_qris_endpoint(
 
     try:
         payload_dict = payload.dict() if hasattr(payload, "dict") else payload.model_dump()
+        trusted_payment_metadata = {
+            "provider": str(getattr(adapter, "provider", "XENDIT") or "XENDIT").upper(),
+            "credential_profile_id": getattr(adapter, "credential_profile_id", None),
+            "canonical_tenant_id": getattr(adapter, "canonical_tenant_id", None),
+            "merchant_slug": str(getattr(tenant_ctx, "slug", None) or target_tenant),
+        }
+        payload_dict["metadata"] = {
+            **(payload_dict.get("metadata") or {}),
+            **trusted_payment_metadata,
+        }
         intent_data = lifecycle_svc.initiate_or_reconcile_intent(
             tenant_id=target_tenant,
             order_id=order_id,
@@ -742,6 +757,10 @@ async def create_dynamic_qris_endpoint(
                 "sku": sku,
                 "idempotency_key": effective_idempotency_key,
                 **(payload.metadata or {}),
+                "provider": str(getattr(adapter, "provider", "XENDIT") or "XENDIT").upper(),
+                "credential_profile_id": getattr(adapter, "credential_profile_id", None),
+                "canonical_tenant_id": getattr(adapter, "canonical_tenant_id", None),
+                "merchant_slug": str(getattr(tenant_ctx, "slug", None) or target_tenant),
             },
         )
     except Exception as prov_err:
