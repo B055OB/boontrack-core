@@ -139,14 +139,14 @@ def test_negative_provenance_authority_outbox_failure_rolls_back_settlement():
             cur.execute(
                 """
                 INSERT INTO public.orders (
-                    id, tenant_id, tenant_slug, sku_id, product_id, product_title,
-                    status, payment_status, order_status, gross_amount, amount
+                    id, tenant_id, tenant_slug, product_id, product_title,
+                    status, payment_status, order_status, gross_amount
                 ) VALUES (
-                    %s, %s, %s, 'SKU-OBX-NEG', 'SKU-OBX-NEG', 'Outbox Rollback Test SKU',
-                    'PENDING', 'PENDING', 'PENDING', %s, %s
+                    %s, %s, %s, 'SKU-OBX-NEG', 'Outbox Rollback Test SKU',
+                    'PENDING', 'PENDING', 'PENDING', %s
                 );
                 """,
-                (order_id, TENANT_ALPHA_UUID, TENANT_ALPHA_SLUG, amount, amount),
+                (order_id, TENANT_ALPHA_UUID, TENANT_ALPHA_SLUG, amount),
             )
         conn.commit()
     finally:
@@ -238,14 +238,14 @@ def test_negative_checkout_service_outbox_failure_rolls_back_settlement():
             cur.execute(
                 """
                 INSERT INTO public.orders (
-                    id, tenant_id, tenant_slug, sku_id, product_id, product_title,
-                    status, payment_status, order_status, gross_amount, amount
+                    id, tenant_id, tenant_slug, product_id, product_title,
+                    status, payment_status, order_status, gross_amount
                 ) VALUES (
-                    %s, %s, %s, 'prod_digital', 'prod_digital', 'Digital Checkout Rollback Test',
-                    'PENDING', 'PENDING', 'PENDING', %s, %s
+                    %s, %s, %s, 'prod_digital', 'Digital Checkout Rollback Test',
+                    'PENDING', 'PENDING', 'PENDING', %s
                 );
                 """,
-                (order_id, TENANT_ALPHA_UUID, TENANT_ALPHA_SLUG, amount, amount),
+                (order_id, TENANT_ALPHA_UUID, TENANT_ALPHA_SLUG, amount),
             )
         conn.commit()
     finally:

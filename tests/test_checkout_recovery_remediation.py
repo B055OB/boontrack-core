@@ -802,11 +802,11 @@ def test_proof9_concurrent_unique_code_allocation_prevents_collisions(
         cur.execute(
             """
             INSERT INTO public.orders (
-                id, tenant_id, tenant_slug, sku_id, product_id, product_title,
-                gross_amount, amount, customer_name, customer_phone, customer_email, status
-            ) VALUES (%s, %s, %s, 'OB-BATCH1-249K', 'OB-BATCH1-249K', 'Test', %s, %s, 'C', '6281', 'c@t.id', 'PENDING');
+                id, tenant_id, tenant_slug, product_id, product_title,
+                gross_amount, customer_name, customer_phone, customer_email, status
+            ) VALUES (%s, %s, %s, 'OB-BATCH1-249K', 'Test', %s, 'C', '6281', 'c@t.id', 'PENDING');
             """,
-            (fake_oid, parallel_tenant_uuid, parallel_slug, 249000 + colliding_code, 249000 + colliding_code),
+            (fake_oid, parallel_tenant_uuid, parallel_slug, 249000 + colliding_code),
         )
         with pytest.raises(Exception) as uv_exc:
             cur.execute(
