@@ -634,8 +634,11 @@ async def test_12_per_provider_client_receives_exact_profile_secret(mock_common_
 
     from the resolved profile on each request without modifying global singletons.
     """
+    import base64
     import copy as py_copy
+    from app.services.payment.factory import PaymentAdapterFactory
     from app.services.payment.gateway_duitku import DuitkuAdapter
+    from app.services.payment.gateway_xendit import XenditAdapter
 
     ctx = _make_multi_provider_tenant_context()
     mapper = _make_test_mapper()
@@ -651,8 +654,19 @@ async def test_12_per_provider_client_receives_exact_profile_secret(mock_common_
     with patch("app.services.tenant_context_resolver.tenant_context_resolver.resolve_context", new_callable=AsyncMock) as m_res:
         m_res.return_value = ctx
 
-        # 12a. Xendit Dispatch Check
-        with patch("copy.copy", side_effect=tracking_copy):
+        # 12a. Xendit Dispatch Check — assert against the real per-request adapter
+        # returned by PaymentAdapterFactory. The production checkout no longer copy.copy()s
+        # the legacy singleton, so capture the actual adapter instance at its construction seam.
+        resolved_xendit_clients = []
+        real_factory_resolve = PaymentAdapterFactory.resolve
+
+        def tracking_factory_resolve(*args, **kwargs):
+            client = real_factory_resolve(*args, **kwargs)
+            if isinstance(client, XenditAdapter):
+                resolved_xendit_clients.append(client)
+            return client
+
+        with patch.object(PaymentAdapterFactory, "resolve", side_effect=tracking_factory_resolve):
             await create_d2c_order_and_dispatch_qris(
                 merchant_slug="alpha-store",
                 customer_name="Budi Xendit",
@@ -662,10 +676,17 @@ async def test_12_per_provider_client_receives_exact_profile_secret(mock_common_
                 provider_override="XENDIT",
                 credential_mapper=mapper,
             )
-            assert len(copied_clients) >= 1
-            xen_copy = copied_clients[-1]
-            assert xen_copy.secret_key == "xendit_active_secret_key_v2_strong"
-            assert xen_copy.env == "production"
+
+        assert len(resolved_xendit_clients) == 1
+        xen_client = resolved_xendit_clients[0]
+        assert xen_client.secret_key == "xendit_active_secret_key_v2_strong"
+        assert xen_client.env == "production"
+        assert xen_client.credential_profile_id == "cred_xendit_primary"
+        assert xen_client.canonical_tenant_id == TENANT_ALPHA_UUID
+        expected_auth = "Basic " + base64.b64encode(
+            b"xendit_active_secret_key_v2_strong:"
+        ).decode("ascii")
+        assert xen_client.get_auth_header() == expected_auth
 
         # 12b. Midtrans Dispatch Check
         copied_clients.clear()

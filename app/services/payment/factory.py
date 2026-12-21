@@ -238,7 +238,7 @@ class PaymentAdapterFactory:
                 )
             if profile.canonical_tenant_id != canonical_tenant_id:
                 raise PaymentConfigurationError(
-                    "Xendit credential profile does not belong to the authoritative tenant.",
+                    "CREDENTIAL_PROFILE_TENANT_MISMATCH: Xendit credential profile does not belong to the authoritative tenant.",
                     error_code="CREDENTIAL_PROFILE_TENANT_MISMATCH",
                     http_status=403,
                 )
@@ -258,8 +258,8 @@ class PaymentAdapterFactory:
                 if secret.status == "ACTIVE"
             ]
             if len(active_secrets) != 1:
-                raise PaymentConfigurationError(
-                    "Xendit profile must contain exactly one ACTIVE credential secret version.",
+                raise PaymentAuthorizationError(
+                    "AMBIGUOUS_CREDENTIAL_SECRET_VERSION: Xendit profile must contain exactly one ACTIVE credential secret version.",
                     error_code="AMBIGUOUS_CREDENTIAL_SECRET_VERSION",
                     http_status=403,
                 )
@@ -305,7 +305,7 @@ class PaymentAdapterFactory:
             # Legacy Xendit configuration remains sandbox-only. A production runtime
             # must have an explicit tenant-bound ACTIVE credential profile.
             if runtime_environment == "production":
-                raise PaymentConfigurationError(
+                raise PaymentAuthorizationError(
                     "CREDENTIAL_PROFILE_REQUIRED_FOR_PRODUCTION: Production Xendit requires an ACTIVE tenant credential profile.",
                     error_code="CREDENTIAL_PROFILE_REQUIRED_FOR_PRODUCTION",
                     http_status=403,

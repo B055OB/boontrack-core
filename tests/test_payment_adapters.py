@@ -7,6 +7,7 @@ import hashlib
 from unittest.mock import patch, AsyncMock, MagicMock
 
 from app.schemas.context import TenantRuntimeContext
+from app.services.payment.base import PaymentConfigurationError
 from app.services.payment import (
     TransactionRequest,
     TransactionResponse,
@@ -39,31 +40,24 @@ async def test_manual_transfer_create_transaction():
         description="Beli Kemeja Batik"
     )
 
-    res = await adapter.create_transaction(req)
-
-    assert isinstance(res, TransactionResponse)
-    assert res.order_id == "ORD-001"
-    assert res.status == "WAITING_PAYMENT"
-    assert res.payment_method == "MANUAL_TRANSFER"
-    assert res.amount == 150000
-    assert res.bank_name == "BCA"
-    assert res.account_number == "8801122334"
-    assert res.account_holder == "Toko Maju Jaya"
-    assert res.qr_image_url == "https://assets.boontrack.com/qris/toko.jpg"
-    assert len(res.instructions) >= 2
-    assert "upload bukti" in res.instructions[-1].lower() or "verifikasi" in res.instructions[-1].lower()
+    with pytest.raises(PaymentConfigurationError, match="DIRECT_TENANT_RAIL_DISABLED"):
+        await adapter.create_transaction(req)
 
 
 @pytest.mark.asyncio
 async def test_manual_transfer_status_and_webhook():
-    adapter = ManualTransferAdapter()
+    adapter = ManualTransferAdapter(
+        bank_name="BCA",
+        account_number="8801122334",
+        account_holder="Toko Maju Jaya",
+    )
 
-    # Status check
+    # Status / webhook APIs remain explicitly disabled for settlement.
     status_res = await adapter.check_status("MANUAL-ORD-001")
     assert isinstance(status_res, TransactionStatusResponse)
-    assert status_res.status == "WAITING_PAYMENT"
+    assert status_res.status == "REJECTED_DIRECT_RAIL_DISABLED"
+    assert status_res.raw_response["error"] == "DIRECT_TENANT_RAIL_DISABLED"
 
-    # Webhook manual verification
     payload = {
         "order_id": "ORD-001",
         "amount": 150000,
@@ -71,9 +65,10 @@ async def test_manual_transfer_status_and_webhook():
     }
     wh_res = await adapter.handle_webhook(payload)
     assert isinstance(wh_res, WebhookResult)
-    assert wh_res.is_valid is True
+    assert wh_res.is_valid is False
     assert wh_res.order_id == "ORD-001"
-    assert wh_res.status == "SUCCESS"
+    assert wh_res.status == "REJECTED_DIRECT_RAIL_DISABLED"
+    assert wh_res.raw_payload["error"] == "DIRECT_TENANT_RAIL_DISABLED"
 
 
 # =========================================================================
@@ -118,7 +113,26 @@ async def test_duitku_create_transaction_fallback_and_mock():
         payment_method="QRIS"
     )
 
-    res = await adapter.create_transaction(req)
+    # Only the explicitly enabled sandbox simulator may provide this offline fixture.
+    # The upstream HTTP call is mocked so the test never reaches Duitku.
+    adapter.allow_simulator = True
+
+    class MockSandboxHttpClient:
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, exc_type, exc, traceback):
+            return False
+
+        async def post(self, *args, **kwargs):
+            return MagicMock(status_code=404, text='{"Message":"mock merchant unavailable"}')
+
+    with patch(
+        "app.services.payment.gateway_duitku.httpx.AsyncClient",
+        return_value=MockSandboxHttpClient(),
+    ):
+        res = await adapter.create_transaction(req)
+
     assert isinstance(res, TransactionResponse)
     assert res.order_id == "INV-DUITKU-777"
     assert res.status == "PENDING"
@@ -185,11 +199,8 @@ def test_payment_factory_resolve_manual():
         }
     )
 
-    adapter = PaymentAdapterFactory.resolve(manual_ctx)
-    assert isinstance(adapter, ManualTransferAdapter)
-    assert adapter.bank_name == "Mandiri"
-    assert adapter.account_number == "1300098765432"
-    assert adapter.account_holder == "PT Toko Baju"
+    with pytest.raises(PaymentConfigurationError, match="DIRECT_TENANT_RAIL_DISABLED"):
+        PaymentAdapterFactory.resolve(manual_ctx)
 
 
 def test_payment_factory_resolve_duitku():
@@ -218,8 +229,9 @@ def test_payment_factory_resolve_duitku():
 
 def test_payment_factory_resolve_override():
     # Provider override parameter langsung
-    adapter = PaymentAdapterFactory.resolve(provider_override="manual")
-    assert isinstance(adapter, ManualTransferAdapter)
+    with pytest.raises(PaymentConfigurationError, match="DIRECT_TENANT_RAIL_DISABLED"):
+        PaymentAdapterFactory.resolve(provider_override="manual")
 
-    adapter_duitku = PaymentAdapterFactory.resolve(provider_override="duitku")
-    assert isinstance(adapter_duitku, DuitkuAdapter)
+    # A provider override alone must not conjure credentials or select an unconfigured rail.
+    with pytest.raises(PaymentConfigurationError, match="MISSING_PROVIDER_CREDENTIALS"):
+        PaymentAdapterFactory.resolve(provider_override="duitku")
