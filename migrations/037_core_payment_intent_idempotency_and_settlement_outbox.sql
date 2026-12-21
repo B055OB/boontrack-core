@@ -67,7 +67,7 @@ SET initiation_state = CASE
         THEN 'ACTIVE'
     ELSE 'PROVIDER_UNKNOWN'
 END
-WHERE initiation_state IS NULL OR initiation_state = 'INITIATING';
+WHERE initiation_state IS NULL;
 
 ALTER TABLE public.payment_intents
     ALTER COLUMN initiation_state SET DEFAULT 'INITIATING',

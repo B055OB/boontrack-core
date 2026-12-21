@@ -270,7 +270,7 @@ def test_migration_037_rehearsal_backfills_legacy_rows_and_preserves_orders():
             assert snapshot == (1446, 2, 1441, 3, 1446)
 
             cur.execute(
-                sql.SQL("SELECT to_regclass(%s)::oid").format(sql.SQL("")),
+                "SELECT to_regclass(%s)::oid",
                 (f'"{schema}".orders',),
             )
             after_orders_oid = cur.fetchone()[0]
@@ -291,7 +291,7 @@ def test_migration_037_rehearsal_backfills_legacy_rows_and_preserves_orders():
             assert cur.fetchone() == (True, True)
 
             cur.execute(
-                sql.SQL("SELECT to_regclass(%s)").format(sql.SQL("")),
+                "SELECT to_regclass(%s)",
                 (f'"{schema}".idx_payment_intents_idempotency_key',),
             )
             assert cur.fetchone()[0] is None
