@@ -210,7 +210,7 @@ GRANT ALL PRIVILEGES
     ON TABLE public.payment_outbox_events
     TO service_role;
 
-DO $
+DO $acl$
 BEGIN
     IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'service_role') THEN
         RAISE EXCEPTION 'Required Supabase role service_role does not exist';
@@ -228,6 +228,6 @@ BEGIN
             USING (true)
             WITH CHECK (true);
     END IF;
-END $;
+END $acl$;
 
 COMMIT;
