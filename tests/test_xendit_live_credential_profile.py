@@ -108,7 +108,7 @@ def test_factory_rejects_profile_belonging_to_another_tenant():
     wrong_profile = _tenant_context(tenant_id=TENANT_B).metadata["payment_config"]["credential_profiles"][PROFILE_ID]
     ctx.metadata["payment_config"]["credential_profiles"][PROFILE_ID] = wrong_profile
 
-    with pytest.raises(PaymentAuthorizationError, match="CREDENTIAL_PROFILE_TENANT_MISMATCH"):
+    with pytest.raises(PaymentConfigurationError, match="CREDENTIAL_PROFILE_TENANT_MISMATCH"):
         PaymentAdapterFactory.resolve(ctx, credential_mapper=_mapper())
 
 
@@ -136,7 +136,7 @@ def test_factory_rejects_multiple_active_secret_versions():
 
 def test_factory_rejects_inactive_profile():
     ctx = _tenant_context(profile_status="SUSPENDED")
-    with pytest.raises(PaymentAuthorizationError):
+    with pytest.raises(PaymentConfigurationError):
         PaymentAdapterFactory.resolve(ctx, credential_mapper=_mapper())
 
 

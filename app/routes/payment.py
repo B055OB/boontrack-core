@@ -96,6 +96,8 @@ class CreateDynamicQRISResponse(BaseModel):
     tenant_id: str
     payment_intent_id: Optional[str] = None
     intent_id: Optional[str] = None
+    invoice_url: Optional[str] = None
+    web_pay_url: Optional[str] = None
 
 
 def _route_reconciled_paid_to_trusted_settlement_authority(
@@ -229,13 +231,13 @@ async def create_dynamic_qris_endpoint(
     request: Request,
     payload: CreateDynamicQRISRequest = Body(...),
 ):
-    """Creates dynamic QRIS code via Xendit Sandbox API under strict Core contract:
+    """Creates profile-bound Dynamic QRIS via Xendit Native Payment Gateway.
     - rail="NATIVE_PG", provider="XENDIT", channel="DYNAMIC_QRIS"
     - Enforces InternalPaymentHMACVerifier for internal / Inbox-to-Core calls.
-    - Authoritatively derives amount server-side (OB-BATCH1-249K = Rp 249.000, unique_code = 0).
-    - Ignores/rejects client payment routing hints (isGateway, isXendit, overrides, plaintext secrets).
-    - Integrates with Terminal 2 PaymentIntentLifecycleService.
-    - Explicitly excludes Midtrans, Duitku, Dodo, Direct Tenant rail, Static QRIS, and Production Xendit.
+    - Resolves the ACTIVE Xendit credential profile against the canonical tenant UUID.
+    - Ignores/rejects client payment routing hints and plaintext secrets.
+    - Persists the provider/profile binding with PaymentIntentLifecycleService.
+    - Preserves QR image and hosted checkout URL in the response contract.
     """
     raw_meta = payload.metadata or {}
 
@@ -856,6 +858,8 @@ async def create_dynamic_qris_endpoint(
         qr_code_url=res.get("qr_code_url", ""),
         expired_at=str(res.get("expired_at", res.get("expires_at", "")) or ""),
         tenant_id=target_tenant,
+        invoice_url=str(res.get("invoice_url") or res.get("web_pay_url") or ""),
+        web_pay_url=str(res.get("web_pay_url") or res.get("invoice_url") or ""),
         payment_intent_id=intent_id_str,
         intent_id=intent_id_str,
     )

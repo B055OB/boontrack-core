@@ -11,7 +11,7 @@ Invariants:
 - Wires CredentialProfileMapper / api_credentials.secret_ref resolution inside Core server-side.
 - NEVER logs or stores plaintext provider secrets in tenant metadata.
 - Instantiates XenditAdapter with its own instance-resolved secret_key (zero global singleton reliance).
-- Explicitly EXCLUDES Midtrans, Duitku, Dodo, Direct Tenant rail (manual transfer, static QRIS), and any Production Xendit call.
+- Explicitly EXCLUDES Midtrans, Duitku, Dodo, Direct Tenant rail (manual transfer, static QRIS). Live Xendit requires an ACTIVE tenant-bound credential profile.
 - Fails closed on tenant identity, credential profile, environment, or channel validation failure.
 """
 
@@ -50,7 +50,7 @@ class PaymentAdapterFactory:
       - Normalizes legacy PAYMENT_GATEWAY strictly server-side.
       - Rejects/ignores client-supplied payment routing hints (isGateway, isXendit, provider/rail overrides, or plaintext secrets).
       - Wires CredentialProfileMapper / api_credentials.secret_ref resolution inside Core server-side.
-      - Explicitly excludes Midtrans, Duitku, Dodo, Direct Tenant rail, Static QRIS, and any Production Xendit call.
+      - Explicitly excludes Midtrans, Duitku, Dodo, Direct Tenant rail, and Static QRIS. Live Xendit requires an ACTIVE tenant-bound credential profile.
     """
 
     @classmethod
@@ -231,13 +231,13 @@ class PaymentAdapterFactory:
                 raise PaymentConfigurationError(str(err)) from err
 
             if not canonical_tenant_id:
-                raise PaymentAuthorizationError(
+                raise PaymentConfigurationError(
                     "Production-capable Xendit profile requires a canonical tenant UUID.",
                     error_code="INVALID_CANONICAL_TENANT_ID",
                     http_status=422,
                 )
             if profile.canonical_tenant_id != canonical_tenant_id:
-                raise PaymentAuthorizationError(
+                raise PaymentConfigurationError(
                     "Xendit credential profile does not belong to the authoritative tenant.",
                     error_code="CREDENTIAL_PROFILE_TENANT_MISMATCH",
                     http_status=403,
@@ -247,7 +247,7 @@ class PaymentAdapterFactory:
                 or profile.profile_status != "ACTIVE"
                 or profile.environment != runtime_environment
             ):
-                raise PaymentAuthorizationError(
+                raise PaymentConfigurationError(
                     "Xendit credential profile is not ACTIVE for the current runtime environment.",
                     error_code="CREDENTIAL_PROFILE_ENVIRONMENT_MISMATCH",
                     http_status=403,
@@ -258,7 +258,7 @@ class PaymentAdapterFactory:
                 if secret.status == "ACTIVE"
             ]
             if len(active_secrets) != 1:
-                raise PaymentAuthorizationError(
+                raise PaymentConfigurationError(
                     "Xendit profile must contain exactly one ACTIVE credential secret version.",
                     error_code="AMBIGUOUS_CREDENTIAL_SECRET_VERSION",
                     http_status=403,
@@ -305,7 +305,7 @@ class PaymentAdapterFactory:
             # Legacy Xendit configuration remains sandbox-only. A production runtime
             # must have an explicit tenant-bound ACTIVE credential profile.
             if runtime_environment == "production":
-                raise PaymentAuthorizationError(
+                raise PaymentConfigurationError(
                     "CREDENTIAL_PROFILE_REQUIRED_FOR_PRODUCTION: Production Xendit requires an ACTIVE tenant credential profile.",
                     error_code="CREDENTIAL_PROFILE_REQUIRED_FOR_PRODUCTION",
                     http_status=403,
@@ -341,7 +341,7 @@ class PaymentAdapterFactory:
 
             is_sandbox = bool(config.get("is_sandbox", True))
             if not is_sandbox:
-                raise PaymentAuthorizationError(
+                raise PaymentConfigurationError(
                     "CREDENTIAL_PROFILE_REQUIRED_FOR_PRODUCTION: Legacy Xendit configuration cannot authorize Live payments.",
                     error_code="CREDENTIAL_PROFILE_REQUIRED_FOR_PRODUCTION",
                     http_status=403,

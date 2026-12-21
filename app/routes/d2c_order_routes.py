@@ -60,16 +60,12 @@ async def quick_qris_checkout_endpoint(
     x_request_id: Optional[str] = Header(None, alias="x-request-id"),
 ):
     """
-    Endpoint yang dipanggil langsung saat buyer klik 'Bayar QRIS Sekarang' di etalase.
-    Phase 1 Stage 2 (P0-B & P0-C):
-      - Wajib menggunakan Native Payment Gateway (Xendit / Midtrans / Duitku).
-      - Direct Tenant Rail (ManualTransferAdapter / static QRIS / Tag 54 & CRC16 manipulation) dinonaktifkan.
-      - Konfigurasi payment yang kosong atau tidak valid wajib fail-closed (HTTP 422).
+    Endpoint yang dipanggil saat buyer memilih Dynamic QRIS di storefront.
+    Xendit is dispatched only through PaymentAdapterFactory's tenant-bound credential profile.
+    Direct Tenant Rail and unsupported providers fail closed.
     """
     try:
-        import os
         resolved_corr_id = payload.correlation_id or x_correlation_id or x_request_id
-        provider = os.getenv("PAYMENT_GATEWAY_PROVIDER", "").strip().lower()
         from app.services.tenant_context_resolver import tenant_context_resolver
         from app.services.payment.base import PaymentConfigurationError
         from app.services.payment.factory import PaymentAdapterFactory
@@ -97,42 +93,26 @@ async def quick_qris_checkout_endpoint(
                 detail="DIRECT_TENANT_RAIL_DISABLED: Manual transfer and static QRIS checkout are disabled.",
             )
 
-        if provider == "midtrans" or (not provider and os.getenv("MIDTRANS_SERVER_KEY")):
-            from app.services.midtrans_service import midtrans_service
-            order_id = f"INV-{payload.merchant_slug.upper()[:6]}-{uuid4().hex[:6].upper()}"
-            qris_data = await midtrans_service.create_qris_charge(
-                order_id=order_id,
-                amount=payload.total_amount,
-                customer_name=payload.merchant_name or "Buyer",
-                customer_phone=payload.customer_phone,
-                tenant_id=payload.merchant_slug,
-                metadata={
-                    "product_name": payload.product_name,
-                    "tenant_slug": payload.merchant_slug,
-                    "correlation_id": resolved_corr_id,
-                },
+        if not callable(getattr(adapter, "create_dynamic_qris", None)):
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                detail="UNSUPPORTED_PAYMENT_ADAPTER: Storefront QRIS requires the Xendit Dynamic QRIS adapter.",
             )
-        else:
-            if not callable(getattr(adapter, "create_dynamic_qris", None)):
-                raise HTTPException(
-                    status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
-                    detail="UNSUPPORTED_PAYMENT_ADAPTER: Storefront QRIS requires the Xendit Dynamic QRIS adapter.",
-                )
-            qris_data = await adapter.create_dynamic_qris(
-                external_id=f"INV-{payload.merchant_slug.upper()[:6]}-{uuid4().hex[:8].upper()}",
-                amount=payload.total_amount,
-                tenant_id=payload.merchant_slug,
-                customer_phone=payload.customer_phone,
-                metadata={
-                    "merchant_slug": payload.merchant_slug,
-                    "canonical_tenant_id": str(getattr(tenant_ctx, "tenant_id", "") or ""),
-                    "provider": getattr(adapter, "provider", "XENDIT"),
-                    "credential_profile_id": getattr(adapter, "credential_profile_id", None),
-                    "customer_name": payload.merchant_name or "Buyer",
-                    "product_name": payload.product_name,
-                    "correlation_id": resolved_corr_id,
-                },
-            )
+        qris_data = await adapter.create_dynamic_qris(
+            external_id=f"INV-{payload.merchant_slug.upper()[:6]}-{uuid4().hex[:8].upper()}",
+            amount=payload.total_amount,
+            tenant_id=payload.merchant_slug,
+            customer_phone=payload.customer_phone,
+            metadata={
+                "merchant_slug": payload.merchant_slug,
+                "canonical_tenant_id": str(getattr(tenant_ctx, "tenant_id", "") or ""),
+                "provider": getattr(adapter, "provider", "XENDIT"),
+                "credential_profile_id": getattr(adapter, "credential_profile_id", None),
+                "customer_name": payload.merchant_name or "Buyer",
+                "product_name": payload.product_name,
+                "correlation_id": resolved_corr_id,
+            },
+        )
         return {
             "status": "success",
             "order_id": qris_data.get("external_id"),
@@ -140,6 +120,8 @@ async def quick_qris_checkout_endpoint(
             "total_amount": qris_data.get("amount"),
             "qr_string": qris_data.get("qr_string"),
             "qr_code_url": qris_data.get("qr_code_url"),
+            "invoice_url": qris_data.get("invoice_url") or qris_data.get("web_pay_url"),
+            "web_pay_url": qris_data.get("web_pay_url") or qris_data.get("invoice_url"),
             "expires_at": qris_data.get("expires_at"),
             "correlation_id": resolved_corr_id,
         }

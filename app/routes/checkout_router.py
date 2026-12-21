@@ -98,5 +98,7 @@ async def handle_qris_checkout(payload: CreateOrderRequest, background_tasks: Ba
         "total_amount": payload.total_amount,
         "qr_code_url": qris_image_url,
         "qr_string": qris_res.get("qr_string"),
+        "invoice_url": qris_res.get("invoice_url") or qris_res.get("web_pay_url"),
+        "web_pay_url": qris_res.get("web_pay_url") or qris_res.get("invoice_url"),
         "expires_in_seconds": 900,
     }

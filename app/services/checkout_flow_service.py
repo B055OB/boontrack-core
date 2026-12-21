@@ -255,7 +255,11 @@ async def create_d2c_order_and_dispatch_qris(
     else:
         # Finding #6: Legacy fallback path evaluated separately. Explicit profile binding is None.
         try:
-            adapter = PaymentAdapterFactory.resolve(tenant_ctx, provider_override=provider_override)
+            adapter = PaymentAdapterFactory.resolve(
+                tenant_ctx,
+                provider_override=provider_override,
+                credential_mapper=mapper,
+            )
         except PaymentConfigurationError as cfg_err:
             raise HTTPException(
                 status_code=422,
@@ -410,6 +414,13 @@ async def create_d2c_order_and_dispatch_qris(
                     tenant_slug=merchant_slug,
                 )
         raise
+
+    invoice_url = str(
+        qris_data.get("invoice_url")
+        or qris_data.get("web_pay_url")
+        or qris_data.get("payment_url")
+        or ""
+    )
 
     # Commit trial order quota slot upon successful gateway dispatch
     if is_trial:
@@ -571,6 +582,8 @@ async def create_d2c_order_and_dispatch_qris(
         "total_amount": total_amount,
         "qr_string": qr_string,
         "qr_code_url": qr_code_url,
+        "invoice_url": invoice_url,
+        "web_pay_url": invoice_url,
         "expires_at": expires_at,
         "status": "PENDING",
         "correlation_id": active_corr,

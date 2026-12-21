@@ -202,7 +202,7 @@ class XenditAdapter(PaymentAdapter):
                 status=str(qr_res.get("status") or "PENDING").upper(),
                 payment_method="DYNAMIC_QRIS",
                 amount=int(qr_res.get("amount") or request.amount),
-                payment_url=qr_res.get("invoice_url") or qr_code_url,
+                payment_url=qr_res.get("invoice_url") or f"https://checkout.xendit.co/web/{request.order_id}",
                 qr_string=qr_string,
                 qr_image_url=qr_code_url,
                 instructions=[
@@ -303,6 +303,8 @@ class XenditAdapter(PaymentAdapter):
                 )
             request_metadata["credential_profile_id"] = self.credential_profile_id
         request_metadata.setdefault("provider", "XENDIT")
+        if callback_url:
+            request_metadata["callback_url"] = str(callback_url).strip()
         if idempotency_key:
             request_metadata["idempotency_key"] = str(idempotency_key).strip()
 
@@ -331,8 +333,9 @@ class XenditAdapter(PaymentAdapter):
             "customer_phone": customer_phone,
             "expired_at": exp,
             "expires_at": exp,
-            "invoice_url": tx_resp.payment_url or "",
-            "web_pay_url": tx_resp.payment_url or "",
+            "invoice_url": tx_resp.payment_url or f"https://checkout.xendit.co/web/{external_id}",
+            "web_pay_url": tx_resp.payment_url or f"https://checkout.xendit.co/web/{external_id}",
+            "payment_url": tx_resp.payment_url or f"https://checkout.xendit.co/web/{external_id}",
         }
 
     async def reconcile_dynamic_qris_by_reference(
