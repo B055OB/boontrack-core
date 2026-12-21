@@ -143,7 +143,7 @@ def init_test_schema():
 
     -- Pre-declare tenants table so helper functions can compile; Production column parity.
     CREATE TABLE IF NOT EXISTS public.tenants (
-      id UUID PRIMARY KEY DEFAULT uuid_generate_v4(),
+      id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
       name VARCHAR(128) NOT NULL,
       slug VARCHAR(64) NOT NULL UNIQUE,
       tier public.tenant_tier_enum NOT NULL DEFAULT 'STARTER',
