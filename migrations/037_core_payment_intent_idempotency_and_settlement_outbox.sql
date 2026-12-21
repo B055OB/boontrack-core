@@ -25,6 +25,10 @@
 
 BEGIN;
 
+-- Bound relation-lock and total statement time; abort rather than queue live checkout traffic.
+SET LOCAL lock_timeout = '5s';
+SET LOCAL statement_timeout = '30s';
+
 -- 1. Ensure public.payment_intents table exists with base columns
 CREATE TABLE IF NOT EXISTS public.payment_intents (
     id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
@@ -191,26 +195,39 @@ CREATE INDEX IF NOT EXISTS idx_payment_outbox_aggregate
 CREATE INDEX IF NOT EXISTS idx_payment_outbox_event_type
     ON public.payment_outbox_events (event_type);
 
--- Row Level Security (Strict P1, FORCE RLS, zero anonymous access)
+-- Row Level Security with explicit Data API privilege removal.
 ALTER TABLE public.payment_outbox_events ENABLE ROW LEVEL SECURITY;
 ALTER TABLE public.payment_outbox_events FORCE ROW LEVEL SECURITY;
 
-DO $$
+-- Supabase public-schema default ACLs can grant table access to anon/authenticated.
+-- This table uses UUID defaults (no sequence) and this migration creates no persistent functions.
+REVOKE ALL PRIVILEGES
+    ON TABLE public.payment_outbox_events
+    FROM PUBLIC, anon, authenticated;
+
+-- Core's privileged runtime/worker principal needs table privileges in addition to its RLS policy.
+GRANT ALL PRIVILEGES
+    ON TABLE public.payment_outbox_events
+    TO service_role;
+
+DO $
 BEGIN
-    IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'service_role') THEN
-        IF NOT EXISTS (
-            SELECT 1 FROM pg_policies
-            WHERE schemaname = 'public'
-              AND tablename = 'payment_outbox_events'
-              AND policyname = 'service_role_all_payment_outbox_events'
-        ) THEN
-            CREATE POLICY service_role_all_payment_outbox_events
-                ON public.payment_outbox_events
-                AS PERMISSIVE FOR ALL TO service_role
-                USING (true)
-                WITH CHECK (true);
-        END IF;
+    IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'service_role') THEN
+        RAISE EXCEPTION 'Required Supabase role service_role does not exist';
     END IF;
-END $$;
+
+    IF NOT EXISTS (
+        SELECT 1 FROM pg_policies
+        WHERE schemaname = 'public'
+          AND tablename = 'payment_outbox_events'
+          AND policyname = 'service_role_all_payment_outbox_events'
+    ) THEN
+        CREATE POLICY service_role_all_payment_outbox_events
+            ON public.payment_outbox_events
+            AS PERMISSIVE FOR ALL TO service_role
+            USING (true)
+            WITH CHECK (true);
+    END IF;
+END $;
 
 COMMIT;
