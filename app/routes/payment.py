@@ -44,6 +44,61 @@ logger = logging.getLogger(__name__)
 # FastAPI Router untuk Payment & QRIS Test
 payment_router = APIRouter(tags=["Payment QRIS"])
 
+
+def _resolve_reused_payment_intent_status(
+    intent_data: Dict[str, Any],
+    *,
+    now_utc: Optional[datetime] = None,
+) -> Optional[str]:
+    """Evaluate a reused payment intent with strict terminal-before-active precedence.
+
+    Order:
+      1. PAID / SETTLED -> terminal paid (wins even over stale expires_at).
+      2. QUARANTINED_LATE_SETTLEMENT / CANCELLED / FAILED / VOID / EXPIRED -> terminal 409.
+      3. expires_at <= now_utc (or malformed expires_at) -> fail-closed EXPIRED (409).
+      4. Active QR replay only when not terminal and not expired.
+      5. Otherwise None (caller proceeds to fail-closed reconciliation for QR-less intents).
+    """
+    init_state = str(intent_data.get("initiation_state") or "").strip().upper()
+    intent_status = str(intent_data.get("status") or "").strip().upper()
+
+    if init_state == "PAID" or intent_status in {"PAID", "SETTLED"}:
+        return "PAID"
+    if init_state == "QUARANTINED_LATE_SETTLEMENT":
+        return "QUARANTINED_LATE_SETTLEMENT"
+    if init_state == "CANCELLED" or intent_status in {"CANCELLED", "FAILED", "VOID"}:
+        return "CANCELLED"
+    if init_state == "EXPIRED" or intent_status == "EXPIRED":
+        return "EXPIRED"
+
+    raw_expires_at = intent_data.get("expires_at")
+    if raw_expires_at not in (None, ""):
+        try:
+            if isinstance(raw_expires_at, datetime):
+                expires_at = raw_expires_at
+            else:
+                expires_at = datetime.fromisoformat(
+                    str(raw_expires_at).strip().replace("Z", "+00:00")
+                )
+            if expires_at.tzinfo is None:
+                expires_at = expires_at.replace(tzinfo=timezone.utc)
+            effective_now = now_utc or datetime.now(timezone.utc)
+            if effective_now.tzinfo is None:
+                effective_now = effective_now.replace(tzinfo=timezone.utc)
+        except (TypeError, ValueError, OverflowError):
+            return "EXPIRED"
+        if expires_at <= effective_now:
+            return "EXPIRED"
+
+    has_qr = bool(intent_data.get("qr_string") or intent_data.get("qr_image_url"))
+    if has_qr and (
+        intent_status in {"ACTIVE", "PENDING"}
+        or init_state in {"ACTIVE", "INITIATING"}
+    ):
+        return "ACTIVE"
+
+    return None
+
 _PROV_SIGNER: Optional[ProvenanceSigner] = None
 _PROV_VERIFIER: Optional[ProvenanceVerifier] = None
 
@@ -463,23 +518,10 @@ async def create_dynamic_qris_endpoint(
             expected_intent_amount = intent_data.get("amount", authoritative_amount)
 
             if is_reused:
-                # 6a. Active intent with existing QR -> immediate idempotent replay
-                if has_qr and (intent_status in ("ACTIVE", "PENDING") or init_state in ("ACTIVE", "INITIATING")):
-                    _close_db_conn_quietly()
-                    return CreateDynamicQRISResponse(
-                        status="ACTIVE",
-                        external_id=order_id,
-                        amount=expected_intent_amount,
-                        qr_string=str(intent_data.get("qr_string") or ""),
-                        qr_code_url=str(intent_data.get("qr_image_url") or intent_data.get("qr_code_url") or ""),
-                        expired_at=str(intent_data.get("expires_at", "") or ""),
-                        tenant_id=target_tenant,
-                        payment_intent_id=intent_id_str,
-                        intent_id=intent_id_str,
-                    )
+                reuse_status = _resolve_reused_payment_intent_status(intent_data)
 
-                # 6b. Already settled -> return without creating a second QRIS
-                if init_state == "PAID" or intent_status == "SETTLED":
+                # 6a. Already settled -> terminal PAID (precedes stale expiry and QR replay)
+                if reuse_status == "PAID":
                     _close_db_conn_quietly()
                     return CreateDynamicQRISResponse(
                         status="PAID",
@@ -493,15 +535,30 @@ async def create_dynamic_qris_endpoint(
                         intent_id=intent_id_str,
                     )
 
-                # 6c. Terminal non-active states -> fail-closed 409
-                if init_state in ("EXPIRED", "CANCELLED", "QUARANTINED_LATE_SETTLEMENT"):
+                # 6b. Terminal non-paid or expired (including expires_at <= now) -> fail-closed 409
+                if reuse_status in ("EXPIRED", "CANCELLED", "QUARANTINED_LATE_SETTLEMENT"):
                     _close_db_conn_quietly()
                     raise HTTPException(
                         status_code=status.HTTP_409_CONFLICT,
                         detail={
-                            "error_code": f"PAYMENT_INTENT_{init_state}",
-                            "message": f"Payment intent '{intent_id_str}' is in terminal state '{init_state}'.",
+                            "error_code": f"PAYMENT_INTENT_{reuse_status}",
+                            "message": f"Payment intent '{intent_id_str}' is in terminal or expired state '{reuse_status}'.",
                         },
+                    )
+
+                # 6c. Active intent with existing non-expired QR -> immediate idempotent replay
+                if reuse_status == "ACTIVE":
+                    _close_db_conn_quietly()
+                    return CreateDynamicQRISResponse(
+                        status="ACTIVE",
+                        external_id=order_id,
+                        amount=expected_intent_amount,
+                        qr_string=str(intent_data.get("qr_string") or ""),
+                        qr_code_url=str(intent_data.get("qr_image_url") or intent_data.get("qr_code_url") or ""),
+                        expired_at=str(intent_data.get("expires_at", "") or ""),
+                        tenant_id=target_tenant,
+                        payment_intent_id=intent_id_str,
+                        intent_id=intent_id_str,
                     )
 
                 # 6d. INITIATING or PROVIDER_UNKNOWN without active QR -> explicit provider-side reconciliation

@@ -33,7 +33,7 @@ import threading
 import time
 import uuid
 from contextlib import contextmanager
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from typing import Any, Dict, List, Optional, Tuple
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -461,6 +461,7 @@ async def test_dp02_2_concurrent_replay_produces_single_intent_and_single_qris()
     store = _InProcessDurableIntentStore()
     order_id = f"ORD-DP02-CONC-{uuid.uuid4().hex[:8]}"
     idemp_key = f"ik-dp02-conc-{uuid.uuid4().hex[:8]}"
+    future_expires_at = (datetime.now(timezone.utc) + timedelta(hours=1)).isoformat().replace("+00:00", "Z")
 
     adapter = XenditAdapter(secret_key="xnd_development_test_secret", is_sandbox=True)
     provider_post_calls: List[Dict[str, Any]] = []
@@ -480,7 +481,7 @@ async def test_dp02_2_concurrent_replay_produces_single_intent_and_single_qris()
                 "status": "ACTIVE",
                 "amount": 249000,
                 "qr_string": "00020101021254062490005802ID5909BoonTrack6304ABCD",
-                "expires_at": "2026-12-07T00:00:00Z",
+                "expires_at": future_expires_at,
             },
         )
 
@@ -497,7 +498,7 @@ async def test_dp02_2_concurrent_replay_produces_single_intent_and_single_qris()
                         "status": "ACTIVE",
                         "amount": 249000,
                         "qr_string": "00020101021254062490005802ID5909BoonTrack6304ABCD",
-                        "expires_at": "2026-12-07T00:00:00Z",
+                        "expires_at": future_expires_at,
                     }
                 ]
             },

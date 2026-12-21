@@ -9,10 +9,26 @@
 --      - request_fingerprint VARCHAR(128)
 --      - initiation_state VARCHAR(64) NOT NULL DEFAULT 'INITIATING'
 --        CHECK (initiation_state IN ('INITIATING', 'ACTIVE', 'PROVIDER_UNKNOWN', 'PAID', 'EXPIRED', 'CANCELLED', 'QUARANTINED_LATE_SETTLEMENT'))
---      - Relaxes qr_string & expires_at NOT NULL constraints for in-flight INITIATING state.
---   3. Creates Core-owned public.payment_outbox_events:
+--      - Preserves existing nullable qr_string & expires_at columns (no DROP NOT NULL).
+--      - Explicitly backfills historical rows BEFORE setting DEFAULT 'INITIATING' and NOT NULL:
+--          * PAID / SETTLED (2 Prod rows)              -> 'PAID'
+--          * CANCELLED / FAILED / VOID                 -> 'CANCELLED'
+--          * EXPIRED or expires_at <= CURRENT_TIMESTAMP
+--            (1,441 Prod PENDING+QR & 3 PENDING no-QR) -> 'EXPIRED' (terminal / fail-closed)
+--          * Future ACTIVE/PENDING with QR             -> 'ACTIVE'
+--          * Remaining ambiguous rows                  -> 'PROVIDER_UNKNOWN' (fail-closed)
+--      - Omits redundant idx_payment_intents_idempotency_key (covered by UNIQUE constraint).
+--   3. Lock-risk evaluation:
+--      - Single transaction uses SET LOCAL lock_timeout = '5s' and statement_timeout = '30s'
+--        to fail fast rather than queue checkout traffic.
+--      - For Production's current 1,446-row public.payment_intents table, ALTER TABLE,
+--        backfill UPDATE, CHECK/UNIQUE constraints, and non-concurrent CREATE INDEX run
+--        atomically in milliseconds. If table size grows materially (e.g. >100k rows),
+--        split CREATE INDEX CONCURRENTLY outside BEGIN/COMMIT and use
+--        ADD CONSTRAINT ... NOT VALID followed by VALIDATE CONSTRAINT.
+--   4. Creates Core-owned public.payment_outbox_events:
 --      - event_id VARCHAR(128) NOT NULL UNIQUE
---      - aggregate_id VARCHAR(150) NOT NULL
+--      - aggregate_id VARCHAR(150)
 --      - event_type VARCHAR(64) NOT NULL
 --      - payload JSONB NOT NULL DEFAULT '{}'::jsonb
 --      - signature VARCHAR(255)
@@ -20,10 +36,14 @@
 --      - retry_count INT NOT NULL DEFAULT 0
 --      - next_retry_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP
 --      - delivered_at TIMESTAMPTZ
---      - Strict Row Level Security (ENABLE + FORCE RLS) with service_role policy.
+--      - Strict Row Level Security (ENABLE + FORCE RLS) with service_role policy
+--        and explicit REVOKE from anon/authenticated roles when present.
 -- =============================================================================
 
 BEGIN;
+
+SET LOCAL lock_timeout = '5s';
+SET LOCAL statement_timeout = '30s';
 
 -- 1. Ensure public.payment_intents table exists with base columns
 CREATE TABLE IF NOT EXISTS public.payment_intents (
@@ -42,16 +62,43 @@ CREATE TABLE IF NOT EXISTS public.payment_intents (
 );
 
 -- 2. Expand public.payment_intents with Idempotency & Initiation State columns
+--    Add initiation_state nullable first (no raw DEFAULT 'INITIATING' on legacy rows).
+--    qr_string and expires_at are already nullable in Production; no DROP NOT NULL emitted.
 ALTER TABLE public.payment_intents
     ADD COLUMN IF NOT EXISTS idempotency_key VARCHAR(255),
     ADD COLUMN IF NOT EXISTS request_fingerprint VARCHAR(128),
-    ADD COLUMN IF NOT EXISTS initiation_state VARCHAR(64) NOT NULL DEFAULT 'INITIATING',
+    ADD COLUMN IF NOT EXISTS initiation_state VARCHAR(64),
     ADD COLUMN IF NOT EXISTS updated_at TIMESTAMPTZ DEFAULT CURRENT_TIMESTAMP;
 
--- Relax legacy NOT NULL on qr_string and expires_at for initial INITIATING state
+-- Explicit, idempotent backfill for historical rows (only touches rows where initiation_state IS NULL).
+--   - PAID / SETTLED (2 Prod rows with QR) -> 'PAID' (wins over stale expires_at)
+--   - CANCELLED / FAILED / VOID -> 'CANCELLED'
+--   - EXPIRED or expires_at <= CURRENT_TIMESTAMP (1,441 PENDING+QR and 3 PENDING without QR) -> 'EXPIRED'
+--     (terminal & fail-closed: payment.py returns 409 and never replays as ACTIVE or auto-issues new QR)
+--   - Non-expired ACTIVE/PENDING with non-empty QR -> 'ACTIVE'
+--   - Any remaining ambiguous row (e.g. non-expired without QR) -> 'PROVIDER_UNKNOWN' (fail-closed)
+UPDATE public.payment_intents
+SET initiation_state = CASE
+    WHEN UPPER(COALESCE(status, '')) IN ('PAID', 'SETTLED') THEN 'PAID'
+    WHEN UPPER(COALESCE(status, '')) IN ('CANCELLED', 'FAILED', 'VOID') THEN 'CANCELLED'
+    WHEN UPPER(COALESCE(status, '')) = 'EXPIRED' THEN 'EXPIRED'
+    WHEN expires_at IS NOT NULL AND expires_at <= CURRENT_TIMESTAMP THEN 'EXPIRED'
+    WHEN (
+        NULLIF(BTRIM(COALESCE(qr_string, '')), '') IS NOT NULL
+        OR NULLIF(BTRIM(COALESCE(qr_image_url, '')), '') IS NOT NULL
+    )
+      AND expires_at IS NOT NULL
+      AND expires_at > CURRENT_TIMESTAMP
+      AND UPPER(COALESCE(status, '')) IN ('ACTIVE', 'PENDING')
+        THEN 'ACTIVE'
+    ELSE 'PROVIDER_UNKNOWN'
+END
+WHERE initiation_state IS NULL;
+
+-- Apply default and NOT NULL only after historical backfill completes.
 ALTER TABLE public.payment_intents
-    ALTER COLUMN qr_string DROP NOT NULL,
-    ALTER COLUMN expires_at DROP NOT NULL;
+    ALTER COLUMN initiation_state SET DEFAULT 'INITIATING',
+    ALTER COLUMN initiation_state SET NOT NULL;
 
 -- Idempotency Unique Constraint & Index
 DO $$
@@ -88,8 +135,8 @@ BEGIN
     END IF;
 END $$;
 
-CREATE INDEX IF NOT EXISTS idx_payment_intents_idempotency_key
-    ON public.payment_intents (idempotency_key);
+-- Note: uq_payment_intents_idempotency_key already creates a unique B-tree index;
+-- redundant idx_payment_intents_idempotency_key is intentionally omitted.
 CREATE INDEX IF NOT EXISTS idx_payment_intents_fingerprint
     ON public.payment_intents (request_fingerprint);
 CREATE INDEX IF NOT EXISTS idx_payment_intents_initiation_state
@@ -177,8 +224,15 @@ CREATE INDEX IF NOT EXISTS idx_payment_outbox_event_type
 ALTER TABLE public.payment_outbox_events ENABLE ROW LEVEL SECURITY;
 ALTER TABLE public.payment_outbox_events FORCE ROW LEVEL SECURITY;
 
+REVOKE ALL PRIVILEGES ON TABLE public.payment_outbox_events FROM PUBLIC;
 DO $$
 BEGIN
+    IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'anon') THEN
+        REVOKE ALL PRIVILEGES ON TABLE public.payment_outbox_events FROM anon;
+    END IF;
+    IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'authenticated') THEN
+        REVOKE ALL PRIVILEGES ON TABLE public.payment_outbox_events FROM authenticated;
+    END IF;
     IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'service_role') THEN
         IF NOT EXISTS (
             SELECT 1 FROM pg_policies
