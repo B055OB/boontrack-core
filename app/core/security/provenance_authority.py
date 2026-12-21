@@ -2226,7 +2226,7 @@ def commit_verified_settlement_transaction(
                 COALESCE(UPPER(TRIM(o.status)), '') AS status,
                 COALESCE(UPPER(TRIM(o.payment_status)), '') AS payment_status
             FROM orders o
-            INNER JOIN tenants t ON o.tenant_id = t.id::text
+            INNER JOIN tenants t ON o.tenant_id = t.id
             WHERE o.id = %s
             FOR UPDATE OF o;
             """,
