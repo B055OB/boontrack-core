@@ -434,16 +434,6 @@ async def create_dynamic_qris_endpoint(
 
     try:
         payload_dict = payload.dict() if hasattr(payload, "dict") else payload.model_dump()
-        trusted_payment_metadata = {
-            "provider": str(getattr(adapter, "provider", "XENDIT") or "XENDIT").upper(),
-            "credential_profile_id": getattr(adapter, "credential_profile_id", None),
-            "canonical_tenant_id": getattr(adapter, "canonical_tenant_id", None),
-            "merchant_slug": str(getattr(tenant_ctx, "slug", None) or target_tenant),
-        }
-        payload_dict["metadata"] = {
-            **(payload_dict.get("metadata") or {}),
-            **trusted_payment_metadata,
-        }
         intent_data = lifecycle_svc.initiate_or_reconcile_intent(
             tenant_id=target_tenant,
             order_id=order_id,
