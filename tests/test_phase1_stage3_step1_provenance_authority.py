@@ -57,6 +57,10 @@ if str(REPO_ROOT) not in sys.path:
 from app.core.security.test_isolation_guard import bootstrap_isolated_test_env
 bootstrap_isolated_test_env(REPO_ROOT)
 
+# Initialize the payment package before the provenance module to avoid the
+# package __init__ -> gateway_xendit -> provenance_authority circular import.
+import app.services.payment  # noqa: F401
+
 from app.core.security.provenance_authority import (
     ALLOWED_PROVIDERS,
     ALLOWED_VERIFICATION_METHODS,
