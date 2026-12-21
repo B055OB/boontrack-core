@@ -684,6 +684,11 @@ jobs:
         run: |
           python scripts/init_test_postgres_schema.py
 
+      - name: Run Canonical Payment Order Schema Compatibility Regression
+        run: |
+          set -euo pipefail
+          python -m pytest tests/test_payment_auth_orders_schema_compat.py -v -ra --tb=short
+
       - name: Run Unit Tests for Security Gates, R2 Storage, HMAC Secret, Multi-Tenant RLS, Worker Isolation, Inter-Service Contract & Meta Webhook Authentication
         run: |
           set -o pipefail

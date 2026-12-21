@@ -243,7 +243,7 @@ class CanonicalTenantResolver:
             o.tenant_slug AS recorded_order_tenant_slug,
             t.id::text AS canonical_tenant_id,
             t.slug AS canonical_tenant_slug,
-            COALESCE(o.gross_amount, o.amount, 0) AS gross_amount,
+            COALESCE(o.gross_amount, 0) AS gross_amount,
             COALESCE(NULLIF(BTRIM(o.sku_id), ''), NULLIF(BTRIM(o.product_id), ''), '') AS sku_id,
             COALESCE(o.status, '') AS order_status
         FROM orders o
