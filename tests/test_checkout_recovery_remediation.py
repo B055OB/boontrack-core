@@ -104,7 +104,7 @@ def _fetch_order_db_snapshot(order_id: str):
         evt_rows = cur.fetchall()
         cur.execute(
             "SELECT order_id, tenant_id, provider, event_id, gross_amount, fee_amount, net_amount, "
-            "transaction_type, status, transaction_status, reconciliation_status "
+            "transaction_type, status, metadata "
             "FROM public.financial_ledger WHERE order_id = %s;",
             (order_id,),
         )
@@ -279,7 +279,7 @@ def test_proof1b_failed_financial_ledger_rolls_back_prior_payment_events_and_ord
 
 def test_proof3_successful_settlement_commits_all_tables_with_canonical_tenant():
     """Proof 3: Successful settlement atomically commits orders, checkout_sessions,
-    payment_events (with canonical tenant_id), and financial_ledger (with valid nullable fee/net).
+    payment_events (with canonical tenant_id), and financial_ledger (provisional fee=0, net=0).
     """
     inv = generate_academy_qris_invoice(
         customer_name="Success Buyer",
@@ -326,11 +326,16 @@ def test_proof3_successful_settlement_commits_all_tables_with_canonical_tenant()
     assert len(snap["financial_ledger"]) == 1
     fl = snap["financial_ledger"][0]
     assert fl[1] == TENANT_ALPHA_UUID
-    assert fl[5] is None  # fee_amount NULL for PENDING_RECONCILIATION
-    assert fl[6] is None  # net_amount NULL for PENDING_RECONCILIATION
+    assert fl[4] == inv["total_amount"]  # gross_amount preserved
+    assert fl[5] == 0  # Production NOT NULL fee_amount default (provisional)
+    assert fl[6] == 0  # Provisional pending net_amount=0 (never final gross settlement)
     assert fl[7] == "PAYMENT_CREDIT"
     assert fl[8] == "SETTLED"
-    assert fl[10] == "PENDING_RECONCILIATION"
+    assert isinstance(fl[9], dict)
+    assert fl[9].get("reconciliation_status") == "PENDING_RECONCILIATION"
+    assert fl[9].get("net_is_provisional") is True
+    assert fl[9].get("provider_fee_confirmed") is False
+    assert fl[9].get("fee_net_classification") == "PROVISIONAL_PENDING_RECONCILIATION"
 
 
 def test_proof4_duplicate_callbacks_cannot_double_settle():
@@ -802,11 +807,11 @@ def test_proof9_concurrent_unique_code_allocation_prevents_collisions(
         cur.execute(
             """
             INSERT INTO public.orders (
-                id, tenant_id, tenant_slug, sku_id, product_id, product_title,
-                gross_amount, amount, customer_name, customer_phone, customer_email, status
-            ) VALUES (%s, %s, %s, 'OB-BATCH1-249K', 'OB-BATCH1-249K', 'Test', %s, %s, 'C', '6281', 'c@t.id', 'PENDING');
+                id, tenant_id, tenant_slug, product_id, product_title,
+                gross_amount, customer_name, customer_phone, customer_email, status
+            ) VALUES (%s, %s, %s, 'OB-BATCH1-249K', 'Test', %s, 'C', '6281', 'c@t.id', 'PENDING');
             """,
-            (fake_oid, parallel_tenant_uuid, parallel_slug, 249000 + colliding_code, 249000 + colliding_code),
+            (fake_oid, parallel_tenant_uuid, parallel_slug, 249000 + colliding_code),
         )
         with pytest.raises(Exception) as uv_exc:
             cur.execute(

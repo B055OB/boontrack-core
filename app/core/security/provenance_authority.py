@@ -1151,221 +1151,217 @@ class TrustedSettlementVerificationBoundary:
 
     @staticmethod
     def _verify_duitku_s2s_once_with_idempotency(
-        *,
-        merchant_code: str,
-        merchant_order_id: str,
-        canonical_tenant_id: str,
-        api_key: str,
-        event_id: str,
-        provider_event_id: str,
-        expected_amount: int,
+        *, merchant_code: str, merchant_order_id: str, canonical_tenant_id: str,
+        api_key: str, event_id: str, provider_event_id: str, expected_amount: int,
         duitku_s2s_verifier: Optional[Callable[[Mapping[str, Any]], Mapping[str, Any]]],
-        db_conn_factory: Optional[Any],
-        s2s_worker_id: Optional[str] = None,
+        db_conn_factory: Optional[Any], s2s_worker_id: Optional[str] = None,
         s2s_lease_seconds: int = 15,
     ) -> None:
-        """Enforces durable database-backed atomic claim/lease (`public.payment_events`)
-        BEFORE invoking Duitku `transactionStatus` server-to-server verification.
+        """Persist Duitku S2S lease metadata in Production payment_events.raw_payload only.
+
+        The provider-reference advisory lock plus row lock fences concurrent workers;
+        the JSONB worker/attempt/lease token prevents stale verifiers from finalizing.
         """
         if db_conn_factory is None:
             raise SettlementProvenanceError(
-                "Durable database connection factory (db_conn_factory) is required for Duitku S2S claim/lease idempotency.",
-                error_code="DATABASE_UNAVAILABLE",
-                http_status=503,
+                "Durable database connection factory is required for Duitku S2S verification.",
+                error_code="DATABASE_UNAVAILABLE", http_status=503,
             )
         if not callable(duitku_s2s_verifier):
             raise SettlementProvenanceError(
-                "Duitku server-to-server transactionStatus verifier is required (live network calls disabled).",
-                error_code="DUITKU_S2S_VERIFICATION_FAILED",
-                http_status=503,
+                "Duitku transactionStatus verifier is required.",
+                error_code="DUITKU_S2S_VERIFICATION_FAILED", http_status=503,
             )
 
         worker_id = str(s2s_worker_id or f"s2s_worker:{uuid.uuid4()}")
         now_utc = datetime.now(timezone.utc)
-        lease_expires_utc = now_utc + timedelta(seconds=int(s2s_lease_seconds))
-        claimed_attempt: int = 1
+        lease_exp = now_utc + timedelta(seconds=int(s2s_lease_seconds))
         was_factory = callable(db_conn_factory)
         conn: Any = None
+
+        def _obj(value: Any) -> Dict[str, Any]:
+            try:
+                parsed = json.loads(value) if isinstance(value, str) else value
+                return dict(parsed) if isinstance(parsed, Mapping) else {}
+            except Exception:
+                return {}
+
+        def _meta(value: Any) -> Dict[str, Any]:
+            return _obj(_obj(value).get("_boontrack_duitku_s2s"))
+
+        def _parse_dt(value: Any) -> Optional[datetime]:
+            try:
+                dt = datetime.fromisoformat(str(value).replace("Z", "+00:00"))
+                return dt if dt.tzinfo else dt.replace(tzinfo=timezone.utc)
+            except Exception:
+                return None
+
+        claimed_attempt = 1
         try:
             conn = db_conn_factory() if was_factory else db_conn_factory
+            if conn is None:
+                raise RuntimeError("Duitku S2S database connection is unavailable")
             if hasattr(conn, "autocommit"):
                 conn.autocommit = False
             cur = conn.cursor()
+
+            for key in sorted((
+                f"payment-event-id:{event_id}",
+                f"payment-event-provider-ref:DUITKU:{provider_event_id}",
+            )):
+                cur.execute("SELECT pg_advisory_xact_lock(hashtext(%s));", (key,))
+
             cur.execute(
                 """
-                INSERT INTO payment_events (
-                    provider, event_id, provider_event_id, reference_id, order_id, tenant_id,
-                    event_type, amount, status, record_classification,
-                    s2s_verification_status, s2s_claimed_at, s2s_lease_expires_at,
-                    s2s_claimed_by, s2s_attempt_count, created_at, updated_at
-                ) VALUES (
-                    'DUITKU', %s, %s, %s, %s, %s,
-                    'PAYMENT_PENDING', %s, 'PROCESSING', 'STAGE3_SETTLEMENT',
-                    'S2S_IN_FLIGHT', %s, %s,
-                    %s, 1, %s, %s
-                )
-                ON CONFLICT DO NOTHING
-                RETURNING event_id, s2s_attempt_count;
+                SELECT provider, event_id, provider_event_id, order_id, tenant_id,
+                       amount, status, raw_payload
+                FROM public.payment_events
+                WHERE event_id = %s
+                   OR (provider = 'DUITKU' AND provider_event_id = %s)
+                FOR UPDATE;
                 """,
-                (
-                    event_id,
-                    provider_event_id,
-                    merchant_order_id,
-                    merchant_order_id,
-                    canonical_tenant_id,
-                    expected_amount,
-                    now_utc,
-                    lease_expires_utc,
-                    worker_id,
-                    now_utc,
-                    now_utc,
-                ),
+                (event_id, provider_event_id),
             )
-            claimed_row = cur.fetchone()
-            if claimed_row is not None:
-                claimed_attempt = int(_extract_row_field(claimed_row, 1, "s2s_attempt_count") or 1)
-                conn.commit()
-            else:
-                cur.execute(
-                    """
-                    SELECT
-                        event_id, provider_event_id, order_id, tenant_id, amount,
-                        status, s2s_verification_status, s2s_lease_expires_at,
-                        s2s_claimed_by, s2s_attempt_count
-                    FROM payment_events
-                    WHERE provider = %s AND (event_id = %s OR provider_event_id = %s)
-                    FOR UPDATE;
-                    """,
-                    ("DUITKU", event_id, provider_event_id),
+            rows = cur.fetchall() or []
+            if len(rows) > 1:
+                _safe_rollback_conn(conn)
+                raise SettlementProvenanceError(
+                    "The global payment event ID and Duitku provider reference resolve to different rows.",
+                    error_code="CONFLICTING_PAYMENT_EVENT_REPLAY",
+                    http_status=409,
                 )
-                rows = cur.fetchall() or []
-                if not rows:
+            if rows:
+                row = rows[0]
+                r_provider = str(_extract_row_field(row, 0, "provider") or "").upper()
+                r_event = str(_extract_row_field(row, 1, "event_id") or "")
+                r_provider_event = str(_extract_row_field(row, 2, "provider_event_id") or "")
+                r_order = str(_extract_row_field(row, 3, "order_id") or "")
+                r_tenant = str(_extract_row_field(row, 4, "tenant_id") or "")
+                r_amount_raw = _extract_row_field(row, 5, "amount")
+                r_status = str(_extract_row_field(row, 6, "status") or "").upper()
+                meta = _meta(_extract_row_field(row, 7, "raw_payload"))
+                r_amount = int(Decimal(str(r_amount_raw))) if r_amount_raw is not None else expected_amount
+
+                if (
+                    r_provider != "DUITKU" or r_event != event_id
+                    or (r_provider_event and r_provider_event != provider_event_id)
+                    or (r_order and r_order != merchant_order_id)
+                    or (r_tenant and r_tenant != canonical_tenant_id)
+                    or r_amount != expected_amount
+                ):
                     _safe_rollback_conn(conn)
                     raise SettlementProvenanceError(
-                        "Failed to acquire or inspect Duitku S2S claim row.",
-                        error_code="DATABASE_UNAVAILABLE",
-                        http_status=503,
+                        "Conflicting Duitku event replay detected before S2S verification.",
+                        error_code="CONFLICTING_PAYMENT_EVENT_REPLAY", http_status=409,
                     )
-                for row in rows:
-                    r_evt = str(_extract_row_field(row, 0, "event_id") or "").strip()
-                    r_prov_evt = str(_extract_row_field(row, 1, "provider_event_id") or "").strip()
-                    r_ord = str(_extract_row_field(row, 2, "order_id") or "").strip()
-                    r_tenant = str(_extract_row_field(row, 3, "tenant_id") or "").strip()
-                    r_amt_raw = _extract_row_field(row, 4, "amount")
-                    r_status = str(_extract_row_field(row, 5, "status") or "").strip().upper()
-                    r_s2s = str(_extract_row_field(row, 6, "s2s_verification_status") or "").strip().upper()
-                    r_lease_exp = TrustedSettlementVerificationBoundary._parse_utc_timestamp(
-                        _extract_row_field(row, 7, "s2s_lease_expires_at")
+                if r_status in ("PROCESSED", "QUARANTINED") or str(meta.get("status") or "").upper() == "S2S_VERIFIED":
+                    _safe_rollback_conn(conn)
+                    return
+                expiry = _parse_dt(meta.get("lease_expires_at"))
+                if r_status == "PROCESSING" and str(meta.get("status") or "").upper() == "S2S_IN_FLIGHT" and expiry and expiry > now_utc:
+                    _safe_rollback_conn(conn)
+                    raise SettlementProvenanceError(
+                        "Duitku S2S verification is already in flight under an active lease.",
+                        error_code="DUITKU_S2S_VERIFICATION_IN_FLIGHT", http_status=409,
                     )
-                    r_amt = int(Decimal(str(r_amt_raw))) if r_amt_raw is not None else expected_amount
-                    if (
-                        r_evt != event_id
-                        or (r_prov_evt and r_prov_evt != provider_event_id)
-                        or (r_ord and r_ord != merchant_order_id)
-                        or (r_tenant and r_tenant != canonical_tenant_id)
-                        or r_amt != expected_amount
-                    ):
-                        _safe_rollback_conn(conn)
-                        raise SettlementProvenanceError(
-                            "Conflicting Duitku payment event replay detected prior to S2S verification.",
-                            error_code="CONFLICTING_PAYMENT_EVENT_REPLAY",
-                            http_status=409,
-                        )
-                    if r_status in ("PROCESSED", "QUARANTINED_LATE_SETTLEMENT") or r_s2s == "S2S_VERIFIED":
-                        _safe_rollback_conn(conn)
-                        return
-                    if (
-                        r_status == "PROCESSING"
-                        and r_s2s == "S2S_IN_FLIGHT"
-                        and r_lease_exp is not None
-                        and r_lease_exp > now_utc
-                    ):
-                        _safe_rollback_conn(conn)
-                        raise SettlementProvenanceError(
-                            "Duitku S2S verification is already in flight under an active worker lease.",
-                            error_code="DUITKU_S2S_VERIFICATION_IN_FLIGHT",
-                            http_status=409,
-                        )
+                claimed_attempt = int(meta.get("attempt_count") or 0) + 1
+                claim = {
+                    "status": "S2S_IN_FLIGHT", "worker_id": worker_id,
+                    "attempt_count": claimed_attempt, "claimed_at": now_utc.isoformat(),
+                    "lease_expires_at": lease_exp.isoformat(), "last_error": None,
+                }
                 cur.execute(
                     """
-                    UPDATE payment_events
-                    SET s2s_verification_status = 'S2S_IN_FLIGHT',
-                        s2s_claimed_at = %s,
-                        s2s_lease_expires_at = %s,
-                        s2s_claimed_by = %s,
-                        s2s_attempt_count = s2s_attempt_count + 1,
+                    UPDATE public.payment_events
+                    SET raw_payload = COALESCE(raw_payload, '{}'::jsonb)
+                                      || jsonb_build_object('_boontrack_duitku_s2s', %s::jsonb),
                         updated_at = %s
-                    WHERE provider = 'DUITKU' AND event_id = %s AND status = 'PROCESSING'
-                    RETURNING s2s_attempt_count;
+                    WHERE provider = 'DUITKU' AND event_id = %s AND status = 'PROCESSING';
                     """,
-                    (now_utc, lease_expires_utc, worker_id, now_utc, event_id),
+                    (json.dumps(claim, sort_keys=True, separators=(",", ":")), now_utc, event_id),
                 )
-                reclaimed = cur.fetchone()
-                if reclaimed is None:
+                if cur.rowcount != 1:
                     _safe_rollback_conn(conn)
                     raise SettlementProvenanceError(
-                        "Failed to reclaim expired or retryable Duitku S2S lease.",
-                        error_code="DUITKU_S2S_VERIFICATION_IN_FLIGHT",
-                        http_status=409,
+                        "Expired or retryable Duitku S2S lease could not be reclaimed.",
+                        error_code="DUITKU_S2S_VERIFICATION_IN_FLIGHT", http_status=409,
                     )
-                claimed_attempt = int(_extract_row_field(reclaimed, 0, "s2s_attempt_count"))
-                conn.commit()
+            else:
+                claim = {
+                    "status": "S2S_IN_FLIGHT", "worker_id": worker_id,
+                    "attempt_count": 1, "claimed_at": now_utc.isoformat(),
+                    "lease_expires_at": lease_exp.isoformat(), "last_error": None,
+                }
+                cur.execute(
+                    """
+                    INSERT INTO public.payment_events (
+                        provider, event_id, provider_event_id, reference_id, order_id, tenant_id,
+                        event_type, amount, payload, status, processed_at, created_at, updated_at, raw_payload
+                    ) VALUES (
+                        'DUITKU', %s, %s, %s, %s, %s::uuid,
+                        'PAYMENT_PENDING', %s, '{}'::jsonb, 'PROCESSING', %s, %s, %s,
+                        jsonb_build_object('_boontrack_duitku_s2s', %s::jsonb)
+                    ) RETURNING event_id;
+                    """,
+                    (
+                        event_id, provider_event_id, provider_event_id, merchant_order_id,
+                        canonical_tenant_id, expected_amount, now_utc, now_utc, now_utc,
+                        json.dumps(claim, sort_keys=True, separators=(",", ":")),
+                    ),
+                )
+                if cur.fetchone() is None:
+                    raise RuntimeError("Could not create durable Duitku S2S event row")
+            conn.commit()
         except SettlementProvenanceError:
             _safe_rollback_conn(conn)
             raise
         except Exception as exc:
             _safe_rollback_conn(conn)
             raise SettlementProvenanceError(
-                f"Database unavailable during Duitku pre-S2S claim/lease: {exc}",
-                error_code="DATABASE_UNAVAILABLE",
-                http_status=503,
+                f"Database unavailable during Duitku S2S claim: {exc}",
+                error_code="DATABASE_UNAVAILABLE", http_status=503,
             ) from exc
         finally:
             _safe_close_conn(conn, was_factory)
 
-        s2s_request_sig = hmac.new(
+        request_sig = hmac.new(
             api_key.encode("utf-8"),
             f"{merchant_code}{merchant_order_id}".encode("utf-8"),
             hashlib.sha256,
         ).hexdigest().lower()
-        s2s_request = {
+        request_payload = {
             "merchantCode": merchant_code,
             "merchantOrderId": merchant_order_id,
-            "signature": s2s_request_sig,
+            "signature": request_sig,
         }
         try:
-            s2s_response = duitku_s2s_verifier(s2s_request)
-            if not isinstance(s2s_response, Mapping):
+            response = duitku_s2s_verifier(request_payload)
+            if not isinstance(response, Mapping):
                 raise SettlementProvenanceError(
-                    "Duitku S2S transactionStatus response must be a mapping.",
-                    error_code="DUITKU_S2S_VERIFICATION_FAILED",
-                    http_status=503,
+                    "Duitku transactionStatus response must be a mapping.",
+                    error_code="DUITKU_S2S_VERIFICATION_FAILED", http_status=503,
                 )
-            s2s_status_code = str(s2s_response.get("statusCode") or "").strip()
-            s2s_order_id = str(s2s_response.get("merchantOrderId") or "").strip()
-            s2s_reference = str(s2s_response.get("reference") or "").strip()
-            s2s_amt_raw = s2s_response.get("amount")
-            if isinstance(s2s_amt_raw, bool):
-                s2s_amt = -1
-            elif isinstance(s2s_amt_raw, int):
-                s2s_amt = s2s_amt_raw
-            elif isinstance(s2s_amt_raw, str) and s2s_amt_raw.strip().isdigit():
-                s2s_amt = int(s2s_amt_raw.strip())
+            status_code = str(response.get("statusCode") or "").strip()
+            response_order = str(response.get("merchantOrderId") or "").strip()
+            response_ref = str(response.get("reference") or "").strip()
+            amount_raw = response.get("amount")
+            if isinstance(amount_raw, bool):
+                amount = -1
+            elif isinstance(amount_raw, int):
+                amount = amount_raw
+            elif isinstance(amount_raw, str) and amount_raw.strip().isdigit():
+                amount = int(amount_raw.strip())
             else:
-                s2s_amt = -1
-
+                amount = -1
             if (
-                s2s_status_code != "00"
-                or not hmac.compare_digest(s2s_order_id, merchant_order_id)
-                or not hmac.compare_digest(s2s_reference, provider_event_id)
-                or s2s_amt != expected_amount
+                status_code != "00"
+                or not hmac.compare_digest(response_order, merchant_order_id)
+                or not hmac.compare_digest(response_ref, provider_event_id)
+                or amount != expected_amount
             ):
                 raise SettlementProvenanceError(
-                    f"Duitku S2S transactionStatus mismatch or non-settled status "
-                    f"(statusCode='{s2s_status_code}', merchantOrderId='{s2s_order_id}', "
-                    f"reference='{s2s_reference}', amount={s2s_amt_raw!r}).",
-                    error_code="DUITKU_S2S_VERIFICATION_FAILED",
-                    http_status=503,
+                    f"Duitku S2S mismatch: statusCode={status_code!r}, order={response_order!r}, reference={response_ref!r}, amount={amount_raw!r}.",
+                    error_code="DUITKU_S2S_VERIFICATION_FAILED", http_status=503,
                 )
         except Exception as exc:
             err_conn: Any = None
@@ -1374,80 +1370,81 @@ class TrustedSettlementVerificationBoundary:
                 if hasattr(err_conn, "autocommit"):
                     err_conn.autocommit = False
                 err_cur = err_conn.cursor()
+                failure_meta = {
+                    "status": "S2S_RETRYABLE_FAILURE",
+                    "last_error": str(exc)[:1000],
+                    "updated_at": datetime.now(timezone.utc).isoformat(),
+                }
                 err_cur.execute(
                     """
-                    UPDATE payment_events
-                    SET s2s_verification_status = 'S2S_RETRYABLE_FAILURE',
-                        s2s_last_error = %s,
+                    UPDATE public.payment_events
+                    SET raw_payload = COALESCE(raw_payload, '{}'::jsonb)
+                                      || jsonb_build_object(
+                                          '_boontrack_duitku_s2s',
+                                          COALESCE(raw_payload->'_boontrack_duitku_s2s', '{}'::jsonb) || %s::jsonb
+                                      ),
                         updated_at = %s
-                    WHERE provider = 'DUITKU'
-                      AND event_id = %s
-                      AND status = 'PROCESSING'
-                      AND s2s_claimed_by = %s
-                      AND s2s_attempt_count = %s;
+                    WHERE provider = 'DUITKU' AND event_id = %s AND status = 'PROCESSING'
+                      AND raw_payload #>> '{_boontrack_duitku_s2s,worker_id}' = %s
+                      AND COALESCE((raw_payload #>> '{_boontrack_duitku_s2s,attempt_count}')::int, 0) = %s;
                     """,
-                    (str(exc), datetime.now(timezone.utc), event_id, worker_id, claimed_attempt),
+                    (
+                        json.dumps(failure_meta, sort_keys=True, separators=(",", ":")),
+                        datetime.now(timezone.utc), event_id, worker_id, claimed_attempt,
+                    ),
                 )
                 err_conn.commit()
             except Exception:
                 _safe_rollback_conn(err_conn)
             finally:
                 _safe_close_conn(err_conn, was_factory)
-
             if isinstance(exc, SettlementProvenanceError):
                 raise
             raise SettlementProvenanceError(
-                f"Duitku transactionStatus S2S verification call failed: {exc}",
-                error_code="DUITKU_S2S_VERIFICATION_FAILED",
-                http_status=503,
+                f"Duitku transactionStatus S2S call failed: {exc}",
+                error_code="DUITKU_S2S_VERIFICATION_FAILED", http_status=503,
             ) from exc
 
-        # Phase 3: Fenced lease completion to S2S_VERIFIED
         fin_conn: Any = None
         try:
             fin_conn = db_conn_factory() if was_factory else db_conn_factory
+            if fin_conn is None:
+                raise RuntimeError("Duitku S2S finalization connection is unavailable")
             if hasattr(fin_conn, "autocommit"):
                 fin_conn.autocommit = False
             fin_cur = fin_conn.cursor()
-            finish_utc = datetime.now(timezone.utc)
-            s2s_resp_json = json.dumps(dict(s2s_response), sort_keys=True, separators=(",", ":"))
+            finished_at = datetime.now(timezone.utc)
+            verified_meta = {
+                "status": "S2S_VERIFIED", "last_error": None,
+                "verified_at": finished_at.isoformat(), "status_code": status_code,
+                "reference": response_ref, "response": dict(response),
+            }
             fin_cur.execute(
                 """
-                UPDATE payment_events
-                SET s2s_verification_status = 'S2S_VERIFIED',
-                    s2s_last_error = NULL,
-                    s2s_verified_at = %s,
-                    s2s_status_code = %s,
-                    s2s_reference = %s,
-                    s2s_response_payload = %s::jsonb,
+                UPDATE public.payment_events
+                SET raw_payload = COALESCE(raw_payload, '{}'::jsonb)
+                                  || jsonb_build_object(
+                                      '_boontrack_duitku_s2s',
+                                      COALESCE(raw_payload->'_boontrack_duitku_s2s', '{}'::jsonb) || %s::jsonb
+                                  ),
                     updated_at = %s
-                WHERE provider = 'DUITKU'
-                  AND event_id = %s
-                  AND status = 'PROCESSING'
-                  AND s2s_verification_status = 'S2S_IN_FLIGHT'
-                  AND s2s_claimed_by = %s
-                  AND s2s_attempt_count = %s
-                  AND s2s_lease_expires_at >= %s
+                WHERE provider = 'DUITKU' AND event_id = %s AND status = 'PROCESSING'
+                  AND raw_payload #>> '{_boontrack_duitku_s2s,status}' = 'S2S_IN_FLIGHT'
+                  AND raw_payload #>> '{_boontrack_duitku_s2s,worker_id}' = %s
+                  AND COALESCE((raw_payload #>> '{_boontrack_duitku_s2s,attempt_count}')::int, 0) = %s
+                  AND (raw_payload #>> '{_boontrack_duitku_s2s,lease_expires_at}')::timestamptz >= %s
                 RETURNING event_id;
                 """,
                 (
-                    finish_utc,
-                    s2s_status_code,
-                    s2s_reference,
-                    s2s_resp_json,
-                    finish_utc,
-                    event_id,
-                    worker_id,
-                    claimed_attempt,
-                    finish_utc,
+                    json.dumps(verified_meta, sort_keys=True, separators=(",", ":")),
+                    finished_at, event_id, worker_id, claimed_attempt, finished_at,
                 ),
             )
             if fin_cur.fetchone() is None:
                 _safe_rollback_conn(fin_conn)
                 raise SettlementProvenanceError(
-                    "Stale Duitku S2S worker lease expired or was superseded by a newer worker claim.",
-                    error_code="DUITKU_S2S_STALE_WORKER_FENCED",
-                    http_status=409,
+                    "Stale Duitku S2S worker was fenced by an expired or superseded lease.",
+                    error_code="DUITKU_S2S_STALE_WORKER_FENCED", http_status=409,
                 )
             fin_conn.commit()
         except SettlementProvenanceError:
@@ -1457,8 +1454,7 @@ class TrustedSettlementVerificationBoundary:
             _safe_rollback_conn(fin_conn)
             raise SettlementProvenanceError(
                 f"Database unavailable while finalizing Duitku S2S lease: {exc}",
-                error_code="DATABASE_UNAVAILABLE",
-                http_status=503,
+                error_code="DATABASE_UNAVAILABLE", http_status=503,
             ) from exc
         finally:
             _safe_close_conn(fin_conn, was_factory)
@@ -2109,76 +2105,59 @@ def commit_verified_settlement_transaction(
     *,
     key_id: Optional[str] = None,
 ) -> Dict[str, Any]:
-    """Sole authorized database write gatekeeper for Stage 3 settlement persistence.
+    """Persist verified settlement against Production schema in one transaction.
 
-    Enforces:
-    1. Pre-insert Ed25519 private signing (`ProvenanceSigner`) and public-key verification
-       (`ProvenanceVerifier`) over the 17-field RFC 8785 canonical provenance contract.
-    2. Single atomic transaction across `orders`, `payment_events`, and `financial_ledger`.
-    3. Composite idempotency and conflict detection on `(provider, event_id)` and
-       `(provider, provider_event_id)`.
-    4. CTO Decision #4 Late Settlement Quarantine (`QUARANTINED_LATE_SETTLEMENT`) when order
-       status is `EXPIRED`, `CANCELLED`, or `FAILED` (zero order mutation, zero ledger row,
-       zero fulfillment/CAPI).
-    5. Financial ledger accounting with `fee_amount = NULL`, `net_amount = NULL`,
-       `transaction_status = 'SETTLED'`, and `reconciliation_status = 'PENDING_RECONCILIATION'`.
-    6. Durable Stage 4 outbox state (`fulfillment_status = 'PENDING_STAGE4_VERIFICATION'`)
-       with strictly zero Stage 4 fulfillment or CAPI side effects.
+    Founder-authorized override: Core atomically projects the verified paid state to
+    public.orders and public.payment_intents. payment_outbox_events remains an audit
+    record; the Inbox HTTP projection/dispatcher is deliberately not invoked here.
     """
     if not isinstance(capability, VerifiedSettlementCapability):
         raise SettlementProvenanceError(
             "commit_verified_settlement_transaction requires a VerifiedSettlementCapability.",
-            error_code="UNTRUSTED_PROVENANCE_CALLER",
-            http_status=403,
+            error_code="UNTRUSTED_PROVENANCE_CALLER", http_status=403,
         )
     if not isinstance(signer, ProvenanceSigner) or not isinstance(verifier, ProvenanceVerifier):
         raise SettlementProvenanceError(
             "commit_verified_settlement_transaction requires valid ProvenanceSigner and ProvenanceVerifier.",
-            error_code="INVALID_PROVENANCE_SIGNER_KEYRING",
-            http_status=500,
+            error_code="INVALID_PROVENANCE_SIGNER_KEYRING", http_status=500,
         )
     if not isinstance(raw_webhook_payload, Mapping):
         raise SettlementProvenanceError(
             "raw_webhook_payload must be a mapping.",
-            error_code="PROVENANCE_INVALID_PAYLOAD",
-            http_status=400,
+            error_code="PROVENANCE_INVALID_PAYLOAD", http_status=400,
         )
 
-    provenance_envelope = signer.sign_verified_settlement(capability, key_id=key_id)
-    verified_fields = verifier.verify_provenance_envelope(
-        provenance_envelope,
+    envelope = signer.sign_verified_settlement(capability, key_id=key_id)
+    fields = verifier.verify_provenance_envelope(
+        envelope,
         expected_order_id=capability.order_id,
         expected_canonical_tenant_id=capability.canonical_tenant_id,
         expected_amount=capability.verified_amount,
         expected_sku_id=capability.sku_id,
         required_rail_type="NATIVE_PG",
     )
-
-    if verified_fields["sku_id"] == "TEST-PENNY-1500" and verified_fields["verified_amount"] != 1500:
+    if fields["sku_id"] == "TEST-PENNY-1500" and fields["verified_amount"] != 1500:
         raise SettlementProvenanceError(
             "TEST-PENNY-1500 requires exact verified_amount of 1500 IDR.",
-            error_code="PROVENANCE_AMOUNT_MISMATCH",
-            http_status=422,
+            error_code="PROVENANCE_AMOUNT_MISMATCH", http_status=422,
         )
 
-    raw_payload_dict = dict(raw_webhook_payload)
-    structured_payload_dict = dict(raw_webhook_payload)
-    structured_payload_dict["_provenance"] = provenance_envelope
+    raw_dict = dict(raw_webhook_payload)
+    raw_dict.pop("_boontrack_duitku_s2s", None)
+    structured_dict = dict(raw_dict)
+    structured_dict["_provenance"] = envelope
     try:
-        payload_json = json.dumps(structured_payload_dict, sort_keys=True, separators=(",", ":"))
-        raw_payload_json = json.dumps(raw_payload_dict, sort_keys=True, separators=(",", ":"))
+        payload_json = json.dumps(structured_dict, sort_keys=True, separators=(",", ":"))
+        raw_json = json.dumps(raw_dict, sort_keys=True, separators=(",", ":"))
     except Exception as exc:
         raise SettlementProvenanceError(
             f"Webhook payload is not JSON-serializable: {exc}",
-            error_code="PROVENANCE_INVALID_PAYLOAD",
-            http_status=400,
+            error_code="PROVENANCE_INVALID_PAYLOAD", http_status=400,
         ) from exc
-
     if db_conn_factory is None:
         raise SettlementProvenanceError(
             "Database connection factory is required for settlement persistence.",
-            error_code="DATABASE_UNAVAILABLE",
-            http_status=503,
+            error_code="DATABASE_UNAVAILABLE", http_status=503,
         )
 
     conn: Any = None
@@ -2188,45 +2167,74 @@ def commit_verified_settlement_transaction(
             raise RuntimeError("db_conn_factory returned None")
         if hasattr(conn, "autocommit"):
             conn.autocommit = False
-    except SettlementProvenanceError:
-        raise
     except Exception as exc:
         raise SettlementProvenanceError(
             f"Database unavailable when opening settlement transaction: {exc}",
-            error_code="DATABASE_UNAVAILABLE",
-            http_status=503,
+            error_code="DATABASE_UNAVAILABLE", http_status=503,
         ) from exc
-    provider = verified_fields["provider"]
-    event_id = verified_fields["event_id"]
-    provider_event_id = verified_fields["provider_event_id"]
-    order_id = verified_fields["order_id"]
-    canonical_tenant_id = verified_fields["canonical_tenant_id"]
-    verified_amount = verified_fields["verified_amount"]
-    sku_id = verified_fields["sku_id"]
-    now_utc = datetime.now(timezone.utc)
 
+    provider = fields["provider"]
+    event_id = fields["event_id"]
+    provider_event_id = fields["provider_event_id"]
+    order_id = fields["order_id"]
+    tenant_id = fields["canonical_tenant_id"]
+    amount = fields["verified_amount"]
+    sku_id = fields["sku_id"]
+    now_utc = datetime.now(timezone.utc)
     is_mock_conn = (
         conn.__class__.__name__ in ("_Step1TransactionalMockDB", "_Step1MockConnection")
         or "Mock" in conn.__class__.__name__
         or (hasattr(conn, "db") and "Mock" in conn.db.__class__.__name__)
     )
 
+    def _json_obj(value: Any) -> Dict[str, Any]:
+        try:
+            parsed = json.loads(value) if isinstance(value, str) else value
+            return dict(parsed) if isinstance(parsed, Mapping) else {}
+        except Exception:
+            return {}
+
+    def _same_event(row_provider: Any, row_event: Any, row_provider_event: Any,
+                    row_order: Any, row_tenant: Any, row_amount: Any) -> bool:
+        parsed_amount = int(Decimal(str(row_amount))) if row_amount is not None else amount
+        return (
+            str(row_provider or "").strip().upper() == provider
+            and str(row_event or "").strip() == event_id
+            and (not str(row_provider_event or "").strip() or str(row_provider_event).strip() == provider_event_id)
+            and (not str(row_order or "").strip() or str(row_order).strip() == order_id)
+            and (not str(row_tenant or "").strip() or str(row_tenant).strip() == tenant_id)
+            and parsed_amount == amount
+        )
+
+    def _result(status_value: str) -> Dict[str, Any]:
+        if status_value in ("QUARANTINED", "QUARANTINED_LATE_SETTLEMENT"):
+            return {
+                "status": "QUARANTINED_LATE_SETTLEMENT", "http_status": 200, "idempotent": True,
+                "message": "Late settlement quarantined successfully for manual review",
+                "order_id": order_id, "canonical_tenant_id": tenant_id,
+                "provider": provider, "event_id": event_id, "provider_event_id": provider_event_id,
+                "verified_amount": amount, "fulfillment_triggered": False, "capi_triggered": False,
+            }
+        return {
+            "status": "ALREADY_PROCESSED", "http_status": 200, "idempotent": True,
+            "order_id": order_id, "canonical_tenant_id": tenant_id,
+            "provider": provider, "event_id": event_id, "provider_event_id": provider_event_id,
+            "verified_amount": amount, "fulfillment_triggered": False, "capi_triggered": False,
+        }
+
     try:
         cur = conn.cursor()
 
-        # Step A: Row-level lock & canonical tenant join on orders
+        # Step A: Production orders exposes gross_amount/product_id, not amount/sku_id.
         cur.execute(
             """
-            SELECT
-                o.id,
-                o.tenant_id,
-                t.id::text AS canonical_tenant_id,
-                COALESCE(o.gross_amount, o.amount, 0) AS gross_amount,
-                COALESCE(NULLIF(TRIM(o.sku_id), ''), NULLIF(TRIM(o.product_id), ''), '') AS sku_id,
-                COALESCE(UPPER(TRIM(o.status)), '') AS status,
-                COALESCE(UPPER(TRIM(o.payment_status)), '') AS payment_status
-            FROM orders o
-            INNER JOIN tenants t ON o.tenant_id = t.id
+            SELECT o.id, o.tenant_id, t.id::text AS canonical_tenant_id,
+                   COALESCE(o.gross_amount, 0) AS gross_amount,
+                   COALESCE(NULLIF(TRIM(o.product_id), ''), '') AS sku_id,
+                   COALESCE(UPPER(TRIM(o.status)), '') AS status,
+                   COALESCE(UPPER(TRIM(o.payment_status)), '') AS payment_status
+            FROM public.orders o
+            INNER JOIN public.tenants t ON o.tenant_id = t.id
             WHERE o.id = %s
             FOR UPDATE OF o;
             """,
@@ -2234,441 +2242,323 @@ def commit_verified_settlement_transaction(
         )
         order_row = cur.fetchone()
 
-        # Step B: Composite idempotency & conflict detection on (provider, event_id) and (provider, provider_event_id)
+        # Serialize global event_id and the provider-scoped provider_event_id identity.
+        for lock_key in sorted((
+            f"payment-event-id:{event_id}",
+            f"payment-event-provider-ref:{provider}:{provider_event_id}",
+        )):
+            cur.execute("SELECT pg_advisory_xact_lock(hashtext(%s));", (lock_key,))
+
         cur.execute(
             """
-            SELECT event_id, provider_event_id, order_id, tenant_id, amount, status, payload, s2s_verification_status
-            FROM payment_events
-            WHERE provider = %s
-              AND (event_id = %s OR provider_event_id = %s)
+            SELECT provider, event_id, provider_event_id, order_id, tenant_id,
+                   amount, status, payload, raw_payload
+            FROM public.payment_events
+            WHERE event_id = %s OR (provider = %s AND provider_event_id = %s)
             FOR UPDATE;
             """,
-            (provider, event_id, provider_event_id),
+            (event_id, provider, provider_event_id),
         )
-        existing_events = cur.fetchall() or []
-        existing_is_processing = False
+        existing = cur.fetchall() or []
+        existing_processing = False
+        for row in existing:
+            r_provider = _extract_row_field(row, 0, "provider")
+            r_event = _extract_row_field(row, 1, "event_id")
+            r_provider_event = _extract_row_field(row, 2, "provider_event_id")
+            r_order = _extract_row_field(row, 3, "order_id")
+            r_tenant = _extract_row_field(row, 4, "tenant_id")
+            r_amount = _extract_row_field(row, 5, "amount")
+            r_status = str(_extract_row_field(row, 6, "status") or "").strip().upper()
+            payload_obj = _json_obj(_extract_row_field(row, 7, "payload"))
+            raw_obj = _json_obj(_extract_row_field(row, 8, "raw_payload"))
+            s2s_meta = _json_obj(raw_obj.get("_boontrack_duitku_s2s"))
 
-        for ev_row in existing_events:
-            ev_id = str(_extract_row_field(ev_row, 0, "event_id") or "").strip()
-            ev_prov_id = str(_extract_row_field(ev_row, 1, "provider_event_id") or "").strip()
-            ev_order_id = str(_extract_row_field(ev_row, 2, "order_id") or "").strip()
-            ev_tenant_id = str(_extract_row_field(ev_row, 3, "tenant_id") or "").strip()
-            ev_amt_raw = _extract_row_field(ev_row, 4, "amount")
-            ev_status = str(_extract_row_field(ev_row, 5, "status") or "").strip().upper()
-            ev_payload_raw = _extract_row_field(ev_row, 6, "payload")
-            ev_s2s_status = str(_extract_row_field(ev_row, 7, "s2s_verification_status") or "").strip().upper()
-            ev_amt = int(Decimal(str(ev_amt_raw))) if ev_amt_raw is not None else verified_amount
-            ev_prov_acct = ""
-            ev_sku = ""
-            try:
-                ev_payload_obj = json.loads(ev_payload_raw) if isinstance(ev_payload_raw, str) else ev_payload_raw
-                if isinstance(ev_payload_obj, Mapping):
-                    prov_fields = (ev_payload_obj.get("_provenance") or {}).get("fields") or {}
-                    if isinstance(prov_fields, Mapping):
-                        ev_prov_acct = str(prov_fields.get("provider_account_id") or "").strip()
-                        ev_sku = str(prov_fields.get("sku_id") or "").strip()
-            except Exception:
-                pass
-
-            if (
-                ev_id != event_id
-                or (ev_prov_id and ev_prov_id != provider_event_id)
-                or (ev_order_id and ev_order_id != order_id)
-                or (ev_tenant_id and ev_tenant_id != canonical_tenant_id)
-                or ev_amt != verified_amount
-                or (ev_prov_acct and ev_prov_acct != verified_fields["provider_account_id"])
-                or (ev_sku and ev_sku != sku_id)
-            ):
+            if not _same_event(r_provider, r_event, r_provider_event, r_order, r_tenant, r_amount):
                 _safe_rollback_conn(conn)
                 raise SettlementProvenanceError(
-                    "Conflicting payment event replay detected on composite key (provider, event_id) / (provider, provider_event_id).",
-                    error_code="CONFLICTING_PAYMENT_EVENT_REPLAY",
-                    http_status=409,
+                    "Conflicting payment event replay detected against Production UNIQUE(event_id) and provider_event_id identity.",
+                    error_code="CONFLICTING_PAYMENT_EVENT_REPLAY", http_status=409,
                 )
-
-            if ev_status == "PROCESSED":
-                _safe_rollback_conn(conn)
-                return {
-                    "status": "ALREADY_PROCESSED",
-                    "http_status": 200,
-                    "idempotent": True,
-                    "order_id": order_id,
-                    "canonical_tenant_id": canonical_tenant_id,
-                    "provider": provider,
-                    "event_id": event_id,
-                    "provider_event_id": provider_event_id,
-                    "verified_amount": verified_amount,
-                    "fulfillment_triggered": False,
-                    "capi_triggered": False,
-                }
-            if ev_status == "QUARANTINED_LATE_SETTLEMENT":
-                _safe_rollback_conn(conn)
-                return {
-                    "status": "QUARANTINED_LATE_SETTLEMENT",
-                    "http_status": 200,
-                    "idempotent": True,
-                    "message": "Late settlement quarantined successfully for manual review",
-                    "order_id": order_id,
-                    "canonical_tenant_id": canonical_tenant_id,
-                    "provider": provider,
-                    "event_id": event_id,
-                    "provider_event_id": provider_event_id,
-                    "verified_amount": verified_amount,
-                    "fulfillment_triggered": False,
-                    "capi_triggered": False,
-                }
-            if ev_status == "PROCESSING":
-                if provider == "DUITKU" and ev_s2s_status != "S2S_VERIFIED":
+            prov_fields = (payload_obj.get("_provenance") or {}).get("fields") or {}
+            if isinstance(prov_fields, Mapping):
+                old_account = str(prov_fields.get("provider_account_id") or "").strip()
+                old_sku = str(prov_fields.get("sku_id") or "").strip()
+                if (old_account and old_account != fields["provider_account_id"]) or (old_sku and old_sku != sku_id):
                     _safe_rollback_conn(conn)
                     raise SettlementProvenanceError(
-                        f"Duitku S2S verification status '{ev_s2s_status}' is not S2S_VERIFIED.",
-                        error_code="DUITKU_S2S_VERIFICATION_FAILED",
-                        http_status=503,
+                        "Conflicting provider account or SKU detected on replayed payment event.",
+                        error_code="CONFLICTING_PAYMENT_EVENT_REPLAY", http_status=409,
                     )
-                existing_is_processing = True
+            if r_status == "PROCESSED":
+                _safe_rollback_conn(conn)
+                return _result("PROCESSED")
+            if r_status in ("QUARANTINED", "QUARANTINED_LATE_SETTLEMENT"):
+                _safe_rollback_conn(conn)
+                return _result("QUARANTINED")
+            if r_status == "PROCESSING":
+                if provider == "DUITKU" and str(s2s_meta.get("status") or "").upper() != "S2S_VERIFIED":
+                    _safe_rollback_conn(conn)
+                    raise SettlementProvenanceError(
+                        f"Duitku S2S state '{s2s_meta.get('status') or ''}' is not verified.",
+                        error_code="DUITKU_S2S_VERIFICATION_FAILED", http_status=503,
+                    )
+                existing_processing = True
 
         if order_row is None:
             _safe_rollback_conn(conn)
             raise SettlementProvenanceError(
                 f"Order '{order_id}' not found or not bound to a valid canonical tenant.",
-                error_code="ORDER_NOT_FOUND",
-                http_status=404,
+                error_code="ORDER_NOT_FOUND", http_status=404,
             )
-        db_ord_id = str(_extract_row_field(order_row, 0, "id") or "").strip()
-        db_tenant_id = str(_extract_row_field(order_row, 1, "tenant_id") or "").strip()
-        db_canonical_tenant = str(_extract_row_field(order_row, 2, "canonical_tenant_id") or "").strip()
-        db_gross_raw = _extract_row_field(order_row, 3, "gross_amount")
-        db_sku = str(_extract_row_field(order_row, 4, "sku_id") or "").strip()
+        db_order = str(_extract_row_field(order_row, 0, "id") or "").strip()
+        db_tenant = str(_extract_row_field(order_row, 1, "tenant_id") or "").strip()
+        canonical = str(_extract_row_field(order_row, 2, "canonical_tenant_id") or "").strip()
+        db_amount_raw = _extract_row_field(order_row, 3, "gross_amount")
+        db_product = str(_extract_row_field(order_row, 4, "sku_id") or "").strip()
         db_status = str(_extract_row_field(order_row, 5, "status") or "").strip().upper()
-        db_pay_status = str(_extract_row_field(order_row, 6, "payment_status") or "").strip().upper()
-        db_gross_amt = int(Decimal(str(db_gross_raw))) if db_gross_raw is not None else 0
+        db_payment_status = str(_extract_row_field(order_row, 6, "payment_status") or "").strip().upper()
+        db_amount = int(Decimal(str(db_amount_raw))) if db_amount_raw is not None else 0
 
-        if not hmac.compare_digest(db_ord_id, order_id):
+        if db_order != order_id:
             _safe_rollback_conn(conn)
-            raise SettlementProvenanceError(
-                f"Order ID mismatch in DB lock ('{db_ord_id}' vs '{order_id}').",
-                error_code="PROVENANCE_ORDER_MISMATCH",
-                http_status=422,
-            )
-        if not hmac.compare_digest(db_canonical_tenant, canonical_tenant_id) or not hmac.compare_digest(
-            db_tenant_id, canonical_tenant_id
-        ):
+            raise SettlementProvenanceError("Order ID mismatch in DB lock.", error_code="PROVENANCE_ORDER_MISMATCH", http_status=422)
+        if canonical != tenant_id or db_tenant != tenant_id:
             _safe_rollback_conn(conn)
-            raise SettlementProvenanceError(
-                f"Order tenant mismatch ('{db_tenant_id}' vs '{canonical_tenant_id}').",
-                error_code="ORDER_TENANT_MISMATCH",
-                http_status=403,
-            )
-        if db_gross_amt != verified_amount:
+            raise SettlementProvenanceError("Order canonical tenant mismatch.", error_code="ORDER_TENANT_MISMATCH", http_status=403)
+        if db_amount != amount:
             _safe_rollback_conn(conn)
-            raise SettlementProvenanceError(
-                f"Order gross_amount ({db_gross_amt}) does not match verified_amount ({verified_amount}).",
-                error_code="PROVENANCE_AMOUNT_MISMATCH",
-                http_status=422,
-            )
-        if db_sku and not hmac.compare_digest(db_sku, sku_id):
+            raise SettlementProvenanceError("Order gross_amount does not match verified_amount.", error_code="PROVENANCE_AMOUNT_MISMATCH", http_status=422)
+        if db_product and db_product != sku_id:
             _safe_rollback_conn(conn)
-            raise SettlementProvenanceError(
-                f"Order sku_id ('{db_sku}') does not match provenance sku_id ('{sku_id}').",
-                error_code="PROVENANCE_SKU_MISMATCH",
-                http_status=422,
-            )
+            raise SettlementProvenanceError("Order product_id does not match provenance sku_id.", error_code="PROVENANCE_SKU_MISMATCH", http_status=422)
 
-        # CTO Decision #4: Late settlement on EXPIRED / CANCELLED / FAILED orders -> quarantine
         late_states = ("EXPIRED", "CANCELLED", "CANCELED", "FAILED")
-        if db_status in late_states or db_pay_status in late_states:
-            if existing_is_processing:
+        if db_status in late_states or db_payment_status in late_states:
+            if existing_processing:
                 cur.execute(
                     """
-                    UPDATE payment_events
+                    UPDATE public.payment_events
                     SET event_type = 'PAYMENT_SETTLED_LATE',
                         payload = %s::jsonb,
-                        raw_payload = %s::jsonb,
-                        status = 'QUARANTINED_LATE_SETTLEMENT',
-                        processed_at = %s,
-                        updated_at = %s
-                    WHERE provider = %s AND event_id = %s AND status = 'PROCESSING';
+                        raw_payload = COALESCE(raw_payload, '{}'::jsonb) || %s::jsonb,
+                        status = 'QUARANTINED',
+                        processed_at = %s, updated_at = %s
+                    WHERE provider = %s AND event_id = %s AND status = 'PROCESSING'
+                    RETURNING event_id;
                     """,
-                    (payload_json, raw_payload_json, now_utc, now_utc, provider, event_id),
+                    (payload_json, raw_json, now_utc, now_utc, provider, event_id),
                 )
+                if cur.fetchone() is None:
+                    raise SettlementProvenanceError("Could not quarantine processing payment event.", error_code="CONFLICTING_PAYMENT_EVENT_REPLAY", http_status=409)
             else:
                 cur.execute(
                     """
-                    INSERT INTO payment_events (
+                    INSERT INTO public.payment_events (
                         provider, event_id, reference_id, event_type, payload, status,
-                        record_classification, processed_at, created_at, updated_at,
-                        order_id, provider_event_id, amount, raw_payload, tenant_id
-                    ) VALUES (
-                        %s, %s, %s, 'PAYMENT_SETTLED_LATE', %s::jsonb, 'QUARANTINED_LATE_SETTLEMENT',
-                        'STAGE3_SETTLEMENT', %s, %s, %s,
-                        %s, %s, %s, %s::jsonb, %s
-                    )
-                    ON CONFLICT (provider, event_id) DO NOTHING;
+                        processed_at, created_at, updated_at, order_id, provider_event_id,
+                        amount, raw_payload, tenant_id
+                    ) VALUES (%s, %s, %s, 'PAYMENT_SETTLED_LATE', %s::jsonb, 'QUARANTINED',
+                              %s, %s, %s, %s, %s, %s, %s::jsonb, %s::uuid)
+                    ON CONFLICT (event_id) DO NOTHING RETURNING event_id;
                     """,
-                    (
-                        provider,
-                        event_id,
-                        order_id,
-                        payload_json,
-                        now_utc,
-                        now_utc,
-                        now_utc,
-                        order_id,
-                        provider_event_id,
-                        verified_amount,
-                        raw_payload_json,
-                        canonical_tenant_id,
-                    ),
+                    (provider, event_id, order_id, payload_json, now_utc, now_utc, now_utc,
+                     order_id, provider_event_id, amount, raw_json, tenant_id),
                 )
-            # Step B.2: Mandatory late settlement outbox event (zero direct orders mutation, zero runtime DDL, zero swallowed savepoints)
-            if not is_mock_conn:
-                late_outbox_key = f"{provider}:{event_id}:late"
-                outbox_payload = {
-                    "canonical_tenant_id": canonical_tenant_id,
-                    "order_id": order_id,
-                    "provider": provider,
-                    "provider_event_id": provider_event_id,
-                    "verified_amount": verified_amount,
-                    "payload": json.loads(raw_payload_json) if isinstance(raw_payload_json, str) else raw_payload_json,
-                    "provenance_envelope": provenance_envelope,
-                }
-                prov_sig = None
-                if isinstance(provenance_envelope, dict):
-                    prov_sig = str(provenance_envelope.get("signature") or "")[:255] or None
+                if cur.fetchone() is None:
+                    cur.execute(
+                        "SELECT provider, event_id, provider_event_id, order_id, tenant_id, amount, status FROM public.payment_events WHERE event_id = %s FOR UPDATE;",
+                        (event_id,),
+                    )
+                    replay = cur.fetchone()
+                    if replay is None or not _same_event(*[_extract_row_field(replay, i, k) for i, k in enumerate(
+                        ("provider", "event_id", "provider_event_id", "order_id", "tenant_id", "amount")
+                    )]):
+                        _safe_rollback_conn(conn)
+                        raise SettlementProvenanceError("Conflicting global payment event replay.", error_code="CONFLICTING_PAYMENT_EVENT_REPLAY", http_status=409)
+                    if str(_extract_row_field(replay, 6, "status") or "").upper() in ("QUARANTINED", "QUARANTINED_LATE_SETTLEMENT"):
+                        _safe_rollback_conn(conn)
+                        return _result("QUARANTINED")
+                    raise SettlementProvenanceError("Payment event insert collided with an active writer.", error_code="CONFLICTING_PAYMENT_EVENT_REPLAY", http_status=409)
 
+            if not is_mock_conn:
+                digest = hashlib.sha256(f"{provider}:{event_id}:late".encode("utf-8")).hexdigest()
+                late_event_key = f"late:{digest}"
+                late_event_id = f"late_{digest}"
+                outbox_payload = {
+                    "canonical_tenant_id": tenant_id, "order_id": order_id,
+                    "provider": provider, "provider_event_id": provider_event_id,
+                    "verified_amount": amount, "payload": raw_dict,
+                    "provenance_envelope": envelope,
+                }
                 cur.execute(
                     """
                     INSERT INTO public.payment_outbox_events (
                         event_id, aggregate_id, event_type, canonical_tenant_id, order_id,
                         provider, provider_event_id, idempotency_key, payload, provenance_envelope,
                         signature, delivery_status, status, created_at, updated_at
-                    ) VALUES (
-                        %s, %s, 'PAYMENT_LATE_QUARANTINED', %s, %s,
-                        %s, %s, %s, %s::jsonb, %s::jsonb,
-                        %s, 'PENDING', 'PENDING', %s, %s
-                    )
+                    ) VALUES (%s, %s, 'PAYMENT_LATE_QUARANTINED', %s, %s, %s, %s, %s,
+                              %s::jsonb, %s::jsonb, %s, 'PENDING', 'PENDING', %s, %s)
                     ON CONFLICT (idempotency_key) DO NOTHING;
                     """,
-                    (
-                        late_outbox_key,
-                        order_id,
-                        canonical_tenant_id,
-                        order_id,
-                        provider,
-                        provider_event_id,
-                        late_outbox_key,
-                        json.dumps(outbox_payload),
-                        json.dumps(provenance_envelope) if provenance_envelope else None,
-                        prov_sig,
-                        now_utc,
-                        now_utc,
-                    ),
+                    (late_event_id, order_id, tenant_id, order_id, provider, provider_event_id,
+                     late_event_key, json.dumps(outbox_payload), json.dumps(envelope),
+                     str(envelope.get("signature") or "")[:255] or None, now_utc, now_utc),
                 )
-
             conn.commit()
             return {
-                "status": "QUARANTINED_LATE_SETTLEMENT",
-                "http_status": 200,
-                "idempotent": False,
+                "status": "QUARANTINED_LATE_SETTLEMENT", "http_status": 200, "idempotent": False,
                 "message": "Late settlement quarantined successfully for manual review",
-                "order_id": order_id,
-                "canonical_tenant_id": canonical_tenant_id,
-                "provider": provider,
-                "event_id": event_id,
-                "provider_event_id": provider_event_id,
-                "verified_amount": verified_amount,
-                "provenance": provenance_envelope,
-                "fulfillment_triggered": False,
-                "capi_triggered": False,
-            }
-        if db_status in ("PAID", "SETTLED", "COMPLETED") or db_pay_status in ("PAID", "SETTLED", "COMPLETED"):
-            _safe_rollback_conn(conn)
-            return {
-                "status": "ALREADY_PROCESSED",
-                "http_status": 200,
-                "idempotent": True,
-                "order_id": order_id,
-                "canonical_tenant_id": canonical_tenant_id,
-                "provider": provider,
-                "event_id": event_id,
-                "provider_event_id": provider_event_id,
-                "verified_amount": verified_amount,
-                "fulfillment_triggered": False,
-                "capi_triggered": False,
+                "order_id": order_id, "canonical_tenant_id": tenant_id,
+                "provider": provider, "event_id": event_id, "provider_event_id": provider_event_id,
+                "verified_amount": amount, "provenance": envelope,
+                "fulfillment_triggered": False, "capi_triggered": False,
             }
 
-        # Step C: Append-only payment_events persistence with composite uniqueness
-        if existing_is_processing:
+        if db_status in ("PAID", "SETTLED", "COMPLETED") or db_payment_status in ("PAID", "SETTLED", "COMPLETED"):
+            _safe_rollback_conn(conn)
+            return _result("PROCESSED")
+
+        # Step C: schema-parity event persistence. event_id is globally unique in Production.
+        if existing_processing:
             cur.execute(
                 """
-                UPDATE payment_events
+                UPDATE public.payment_events
                 SET event_type = 'PAYMENT_SETTLED',
                     payload = %s::jsonb,
-                    raw_payload = %s::jsonb,
-                    status = 'PROCESSED',
-                    processed_at = %s,
-                    updated_at = %s
+                    raw_payload = COALESCE(raw_payload, '{}'::jsonb) || %s::jsonb,
+                    status = 'PROCESSED', processed_at = %s, updated_at = %s
                 WHERE provider = %s AND event_id = %s AND status = 'PROCESSING'
                 RETURNING event_id;
                 """,
-                (payload_json, raw_payload_json, now_utc, now_utc, provider, event_id),
+                (payload_json, raw_json, now_utc, now_utc, provider, event_id),
             )
         else:
             cur.execute(
                 """
-                INSERT INTO payment_events (
+                INSERT INTO public.payment_events (
                     provider, event_id, reference_id, event_type, payload, status,
-                    record_classification, processed_at, created_at, updated_at,
-                    order_id, provider_event_id, amount, raw_payload, tenant_id
-                ) VALUES (
-                    %s, %s, %s, 'PAYMENT_SETTLED', %s::jsonb, 'PROCESSED',
-                    'STAGE3_SETTLEMENT', %s, %s, %s,
-                    %s, %s, %s, %s::jsonb, %s
-                )
-                ON CONFLICT (provider, event_id) DO NOTHING
-                RETURNING event_id;
+                    processed_at, created_at, updated_at, order_id, provider_event_id,
+                    amount, raw_payload, tenant_id
+                ) VALUES (%s, %s, %s, 'PAYMENT_SETTLED', %s::jsonb, 'PROCESSED',
+                          %s, %s, %s, %s, %s, %s, %s::jsonb, %s::uuid)
+                ON CONFLICT (event_id) DO NOTHING RETURNING event_id;
                 """,
-                (
-                    provider,
-                    event_id,
-                    order_id,
-                    payload_json,
-                    now_utc,
-                    now_utc,
-                    now_utc,
-                    order_id,
-                    provider_event_id,
-                    verified_amount,
-                    raw_payload_json,
-                    canonical_tenant_id,
-                ),
+                (provider, event_id, order_id, payload_json, now_utc, now_utc, now_utc,
+                 order_id, provider_event_id, amount, raw_json, tenant_id),
             )
-        inserted_ev = cur.fetchone()
-        if inserted_ev is None:
+        inserted = cur.fetchone()
+        if inserted is None:
+            cur.execute(
+                "SELECT provider, event_id, provider_event_id, order_id, tenant_id, amount, status FROM public.payment_events WHERE event_id = %s FOR UPDATE;",
+                (event_id,),
+            )
+            replay = cur.fetchone()
+            if replay is None or not _same_event(*[_extract_row_field(replay, i, k) for i, k in enumerate(
+                ("provider", "event_id", "provider_event_id", "order_id", "tenant_id", "amount")
+            )]):
+                _safe_rollback_conn(conn)
+                raise SettlementProvenanceError("Conflicting payment event replay on global event_id.", error_code="CONFLICTING_PAYMENT_EVENT_REPLAY", http_status=409)
+            replay_status = str(_extract_row_field(replay, 6, "status") or "").upper()
             _safe_rollback_conn(conn)
-            return {
-                "status": "ALREADY_PROCESSED",
-                "http_status": 200,
-                "idempotent": True,
-                "order_id": order_id,
-                "canonical_tenant_id": canonical_tenant_id,
-                "provider": provider,
-                "event_id": event_id,
-                "provider_event_id": provider_event_id,
-                "verified_amount": verified_amount,
-                "fulfillment_triggered": False,
-                "capi_triggered": False,
-            }
-        # Step D: Single-Writer Architecture — Atomic mandatory payment_outbox_events projection (zero direct orders mutation)
-        if not is_mock_conn:
-            settled_outbox_key = f"{provider}:{event_id}:settled"
-            outbox_payload = {
-                "canonical_tenant_id": canonical_tenant_id,
-                "order_id": order_id,
-                "provider": provider,
-                "provider_event_id": provider_event_id,
-                "verified_amount": verified_amount,
-                "payload": json.loads(raw_payload_json) if isinstance(raw_payload_json, str) else raw_payload_json,
-                "provenance_envelope": provenance_envelope,
-            }
-            prov_sig = None
-            if isinstance(provenance_envelope, dict):
-                prov_sig = str(provenance_envelope.get("signature") or "")[:255] or None
+            return _result("QUARANTINED" if replay_status.startswith("QUARANTINED") else "PROCESSED")
 
+        # Step D: Founder-approved direct atomic paid projection. Inbox route/dispatcher
+        # remains disabled; the outbox record below is retained for audit and downstream use.
+        if not is_mock_conn:
+            cur.execute(
+                """
+                UPDATE public.orders
+                SET status = 'PAID', order_status = 'PAID', payment_status = 'PAID',
+                    paid_at = COALESCE(paid_at, NOW()), updated_at = NOW()
+                WHERE id = %s AND tenant_id = %s::uuid;
+                """,
+                (order_id, tenant_id),
+            )
+            if cur.rowcount != 1:
+                raise RuntimeError(f"Atomic paid orders update affected {cur.rowcount} rows (expected exactly one).")
+
+            # status, initiation_state, and updated_at are confirmed Production columns.
+            # Missing intent row is an intentional no-op; an existing PAID row remains PAID.
+            cur.execute(
+                """
+                UPDATE public.payment_intents
+                SET status = 'PAID', initiation_state = 'PAID', updated_at = NOW()
+                WHERE order_id = %s AND tenant_id = %s;
+                """,
+                (order_id, tenant_id),
+            )
+
+            digest = hashlib.sha256(f"{provider}:{event_id}:settled".encode("utf-8")).hexdigest()
+            settled_key = f"settled:{digest}"
+            settled_event_id = f"settled_{digest}"
+            outbox_payload = {
+                "canonical_tenant_id": tenant_id, "order_id": order_id,
+                "provider": provider, "provider_event_id": provider_event_id,
+                "verified_amount": amount, "payload": raw_dict,
+                "provenance_envelope": envelope,
+                "atomic_projection": {
+                    "orders": {"status": "PAID", "order_status": "PAID", "payment_status": "PAID"},
+                    "payment_intents": {"status": "PAID", "initiation_state": "PAID"},
+                },
+            }
             cur.execute(
                 """
                 INSERT INTO public.payment_outbox_events (
                     event_id, aggregate_id, event_type, canonical_tenant_id, order_id,
                     provider, provider_event_id, idempotency_key, payload, provenance_envelope,
                     signature, delivery_status, status, created_at, updated_at
-                ) VALUES (
-                    %s, %s, 'PAYMENT_SETTLED', %s, %s,
-                    %s, %s, %s, %s::jsonb, %s::jsonb,
-                    %s, 'PENDING', 'PENDING', %s, %s
-                )
+                ) VALUES (%s, %s, 'PAYMENT_SETTLED', %s, %s, %s, %s, %s,
+                          %s::jsonb, %s::jsonb, %s, 'PENDING', 'PENDING', %s, %s)
                 ON CONFLICT (idempotency_key) DO NOTHING;
                 """,
-                (
-                    settled_outbox_key,
-                    order_id,
-                    canonical_tenant_id,
-                    order_id,
-                    provider,
-                    provider_event_id,
-                    settled_outbox_key,
-                    json.dumps(outbox_payload),
-                    json.dumps(provenance_envelope) if provenance_envelope else None,
-                    prov_sig,
-                    now_utc,
-                    now_utc,
-                ),
+                (settled_event_id, order_id, tenant_id, order_id, provider, provider_event_id,
+                 settled_key, json.dumps(outbox_payload), json.dumps(envelope),
+                 str(envelope.get("signature") or "")[:255] or None, now_utc, now_utc),
             )
 
-        # Step E: Financial ledger accounting (fee_amount=NULL, net_amount=NULL, PENDING_RECONCILIATION)
-        ledger_meta_json = json.dumps(
+        # Step E: Production financial_ledger has no transaction_status/reconciliation_status
+        # columns. Reconciliation state lives in metadata; fee/net are non-NULL numerics.
+        ledger_metadata = json.dumps(
             {
-                "credential_profile_id": verified_fields["credential_profile_id"],
-                "prov_key_id": verified_fields["prov_key_id"],
-                "provider_account_id": verified_fields["provider_account_id"],
+                "credential_profile_id": fields["credential_profile_id"],
+                "prov_key_id": fields["prov_key_id"],
+                "provider_account_id": fields["provider_account_id"],
                 "provider_event_id": provider_event_id,
-                "rail_type": verified_fields["rail_type"],
+                "rail_type": fields["rail_type"],
                 "sku_id": sku_id,
-                "verification_method": verified_fields["verification_method"],
-                "verified_at_utc": verified_fields["verified_at_utc"],
+                "verification_method": fields["verification_method"],
+                "verified_at_utc": fields["verified_at_utc"],
+                "reconciliation_status": "PENDING_RECONCILIATION",
+                "fee_net_classification": "PROVISIONAL_ZERO_FEE_ESTIMATE",
+                "provider_fee_confirmed": False,
             },
-            sort_keys=True,
-            separators=(",", ":"),
+            sort_keys=True, separators=(",", ":"),
         )
         cur.execute(
             """
-            INSERT INTO financial_ledger (
+            INSERT INTO public.financial_ledger (
                 order_id, tenant_id, provider, event_id, gross_amount, fee_amount, net_amount,
-                currency, transaction_type, status, transaction_status, reconciliation_status, metadata, created_at
+                currency, transaction_type, status, metadata, created_at
             )
-            SELECT
-                %s, %s, %s, %s, %s, NULL, NULL,
-                'IDR', 'PAYMENT_CREDIT', 'SETTLED', 'SETTLED', 'PENDING_RECONCILIATION', %s::jsonb, %s
+            SELECT %s, %s, %s, %s, %s, 0, %s, 'IDR', 'PAYMENT_CREDIT', 'SETTLED', %s::jsonb, %s
             WHERE NOT EXISTS (
-                SELECT 1 FROM financial_ledger
+                SELECT 1 FROM public.financial_ledger
                 WHERE order_id = %s AND transaction_type = 'PAYMENT_CREDIT'
             );
             """,
-            (
-                order_id,
-                canonical_tenant_id,
-                provider,
-                event_id,
-                verified_amount,
-                ledger_meta_json,
-                now_utc,
-                order_id,
-            ),
+            (order_id, tenant_id, provider, event_id, amount, amount, ledger_metadata, now_utc, order_id),
         )
 
-        # Step F: Atomic commit
         conn.commit()
         return {
-            "status": "PERSISTED",
-            "http_status": 200,
-            "idempotent": False,
-            "order_id": order_id,
-            "canonical_tenant_id": canonical_tenant_id,
-            "provider": provider,
-            "event_id": event_id,
-            "provider_event_id": provider_event_id,
-            "verified_amount": verified_amount,
-            "currency": verified_fields["currency"],
-            "sku_id": sku_id,
-            "order_status": "PAID",
-            "payment_status": "PAID",
-            "fulfillment_status": "PENDING_STAGE4_VERIFICATION",
-            "ledger_transaction_status": "SETTLED",
+            "status": "PERSISTED", "http_status": 200, "idempotent": False,
+            "order_id": order_id, "canonical_tenant_id": tenant_id,
+            "provider": provider, "event_id": event_id, "provider_event_id": provider_event_id,
+            "verified_amount": amount, "currency": fields["currency"], "sku_id": sku_id,
+            "order_status": "PAID", "payment_status": "PAID",
             "ledger_reconciliation_status": "PENDING_RECONCILIATION",
-            "ledger_fee_amount": None,
-            "ledger_net_amount": None,
-            "provenance": provenance_envelope,
-            "fulfillment_triggered": False,
-            "capi_triggered": False,
+            "ledger_fee_amount": 0, "ledger_net_amount": amount,
+            "provenance": envelope, "fulfillment_triggered": False, "capi_triggered": False,
         }
     except SettlementProvenanceError:
         _safe_rollback_conn(conn)
@@ -2677,8 +2567,7 @@ def commit_verified_settlement_transaction(
         _safe_rollback_conn(conn)
         raise SettlementProvenanceError(
             f"Database transaction failed during settlement persistence and was rolled back: {exc}",
-            error_code="DATABASE_UNAVAILABLE",
-            http_status=503,
+            error_code="DATABASE_UNAVAILABLE", http_status=503,
         ) from exc
     finally:
         _safe_close_conn(conn, callable(db_conn_factory))

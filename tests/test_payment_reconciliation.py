@@ -253,10 +253,10 @@ class TestPaymentWebhookCallbackHandler(unittest.TestCase):
             cur.execute(
                 """
                 INSERT INTO public.orders (
-                    id, tenant_id, tenant_slug, sku_id, product_id, product_title,
-                    gross_amount, amount, customer_name, customer_phone, customer_email,
+                    id, tenant_id, tenant_slug, product_id, product_title,
+                    gross_amount, customer_name, customer_phone, customer_email,
                     status, payment_status, order_status, metadata, created_at, updated_at
-                ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, 'PENDING', 'PENDING', 'PENDING', %s, %s, %s)
+                ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, 'PENDING', 'PENDING', 'PENDING', %s, %s, %s)
                 ON CONFLICT (id) DO UPDATE SET status = EXCLUDED.status, gross_amount = EXCLUDED.gross_amount, metadata = EXCLUDED.metadata;
                 """,
                 (
@@ -264,9 +264,7 @@ class TestPaymentWebhookCallbackHandler(unittest.TestCase):
                     tenant_uuid,
                     tenant_slug,
                     "SKU-RECON-01",
-                    "SKU-RECON-01",
                     "Recon Test Product",
-                    amount,
                     amount,
                     "Customer Recon",
                     "628123456789",

@@ -127,22 +127,79 @@ def init_test_schema():
     END;
     $$;
 
-    -- Pre-declare tenants table so helper functions can compile
+    -- Production parity: tenant_tier_enum + complete public.tenants column contract.
+    DO $tenant_tier$ BEGIN
+      CREATE TYPE public.tenant_tier_enum AS ENUM (
+        'FREE','STARTER','PRO_SCALE','ENTERPRISE','CHECKOUT_LITE',
+        'ADS_PERFORMANCE','SOLO','TEAM_SCALE','FREE_FOREVER'
+      );
+    EXCEPTION WHEN duplicate_object THEN NULL;
+    END $tenant_tier$;
+    CREATE SCHEMA IF NOT EXISTS auth;
+    CREATE TABLE IF NOT EXISTS auth.users (id UUID PRIMARY KEY);
+    CREATE TABLE IF NOT EXISTS public.contacts (id UUID PRIMARY KEY);
+    ALTER TABLE public.contacts ENABLE ROW LEVEL SECURITY;
+    ALTER TABLE public.contacts NO FORCE ROW LEVEL SECURITY;
+    CREATE TABLE IF NOT EXISTS public.reseller_attributions (id UUID PRIMARY KEY);
+    ALTER TABLE public.reseller_attributions ENABLE ROW LEVEL SECURITY;
+    ALTER TABLE public.reseller_attributions NO FORCE ROW LEVEL SECURITY;
+    CREATE TABLE IF NOT EXISTS public.store_resellers (id UUID PRIMARY KEY);
+    ALTER TABLE public.store_resellers ENABLE ROW LEVEL SECURITY;
+    ALTER TABLE public.store_resellers NO FORCE ROW LEVEL SECURITY;
+
+    -- Pre-declare tenants table so helper functions can compile; Production column parity.
     CREATE TABLE IF NOT EXISTS public.tenants (
       id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
-      name VARCHAR NOT NULL,
-      slug VARCHAR UNIQUE NOT NULL,
-      tier VARCHAR DEFAULT 'STARTER',
-      status VARCHAR DEFAULT 'ACTIVE',
-      is_active BOOLEAN DEFAULT TRUE,
-      region_config JSONB DEFAULT '{}'::jsonb,
+      name VARCHAR(128) NOT NULL,
+      slug VARCHAR(64) NOT NULL UNIQUE,
+      tier public.tenant_tier_enum NOT NULL DEFAULT 'STARTER',
+      is_active BOOLEAN NOT NULL DEFAULT TRUE,
+      created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+      access_username TEXT,
+      access_password TEXT,
+      status TEXT DEFAULT 'active',
+      subscription_ends_at TIMESTAMPTZ,
+      max_monthly_messages INTEGER DEFAULT 1000,
+      start_date DATE DEFAULT CURRENT_DATE,
+      due_date DATE DEFAULT (CURRENT_DATE + INTERVAL '30 days'),
+      monthly_fee NUMERIC DEFAULT 0,
+      enable_whatsapp BOOLEAN DEFAULT TRUE,
+      enable_telegram BOOLEAN DEFAULT TRUE,
+      enable_webchat BOOLEAN DEFAULT TRUE,
+      category TEXT DEFAULT 'external',
+      country_code VARCHAR(2) NOT NULL DEFAULT 'ID',
+      currency VARCHAR(3) NOT NULL DEFAULT 'IDR',
+      timezone VARCHAR(50) NOT NULL DEFAULT 'Asia/Jakarta',
+      region_config JSONB NOT NULL DEFAULT '{"language":"id","tax_enabled":false}'::jsonb,
       metadata JSONB DEFAULT '{}'::jsonb,
-      created_at TIMESTAMPTZ DEFAULT NOW(),
-      updated_at TIMESTAMPTZ DEFAULT NOW()
+      template_code VARCHAR(64) DEFAULT 'DEFAULT',
+      business_type VARCHAR(64) DEFAULT 'PHYSICAL',
+      tenant_kind VARCHAR(64) DEFAULT 'SAAS_SHOP',
+      trial_ends_at TIMESTAMPTZ,
+      subscription_tier TEXT,
+      subscription_status TEXT,
+      telegram_chat_id TEXT,
+      grant_type TEXT,
+      reseller_tos_accepted_at TIMESTAMPTZ,
+      reseller_enabled BOOLEAN DEFAULT FALSE,
+      bot_paused BOOLEAN DEFAULT FALSE,
+      is_bot_active BOOLEAN DEFAULT TRUE,
+      updated_at TIMESTAMPTZ DEFAULT NOW(),
+      waba_phone_number_id TEXT,
+      phone TEXT,
+      whatsapp_number TEXT,
+      subscription_expires_at TIMESTAMPTZ,
+      CONSTRAINT check_tenant_slug_not_reserved CHECK (
+        lower(slug) <> ALL (ARRAY['app','shop','studio','creator','about','privacy-policy',
+        'data-deletion','onboarding','api','admin','auth','login','logout','dashboard',
+        'desk','docs','foundry','ref','boontrack'])
+      ),
+      CONSTRAINT chk_tenants_grant_type CHECK (
+        grant_type IS NULL OR grant_type = ANY (ARRAY[
+          'PILOT','BRAND_AMBASSADOR','DESIGN_PARTNER','PARTNERSHIP','INTERNAL_DOGFOOD'
+        ])
+      )
     );
-    ALTER TABLE public.tenants ADD COLUMN IF NOT EXISTS tier VARCHAR DEFAULT 'STARTER';
-    ALTER TABLE public.tenants ADD COLUMN IF NOT EXISTS status VARCHAR DEFAULT 'ACTIVE';
-    ALTER TABLE public.tenants ADD COLUMN IF NOT EXISTS region_config JSONB DEFAULT '{}'::jsonb;
 
     CREATE OR REPLACE FUNCTION public.current_app_tenant_uuid()
     RETURNS uuid
@@ -340,28 +397,28 @@ def init_test_schema():
 
     -- Table: orders (Production parity: canonical tenant_id UUID; keep tenant_slug for slug-scoped RLS)
     CREATE TABLE IF NOT EXISTS public.orders (
-      id VARCHAR PRIMARY KEY,
-      tenant_id UUID NOT NULL,
-      tenant_slug VARCHAR NOT NULL,
-      sku_id VARCHAR(255),
-      product_id VARCHAR,
-      product_title VARCHAR,
-      customer_name VARCHAR,
-      customer_phone VARCHAR,
-      customer_email VARCHAR,
-      status VARCHAR NOT NULL,
-      payment_status VARCHAR(32) DEFAULT 'PENDING',
-      order_status VARCHAR(32) DEFAULT 'PENDING',
-      fulfillment_status VARCHAR(64) NOT NULL DEFAULT 'UNFULFILLED',
-      gross_amount NUMERIC,
-      amount NUMERIC(14, 2),
-      paid_at TIMESTAMPTZ,
-      affiliate_code VARCHAR(64),
-      manager_id VARCHAR(128),
-      metadata JSONB NOT NULL DEFAULT '{}'::jsonb,
-      fulfillment_metadata JSONB NOT NULL DEFAULT '{}'::jsonb,
-      created_at TIMESTAMPTZ DEFAULT NOW(),
-      updated_at TIMESTAMPTZ DEFAULT NOW()
+      id TEXT PRIMARY KEY NOT NULL,
+      tenant_slug TEXT NOT NULL, product_id TEXT NOT NULL, product_title TEXT NOT NULL,
+      gross_amount NUMERIC NOT NULL, customer_name TEXT NOT NULL, customer_phone TEXT NOT NULL,
+      customer_email TEXT, affiliate_code TEXT, manager_id TEXT,
+      utm_source TEXT, utm_medium TEXT, utm_campaign TEXT, utm_content TEXT, utm_term TEXT,
+      fbclid TEXT, ttclid TEXT, status TEXT DEFAULT 'PENDING_PAYMENT',
+      created_at TIMESTAMPTZ DEFAULT NOW(), updated_at TIMESTAMPTZ DEFAULT NOW(),
+      correlation_id TEXT, paid_at TIMESTAMPTZ, tenant_id UUID,
+      order_status VARCHAR(32) DEFAULT 'PENDING', mutation_id VARCHAR(128), trace_id VARCHAR(64),
+      payment_status VARCHAR(32) DEFAULT 'PENDING', qr_code_url TEXT, email_sent BOOLEAN DEFAULT FALSE,
+      email_sent_at TIMESTAMPTZ, briefing_url TEXT, customer_briefing JSONB, payment_proof_url TEXT,
+      metadata JSONB DEFAULT '{}'::jsonb, download_url TEXT, fulfillment_metadata JSONB DEFAULT '{}'::jsonb,
+      order_number TEXT, reseller_attribution_id UUID REFERENCES public.reseller_attributions(id) ON DELETE SET NULL,
+      reseller_id UUID REFERENCES public.store_resellers(id) ON DELETE SET NULL, reseller_code TEXT,
+      quantity INTEGER DEFAULT 1, contact_id UUID REFERENCES public.contacts(id), notified_at TIMESTAMPTZ,
+      is_archived BOOLEAN NOT NULL DEFAULT FALSE, reseller_user_id UUID REFERENCES auth.users(id) ON DELETE SET NULL,
+      reseller_code_snapshot VARCHAR(50), reseller_commission_amount NUMERIC DEFAULT 0,
+      attribution_type VARCHAR(20), verification_state TEXT, idempotency_key VARCHAR(255),
+      payment_intent_id UUID, last_settlement_event_id VARCHAR(128),
+      CONSTRAINT orders_attribution_type_check CHECK (
+        attribution_type IS NULL OR attribution_type IN ('DIRECT_CLICK','ATTRIBUTION_LOCK','NONE')
+      )
     );
     ALTER TABLE public.orders ADD COLUMN IF NOT EXISTS affiliate_code VARCHAR(64);
     ALTER TABLE public.orders ADD COLUMN IF NOT EXISTS manager_id VARCHAR(128);
@@ -379,36 +436,17 @@ def init_test_schema():
         OR tenant_slug = NULLIF(current_setting('app.current_tenant_id', true), '')
       );
 
-    -- Table: payment_events (Aligned with Migration 033: tenant_id VARCHAR(100) + DuitkuS2SVerifier columns)
+    -- Table: payment_events (Production parity: global UNIQUE(event_id), UUID tenant_id, JSONB S2S metadata only)
     CREATE TABLE IF NOT EXISTS public.payment_events (
       id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
-      provider VARCHAR(64) NOT NULL,
-      event_id VARCHAR(128) UNIQUE NOT NULL,
-      provider_event_id VARCHAR(128),
-      reference_id VARCHAR(128),
-      order_id VARCHAR(128),
-      tenant_id VARCHAR(100) NOT NULL,
-      event_type VARCHAR(64) NOT NULL,
-      amount NUMERIC(14, 2),
-      payload JSONB NOT NULL DEFAULT '{}'::jsonb,
-      raw_payload JSONB NOT NULL DEFAULT '{}'::jsonb,
-      status VARCHAR(64) NOT NULL DEFAULT 'PROCESSING',
-      record_classification VARCHAR(64) NOT NULL DEFAULT 'STAGE3_SETTLEMENT',
-      processed_at TIMESTAMPTZ,
-      s2s_verification_status VARCHAR(64),
-      s2s_claimed_at TIMESTAMPTZ,
-      s2s_lease_expires_at TIMESTAMPTZ,
-      s2s_claimed_by VARCHAR(128),
-      s2s_attempt_count INT NOT NULL DEFAULT 0,
-      s2s_last_error TEXT,
-      s2s_verified_at TIMESTAMPTZ,
-      s2s_status_code VARCHAR(32),
-      s2s_reference VARCHAR(128),
-      s2s_response_payload JSONB,
-      created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
-      updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
-      CONSTRAINT uq_payment_events_provider_event_id UNIQUE (provider, event_id),
-      CONSTRAINT uq_payment_events_provider_provider_event_id UNIQUE (provider, provider_event_id)
+      provider VARCHAR(32) NOT NULL DEFAULT 'XENDIT', event_id VARCHAR(128) NOT NULL,
+      event_type VARCHAR(64), payload JSONB NOT NULL, status VARCHAR(20) NOT NULL DEFAULT 'PROCESSED',
+      processed_at TIMESTAMPTZ NOT NULL DEFAULT NOW(), reference_id VARCHAR(128),
+      created_at TIMESTAMPTZ DEFAULT CURRENT_TIMESTAMP, updated_at TIMESTAMPTZ DEFAULT CURRENT_TIMESTAMP,
+      tenant_id UUID REFERENCES public.tenants(id), idempotency_key VARCHAR(128),
+      order_id TEXT, provider_event_id TEXT, amount NUMERIC, raw_payload JSONB DEFAULT '{}'::jsonb,
+      CONSTRAINT uq_payment_events_event_id UNIQUE (event_id),
+      CONSTRAINT uq_payment_events_tenant_idempotency UNIQUE (tenant_id,idempotency_key)
     );
     ALTER TABLE public.payment_events ENABLE ROW LEVEL SECURITY;
     ALTER TABLE public.payment_events FORCE ROW LEVEL SECURITY;
@@ -416,46 +454,21 @@ def init_test_schema():
     CREATE POLICY tenant_isolation_payment_events ON public.payment_events
       FOR ALL TO authenticated
       USING (
-        tenant_id = current_setting('app.current_tenant_id', true)::text
+        tenant_id = public.current_app_tenant_uuid()
       )
       WITH CHECK (
-        tenant_id = current_setting('app.current_tenant_id', true)::text
+        tenant_id = public.current_app_tenant_uuid()
       );
 
-    -- Table: financial_ledger (Aligned with Migration 033: tenant_id VARCHAR(100) + nullable fee/net)
+    -- Table: financial_ledger (Production parity: NOT NULL fee/net, reconciliation state in JSONB metadata)
     CREATE TABLE IF NOT EXISTS public.financial_ledger (
-      id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
-      order_id VARCHAR(128) NOT NULL,
-      tenant_id VARCHAR(100) NOT NULL,
-      provider VARCHAR(64) NOT NULL,
-      event_id VARCHAR(128),
-      gross_amount NUMERIC(14, 2) NOT NULL DEFAULT 0,
-      fee_amount NUMERIC(14, 2),
-      net_amount NUMERIC(14, 2),
-      currency VARCHAR(16) NOT NULL DEFAULT 'IDR',
+      id UUID PRIMARY KEY DEFAULT gen_random_uuid(), order_id VARCHAR(128) NOT NULL,
+      tenant_id VARCHAR(64) NOT NULL, provider VARCHAR(64) NOT NULL, event_id VARCHAR(128),
+      gross_amount NUMERIC NOT NULL DEFAULT 0, fee_amount NUMERIC NOT NULL DEFAULT 0,
+      net_amount NUMERIC NOT NULL DEFAULT 0, currency VARCHAR(16) NOT NULL DEFAULT 'IDR',
       transaction_type VARCHAR(64) NOT NULL DEFAULT 'PAYMENT_CREDIT',
-      status VARCHAR(32) NOT NULL DEFAULT 'SETTLED',
-      transaction_status VARCHAR(32) NOT NULL DEFAULT 'SETTLED',
-      reconciliation_status VARCHAR(64) NOT NULL DEFAULT 'PENDING_RECONCILIATION',
-      metadata JSONB NOT NULL DEFAULT '{}'::jsonb,
-      created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
-      CONSTRAINT chk_financial_ledger_reconciliation_integrity CHECK (
-        (reconciliation_status = 'PENDING_RECONCILIATION' AND fee_amount IS NULL AND net_amount IS NULL)
-        OR (
-          reconciliation_status = 'RECONCILED'
-          AND fee_amount IS NOT NULL
-          AND net_amount IS NOT NULL
-          AND fee_amount >= 0
-          AND net_amount = gross_amount - fee_amount
-        )
-        OR (
-          reconciliation_status = 'HISTORICAL_UNVERIFIED_ZERO_FEE'
-          AND fee_amount IS NOT NULL
-          AND net_amount IS NOT NULL
-          AND fee_amount = 0
-          AND net_amount = gross_amount
-        )
-      )
+      status VARCHAR(32) NOT NULL DEFAULT 'SETTLED', metadata JSONB NOT NULL DEFAULT '{}'::jsonb,
+      created_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP
     );
     CREATE UNIQUE INDEX IF NOT EXISTS uq_financial_ledger_order_credit
       ON public.financial_ledger (order_id)
@@ -1056,28 +1069,17 @@ def init_test_schema():
 
     -- 3b. PAYMENT INTENTS & PAYMENT OUTBOX EVENTS TABLES (100% PARITY WITH MIGRATION 037)
     CREATE TABLE IF NOT EXISTS public.payment_intents (
-      id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
-      tenant_id VARCHAR(100) NOT NULL,
-      order_id VARCHAR(150) NOT NULL,
-      amount BIGINT NOT NULL,
-      unique_code INT NOT NULL DEFAULT 0,
-      total_amount BIGINT NOT NULL,
-      qr_string TEXT,
-      qr_image_url TEXT,
-      status VARCHAR(50) DEFAULT 'PENDING',
-      expires_at TIMESTAMPTZ,
-      idempotency_key VARCHAR(255),
-      request_fingerprint VARCHAR(128),
-      initiation_state VARCHAR(64) NOT NULL DEFAULT 'INITIATING',
-      created_at TIMESTAMPTZ DEFAULT CURRENT_TIMESTAMP,
-      updated_at TIMESTAMPTZ DEFAULT CURRENT_TIMESTAMP,
-      CONSTRAINT uq_payment_intent_tenant_order UNIQUE (tenant_id, order_id),
+      id UUID PRIMARY KEY DEFAULT gen_random_uuid(), tenant_id VARCHAR(100) NOT NULL,
+      order_id VARCHAR(150) NOT NULL, amount BIGINT NOT NULL, unique_code INTEGER DEFAULT 0,
+      total_amount BIGINT NOT NULL, qr_string TEXT, qr_image_url TEXT,
+      status VARCHAR(50) DEFAULT 'PENDING', expires_at TIMESTAMPTZ DEFAULT (NOW() + INTERVAL '1 day'),
+      created_at TIMESTAMPTZ DEFAULT NOW(), idempotency_key VARCHAR(255), request_fingerprint VARCHAR(128),
+      initiation_state VARCHAR(64) NOT NULL DEFAULT 'INITIATING', updated_at TIMESTAMPTZ DEFAULT CURRENT_TIMESTAMP,
+      CONSTRAINT uq_payment_intent_tenant_order UNIQUE (tenant_id,order_id),
       CONSTRAINT uq_payment_intents_idempotency_key UNIQUE (idempotency_key),
-      CONSTRAINT chk_payment_intents_initiation_state
-        CHECK (initiation_state IN (
-          'INITIATING', 'ACTIVE', 'PROVIDER_UNKNOWN', 'PAID',
-          'EXPIRED', 'CANCELLED', 'QUARANTINED_LATE_SETTLEMENT'
-        ))
+      CONSTRAINT chk_payment_intents_initiation_state CHECK (
+        initiation_state IN ('INITIATING','ACTIVE','PROVIDER_UNKNOWN','PAID','EXPIRED','CANCELLED','QUARANTINED_LATE_SETTLEMENT')
+      )
     );
     ALTER TABLE public.payment_intents ENABLE ROW LEVEL SECURITY;
     ALTER TABLE public.payment_intents FORCE ROW LEVEL SECURITY;
@@ -1107,35 +1109,19 @@ def init_test_schema():
       );
 
     CREATE TABLE IF NOT EXISTS public.payment_outbox_events (
-      id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
-      event_id VARCHAR(128) NOT NULL DEFAULT gen_random_uuid()::text,
-      aggregate_id VARCHAR(150),
-      event_type VARCHAR(64) NOT NULL,
-      payload JSONB NOT NULL DEFAULT '{}'::jsonb,
-      signature VARCHAR(255),
-      canonical_tenant_id VARCHAR(100),
-      order_id VARCHAR(150),
-      payment_intent_id UUID,
-      provider VARCHAR(64),
-      provider_event_id VARCHAR(150),
-      idempotency_key VARCHAR(255),
-      provenance_envelope JSONB DEFAULT '{}'::jsonb,
-      status VARCHAR(32) NOT NULL DEFAULT 'PENDING',
-      attempt_count INT NOT NULL DEFAULT 0,
-      next_attempt_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP,
-      locked_by VARCHAR(100),
-      locked_at TIMESTAMPTZ,
-      last_error TEXT,
-      delivery_status VARCHAR(32) NOT NULL DEFAULT 'PENDING',
-      retry_count INT NOT NULL DEFAULT 0,
-      next_retry_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP,
-      delivered_at TIMESTAMPTZ,
-      created_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP,
-      updated_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP,
+      id UUID PRIMARY KEY DEFAULT gen_random_uuid(), event_id VARCHAR(128) NOT NULL DEFAULT gen_random_uuid()::text,
+      aggregate_id VARCHAR(150) NOT NULL, event_type VARCHAR(64) NOT NULL,
+      payload JSONB NOT NULL DEFAULT '{}'::jsonb, signature VARCHAR(255), canonical_tenant_id VARCHAR(100),
+      order_id VARCHAR(150), payment_intent_id UUID, provider VARCHAR(64), provider_event_id VARCHAR(150),
+      idempotency_key VARCHAR(255), provenance_envelope JSONB DEFAULT '{}'::jsonb,
+      status VARCHAR(32) NOT NULL DEFAULT 'PENDING', attempt_count INTEGER NOT NULL DEFAULT 0,
+      next_attempt_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP, locked_by VARCHAR(100), locked_at TIMESTAMPTZ,
+      last_error TEXT, delivery_status VARCHAR(32) NOT NULL DEFAULT 'PENDING', retry_count INTEGER NOT NULL DEFAULT 0,
+      next_retry_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP, delivered_at TIMESTAMPTZ,
+      created_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP, updated_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP,
       CONSTRAINT uq_payment_outbox_events_event_id UNIQUE (event_id),
       CONSTRAINT uq_payment_outbox_events_idempotency_key UNIQUE (idempotency_key),
-      CONSTRAINT chk_payment_outbox_delivery_status
-        CHECK (delivery_status IN ('PENDING', 'DELIVERED', 'FAILED', 'DEAD_LETTER'))
+      CONSTRAINT chk_payment_outbox_delivery_status CHECK (delivery_status IN ('PENDING','DELIVERED','FAILED','DEAD_LETTER'))
     );
     ALTER TABLE public.payment_outbox_events
       ALTER COLUMN event_id SET DEFAULT gen_random_uuid()::text;
@@ -1217,83 +1203,65 @@ def init_test_schema():
     SELECT * FROM public.conversation_sessions;
 
     CREATE TABLE IF NOT EXISTS public.saas_billing_invoices (
-      id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
-      invoice_id VARCHAR(150) UNIQUE,
-      tenant_id VARCHAR(100) NOT NULL,
-      tenant_slug VARCHAR(150),
-      idempotency_key VARCHAR(255),
-      request_fingerprint VARCHAR(128),
-      external_id VARCHAR(150),
-      xendit_external_id VARCHAR(150),
-      xendit_invoice_id VARCHAR(150),
-      invoice_url TEXT,
-      qr_string TEXT,
-      target_type VARCHAR(64),
-      target_code VARCHAR(100),
-      purchase_type VARCHAR(64),
-      target_sku VARCHAR(100),
-      duration_months INT,
-      gross_amount BIGINT NOT NULL DEFAULT 0,
-      ssot_amount_idr BIGINT,
-      proration_credit_idr BIGINT,
-      unique_code INT DEFAULT 0,
-      invoice_amount BIGINT,
-      payable_amount_idr BIGINT,
-      currency VARCHAR(16) DEFAULT 'IDR',
-      status VARCHAR(64) NOT NULL DEFAULT 'PENDING_PROVIDER',
-      payment_rail VARCHAR(64) DEFAULT 'XENDIT',
-      referral_code VARCHAR(100),
-      affiliate_id VARCHAR(100),
-      attribution_locked BOOLEAN DEFAULT FALSE,
-      attribution_source VARCHAR(100),
-      attribution_validation_status VARCHAR(100),
-      attribution_reason TEXT,
-      commission_eligible BOOLEAN DEFAULT FALSE,
-      eligibility_reason TEXT,
-      metadata JSONB DEFAULT '{}'::jsonb,
-      created_at TIMESTAMPTZ DEFAULT CURRENT_TIMESTAMP,
-      updated_at TIMESTAMPTZ DEFAULT CURRENT_TIMESTAMP,
-      CONSTRAINT uq_saas_billing_invoices_tenant_idempotency UNIQUE (tenant_id, idempotency_key)
+      id UUID PRIMARY KEY DEFAULT gen_random_uuid(), invoice_id TEXT NOT NULL UNIQUE DEFAULT gen_random_uuid()::text,
+      xendit_invoice_id TEXT UNIQUE, xendit_external_id TEXT UNIQUE, invoice_url TEXT,
+      tenant_id UUID NOT NULL REFERENCES public.tenants(id) ON DELETE CASCADE, tenant_slug TEXT NOT NULL DEFAULT '',
+      purchase_type TEXT NOT NULL DEFAULT 'ADDON' CHECK (purchase_type IN ('TIER','ADDON')), target_sku TEXT NOT NULL DEFAULT 'TOPUP',
+      duration_months INTEGER NOT NULL DEFAULT 1 CHECK (duration_months IN (1,6,12)),
+      gross_amount BIGINT NOT NULL DEFAULT 0 CHECK (gross_amount >= 0),
+      ssot_amount_idr BIGINT NOT NULL DEFAULT 0 CHECK (ssot_amount_idr >= 0),
+      proration_credit_idr BIGINT NOT NULL DEFAULT 0 CHECK (proration_credit_idr >= 0),
+      unique_code INTEGER NOT NULL DEFAULT 0 CHECK (unique_code >= 0 AND unique_code <= 999),
+      invoice_amount BIGINT NOT NULL DEFAULT 0 CHECK (invoice_amount >= 0),
+      payable_amount_idr BIGINT NOT NULL DEFAULT 0 CHECK (payable_amount_idr >= 0),
+      paid_amount_idr BIGINT CHECK (paid_amount_idr >= 0), currency TEXT NOT NULL DEFAULT 'IDR',
+      status TEXT NOT NULL DEFAULT 'PENDING_PROVIDER'
+        CHECK (status IN ('PENDING_PROVIDER','PROVIDER_UNKNOWN','PENDING','PROVIDER_FAILED','SETTLED','EXPIRED','FAILED','VOID')),
+      idempotency_key TEXT, payment_rail TEXT NOT NULL DEFAULT 'XENDIT', qr_string TEXT, referral_code TEXT,
+      affiliate_id UUID REFERENCES public.affiliates(id) ON DELETE SET NULL,
+      attribution_locked BOOLEAN NOT NULL DEFAULT FALSE, attribution_source TEXT,
+      attribution_validation_status TEXT NOT NULL DEFAULT 'UNATTRIBUTED', attribution_reason TEXT,
+      commission_eligible BOOLEAN NOT NULL DEFAULT FALSE, eligibility_reason TEXT,
+      settlement_event_id TEXT UNIQUE, settled_at TIMESTAMPTZ,
+      metadata JSONB NOT NULL DEFAULT '{}'::jsonb, created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+      updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
     );
+    -- Cabang B (anti scope creep): app/routes/billing_routes.py:589-603 still inserts these 4
+    -- non-Production columns (and omits invoice_id/tenant_slug/purchase_type/target_sku/
+    -- ssot_amount_idr/payable_amount_idr, so their defaults above remain required by app/).
     ALTER TABLE public.saas_billing_invoices ADD COLUMN IF NOT EXISTS request_fingerprint VARCHAR(128);
     ALTER TABLE public.saas_billing_invoices ADD COLUMN IF NOT EXISTS external_id VARCHAR(150);
     ALTER TABLE public.saas_billing_invoices ADD COLUMN IF NOT EXISTS target_type VARCHAR(64);
     ALTER TABLE public.saas_billing_invoices ADD COLUMN IF NOT EXISTS target_code VARCHAR(100);
-    DO $$
-    BEGIN
-      IF NOT EXISTS (
-        SELECT 1 FROM pg_constraint
-        WHERE conname = 'uq_saas_billing_invoices_tenant_idempotency'
-          AND conrelid = 'public.saas_billing_invoices'::regclass
-      ) THEN
-        ALTER TABLE public.saas_billing_invoices
-          ADD CONSTRAINT uq_saas_billing_invoices_tenant_idempotency UNIQUE (tenant_id, idempotency_key);
-      END IF;
-    END $$;
+    -- Production parity: partial unique index (not a table UNIQUE constraint).
+    ALTER TABLE public.saas_billing_invoices DROP CONSTRAINT IF EXISTS uq_saas_billing_invoices_tenant_idempotency;
+    CREATE UNIQUE INDEX IF NOT EXISTS uq_saas_billing_invoices_tenant_idempotency
+      ON public.saas_billing_invoices (tenant_id, idempotency_key)
+      WHERE (idempotency_key IS NOT NULL);
     ALTER TABLE public.saas_billing_invoices ENABLE ROW LEVEL SECURITY;
     ALTER TABLE public.saas_billing_invoices FORCE ROW LEVEL SECURITY;
     DROP POLICY IF EXISTS tenant_isolation_saas_billing_invoices ON public.saas_billing_invoices;
     CREATE POLICY tenant_isolation_saas_billing_invoices ON public.saas_billing_invoices
       AS PERMISSIVE FOR ALL TO authenticated
       USING (
-        tenant_id = public.current_app_tenant_slug()
-        OR tenant_id = public.try_cast_uuid(current_setting('app.current_tenant_id', true))::text
+        tenant_id = public.current_app_tenant_uuid()
+        OR tenant_slug = public.current_app_tenant_slug()
       )
       WITH CHECK (
-        tenant_id = public.current_app_tenant_slug()
-        OR tenant_id = public.try_cast_uuid(current_setting('app.current_tenant_id', true))::text
+        tenant_id = public.current_app_tenant_uuid()
+        OR tenant_slug = public.current_app_tenant_slug()
       );
     DROP POLICY IF EXISTS service_role_all_saas_billing_invoices ON public.saas_billing_invoices;
     CREATE POLICY service_role_all_saas_billing_invoices ON public.saas_billing_invoices
       AS PERMISSIVE FOR ALL TO service_role
       USING (
-        tenant_id = public.current_app_tenant_slug()
-        OR tenant_id = public.try_cast_uuid(current_setting('app.current_tenant_id', true))::text
+        tenant_id = public.current_app_tenant_uuid()
+        OR tenant_slug = public.current_app_tenant_slug()
         OR NULLIF(current_setting('app.current_tenant_id', true), '') IS NULL
       )
       WITH CHECK (
-        tenant_id = public.current_app_tenant_slug()
-        OR tenant_id = public.try_cast_uuid(current_setting('app.current_tenant_id', true))::text
+        tenant_id = public.current_app_tenant_uuid()
+        OR tenant_slug = public.current_app_tenant_slug()
         OR NULLIF(current_setting('app.current_tenant_id', true), '') IS NULL
       );
 

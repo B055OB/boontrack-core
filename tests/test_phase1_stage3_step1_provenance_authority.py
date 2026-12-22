@@ -1,22 +1,24 @@
 """Phase 1 — Stage 3 / Step 1 Targeted Verification Suite:
-`app/core/security/provenance_authority.py`
+`app/core/security/provenance_authority.py` and the Xendit callback endpoint.
 
-Covers all 9 CTO Step 1 Test Boundary requirements using local mocks/stubs only
-(zero external network calls, zero live/sandbox PG calls, zero production/Supabase/R2 access):
+Covers unit boundaries plus loopback-only disposable PostgreSQL Production-parity tests
+(zero external network calls and zero Production/Supabase/R2 writes):
 1. Provider and verification method allowlist (`XENDIT`, `MIDTRANS`, `DUITKU` only).
 2. Midtrans `capture` / `fraud_status` guard (`capture` accepted ONLY if `fraud_status == "accept"`).
 3. Duitku HMAC-SHA256 valid/invalid and S2S `transactionStatus` single-call + pre-S2S idempotency.
 4. Capability minting (`VerifiedSettlementCapability`) and Ed25519 provenance verification.
 5. Atomic settlement persistence (`commit_verified_settlement_transaction`).
 6. Composite duplicate idempotency, conflicting replay (409), and late settlement quarantine (CTO Decision #4).
-7. Financial ledger (`fee_amount=NULL`, `net_amount=NULL`, `PENDING_RECONCILIATION`) & outbox (`PENDING_STAGE4_VERIFICATION`).
+7. Financial ledger with non-NULL fee/net and reconciliation metadata; durable audit outbox.
 8. Strictly zero fulfillment, entitlement, Telegram invite, WhatsApp delivery, Meta CAPI, and TikTok CAPI.
-9. Database failure at any step triggers full transaction rollback and fail-closed `DATABASE_UNAVAILABLE` (503).
+9. Database failure rolls back all settlement writes and fails closed with `DATABASE_UNAVAILABLE` (503).
+10. POST `/api/v1/payments/xendit/callback` (`event: qr.payment`) proves durable PAID state and idempotent replay on disposable PostgreSQL.
 """
 
 from __future__ import annotations
 
 import copy
+from datetime import datetime
 import hashlib
 import hmac
 import json
@@ -118,13 +120,10 @@ class _Step1TransactionalMockDB:
                 "id": oid,
                 "tenant_id": TENANT_A_UUID,
                 "gross_amount": 249000,
-                "amount": 249000,
-                "sku_id": "sku-ctwa-scale",
                 "product_id": "sku-ctwa-scale",
                 "status": "PENDING",
                 "payment_status": "PENDING",
                 "order_status": "PENDING",
-                "fulfillment_status": "UNFULFILLED",
                 "paid_at": None,
                 "updated_at": None,
             }
@@ -168,6 +167,8 @@ class _Step1TransactionalMockDB:
             self._snapshot = None
         self.rollback_count += 1
 class _Step1MockCursor:
+    """Small transactional test double for unit behavior; it does not simulate durable order writes."""
+
     def __init__(self, db: _Step1TransactionalMockDB) -> None:
         self.db = db
         self._rows: List[Any] = []
@@ -176,276 +177,218 @@ class _Step1MockCursor:
     def execute(self, sql: str, params: Tuple[Any, ...] = ()) -> None:
         self.db.executed_sql.append(sql)
         norm = " ".join(sql.split()).upper()
-        if "FROM ORDERS O INNER JOIN TENANTS T" in norm:
+        self._rows = []
+        self.rowcount = 0
+
+        if "PG_ADVISORY_XACT_LOCK" in norm:
+            self._rows = [(None,)]
+            self.rowcount = 1
+            return
+
+        if "FROM PUBLIC.ORDERS O INNER JOIN PUBLIC.TENANTS T" in norm:
             if self.db.fail_on_step == "select_order":
                 raise RuntimeError("Simulated PostgreSQL error on orders lock")
             oid = params[0]
             order = self.db.orders.get(oid)
             if order and order["tenant_id"] in self.db.tenants:
-                self._rows = [
-                    (
-                        order["id"],
-                        order["tenant_id"],
-                        order["tenant_id"],
-                        order["gross_amount"],
-                        order["sku_id"],
-                        order["status"],
-                        order["payment_status"],
-                    )
-                ]
-            else:
-                self._rows = []
+                self._rows = [(
+                    order["id"],
+                    order["tenant_id"],
+                    order["tenant_id"],
+                    order["gross_amount"],
+                    order["product_id"],
+                    order["status"],
+                    order["payment_status"],
+                )]
             self.rowcount = len(self._rows)
-        elif "FROM PAYMENT_EVENTS WHERE PROVIDER =" in norm:
+            return
+
+        if "FROM PUBLIC.PAYMENT_EVENTS" in norm and "WHERE EVENT_ID = %S" in norm:
             if self.db.fail_on_step == "select_payment_events":
                 raise RuntimeError("Simulated PostgreSQL error on payment_events select")
-            prov, ev_id, prov_ev_id = params[0], params[1], params[2]
-            matched = [
-                r
-                for r in self.db.payment_events
-                if r["provider"] == prov and (r["event_id"] == ev_id or r["provider_event_id"] == prov_ev_id)
-            ]
-            if "S2S_LEASE_EXPIRES_AT" in norm:
-                self._rows = [
-                    (
-                        r["event_id"],
-                        r["provider_event_id"],
-                        r["order_id"],
-                        r["tenant_id"],
-                        r["amount"],
-                        r["status"],
-                        r.get("s2s_verification_status"),
-                        r.get("s2s_lease_expires_at"),
-                        r.get("s2s_claimed_by"),
-                        r.get("s2s_attempt_count", 0),
-                    )
-                    for r in matched
-                ]
+            if len(params) == 2:
+                event_id, provider_event_id = params
+                provider = "DUITKU"
             else:
-                self._rows = [
-                    (
-                        r["event_id"],
-                        r["provider_event_id"],
-                        r["order_id"],
-                        r["tenant_id"],
-                        r["amount"],
-                        r["status"],
-                        r.get("payload", {}),
-                        r.get("s2s_verification_status"),
-                    )
-                    for r in matched
-                ]
+                event_id, provider, provider_event_id = params[:3]
+            matched = [
+                row for row in self.db.payment_events
+                if row["event_id"] == event_id
+                or (
+                    row["provider"] == provider
+                    and row.get("provider_event_id") == provider_event_id
+                )
+            ]
+            if "PAYLOAD, RAW_PAYLOAD" in norm:
+                self._rows = [(
+                    row["provider"], row["event_id"], row.get("provider_event_id"),
+                    row.get("order_id"), row.get("tenant_id"), row.get("amount"),
+                    row["status"], row.get("payload", {}), row.get("raw_payload", {}),
+                ) for row in matched]
+            else:
+                self._rows = [(
+                    row["provider"], row["event_id"], row.get("provider_event_id"),
+                    row.get("order_id"), row.get("tenant_id"), row.get("amount"),
+                    row["status"], row.get("raw_payload", {}),
+                ) for row in matched]
             self.rowcount = len(self._rows)
-        elif "INSERT INTO PAYMENT_EVENTS" in norm and "'S2S_IN_FLIGHT'" in norm:
+            return
+
+        if "INSERT INTO PUBLIC.PAYMENT_EVENTS" in norm and "'DUITKU'" in norm:
             if self.db.fail_on_step == "insert_payment_events":
-                raise RuntimeError("Simulated PostgreSQL error on payment_events S2S claim insert")
-            ev_id, prov_ev_id, ref_id, ord_id, t_id, amt, c_at, l_exp, w_id, cr_at, up_at = params
+                raise RuntimeError("Simulated PostgreSQL error on Duitku claim insert")
+            event_id, provider_event_id, reference_id, order_id, tenant_id, amount, created_at, updated_at, processed_at, meta_json = params
             if any(
-                r["provider"] == "DUITKU"
-                and (r["event_id"] == ev_id or (r["provider_event_id"] is not None and r["provider_event_id"] == prov_ev_id))
-                for r in self.db.payment_events
+                row["event_id"] == event_id
+                or (row["provider"] == "DUITKU" and row.get("provider_event_id") == provider_event_id)
+                for row in self.db.payment_events
             ):
-                self._rows = []
-                self.rowcount = 0
                 return
-            self.db.payment_events.append(
-                {
-                    "provider": "DUITKU",
-                    "event_id": ev_id,
-                    "provider_event_id": prov_ev_id,
-                    "reference_id": ref_id,
-                    "order_id": ord_id,
-                    "tenant_id": t_id,
-                    "event_type": "PAYMENT_PENDING",
-                    "amount": amt,
-                    "status": "PROCESSING",
-                    "record_classification": "STAGE3_SETTLEMENT",
-                    "payload": {},
-                    "raw_payload": {},
-                    "s2s_verification_status": "S2S_IN_FLIGHT",
-                    "s2s_claimed_at": c_at,
-                    "s2s_lease_expires_at": l_exp,
-                    "s2s_claimed_by": w_id,
-                    "s2s_attempt_count": 1,
-                    "s2s_last_error": None,
-                    "created_at": cr_at,
-                    "updated_at": up_at,
-                }
-            )
-            self._rows = [(ev_id, 1)]
+            self.db.payment_events.append({
+                "provider": "DUITKU",
+                "event_id": event_id,
+                "provider_event_id": provider_event_id,
+                "reference_id": reference_id,
+                "order_id": order_id,
+                "tenant_id": tenant_id,
+                "event_type": "PAYMENT_PENDING",
+                "amount": amount,
+                "payload": {},
+                "raw_payload": {"_boontrack_duitku_s2s": json.loads(meta_json)},
+                "status": "PROCESSING",
+                "processed_at": processed_at,
+                "created_at": created_at,
+                "updated_at": updated_at,
+            })
+            self._rows = [(event_id,)]
             self.rowcount = 1
-        elif "INSERT INTO PAYMENT_EVENTS" in norm:
+            return
+
+        if "UPDATE PUBLIC.PAYMENT_EVENTS" in norm and "JSONB_BUILD_OBJECT" in norm:
+            if self.db.fail_on_step == "update_payment_events":
+                raise RuntimeError("Simulated PostgreSQL error on payment_events JSONB update")
+            if len(params) == 3:
+                meta_json, updated_at, event_id = params
+                for row in self.db.payment_events:
+                    if row["provider"] == "DUITKU" and row["event_id"] == event_id and row["status"] == "PROCESSING":
+                        row.setdefault("raw_payload", {})["_boontrack_duitku_s2s"] = json.loads(meta_json)
+                        row["updated_at"] = updated_at
+                        self.rowcount = 1
+                        break
+            elif len(params) == 5:
+                meta_json, updated_at, event_id, worker_id, attempt = params
+                for row in self.db.payment_events:
+                    meta = row.get("raw_payload", {}).get("_boontrack_duitku_s2s", {})
+                    if (
+                        row["provider"] == "DUITKU" and row["event_id"] == event_id
+                        and row["status"] == "PROCESSING"
+                        and meta.get("worker_id") == worker_id
+                        and int(meta.get("attempt_count", 0)) == int(attempt)
+                    ):
+                        meta.update(json.loads(meta_json))
+                        row["updated_at"] = updated_at
+                        self.rowcount = 1
+                        break
+            elif len(params) == 6:
+                meta_json, updated_at, event_id, worker_id, attempt, lease_check = params
+                for row in self.db.payment_events:
+                    meta = row.get("raw_payload", {}).get("_boontrack_duitku_s2s", {})
+                    lease_raw = meta.get("lease_expires_at")
+                    lease_dt = datetime.fromisoformat(str(lease_raw).replace("Z", "+00:00")) if lease_raw else None
+                    if (
+                        row["provider"] == "DUITKU" and row["event_id"] == event_id
+                        and row["status"] == "PROCESSING"
+                        and meta.get("status") == "S2S_IN_FLIGHT"
+                        and meta.get("worker_id") == worker_id
+                        and int(meta.get("attempt_count", 0)) == int(attempt)
+                        and lease_dt is not None
+                        and lease_dt >= lease_check
+                    ):
+                        meta.update(json.loads(meta_json))
+                        row["updated_at"] = updated_at
+                        self._rows = [(event_id,)]
+                        self.rowcount = 1
+                        break
+            return
+
+        if "UPDATE PUBLIC.PAYMENT_EVENTS" in norm and "SET EVENT_TYPE = 'PAYMENT_SETTLED" in norm:
+            if self.db.fail_on_step == "update_payment_events":
+                raise RuntimeError("Simulated PostgreSQL error on payment_events settlement update")
+            payload_json, raw_json, processed_at, updated_at, provider, event_id = params
+            for row in self.db.payment_events:
+                if row["provider"] == provider and row["event_id"] == event_id and row["status"] == "PROCESSING":
+                    row["event_type"] = "PAYMENT_SETTLED_LATE" if "'PAYMENT_SETTLED_LATE'" in norm else "PAYMENT_SETTLED"
+                    row["payload"] = json.loads(payload_json)
+                    row.setdefault("raw_payload", {}).update(json.loads(raw_json))
+                    row["status"] = "QUARANTINED" if "'QUARANTINED'" in norm else "PROCESSED"
+                    row["processed_at"] = processed_at
+                    row["updated_at"] = updated_at
+                    self._rows = [(event_id,)]
+                    self.rowcount = 1
+                    break
+            return
+
+        if "INSERT INTO PUBLIC.PAYMENT_EVENTS" in norm:
             if self.db.fail_on_step == "insert_payment_events":
                 raise RuntimeError("Simulated PostgreSQL error on payment_events insert")
-            prov, ev_id, ref_id, payload_json, p_at, c_at, u_at, ord_id, prov_ev_id, amt, raw_json, t_id = params
-            ev_type = "PAYMENT_SETTLED_LATE" if "PAYMENT_SETTLED_LATE" in norm else "PAYMENT_SETTLED"
-            status = "QUARANTINED_LATE_SETTLEMENT" if "QUARANTINED_LATE_SETTLEMENT" in norm else "PROCESSED"
-            if any(r["provider"] == prov and r["event_id"] == ev_id for r in self.db.payment_events):
-                self._rows = []
-                self.rowcount = 0
+            provider, event_id, reference_id, payload_json, processed_at, created_at, updated_at, order_id, provider_event_id, amount, raw_json, tenant_id = params
+            is_late = "'PAYMENT_SETTLED_LATE'" in norm
+            status = "QUARANTINED" if is_late else "PROCESSED"
+            if any(row["event_id"] == event_id for row in self.db.payment_events):
                 return
-            if any(
-                r["provider"] == prov and r["provider_event_id"] is not None and r["provider_event_id"] == prov_ev_id
-                for r in self.db.payment_events
-            ):
-                raise RuntimeError("duplicate key value violates unique constraint uq_payment_events_provider_provider_event_id")
-            self.db.payment_events.append(
-                {
-                    "provider": prov,
-                    "event_id": ev_id,
-                    "reference_id": ref_id,
-                    "event_type": ev_type,
-                    "payload": json.loads(payload_json),
-                    "status": status,
-                    "record_classification": "STAGE3_SETTLEMENT",
-                    "processed_at": p_at,
-                    "created_at": c_at,
-                    "updated_at": u_at,
-                    "order_id": ord_id,
-                    "provider_event_id": prov_ev_id,
-                    "amount": amt,
-                    "raw_payload": json.loads(raw_json),
-                    "tenant_id": t_id,
-                }
-            )
-            self._rows = [(ev_id,)]
+            self.db.payment_events.append({
+                "provider": provider,
+                "event_id": event_id,
+                "reference_id": reference_id,
+                "event_type": "PAYMENT_SETTLED_LATE" if is_late else "PAYMENT_SETTLED",
+                "payload": json.loads(payload_json),
+                "status": status,
+                "processed_at": processed_at,
+                "created_at": created_at,
+                "updated_at": updated_at,
+                "order_id": order_id,
+                "provider_event_id": provider_event_id,
+                "amount": amount,
+                "raw_payload": json.loads(raw_json),
+                "tenant_id": tenant_id,
+            })
+            self._rows = [(event_id,)]
             self.rowcount = 1
-        elif "UPDATE PAYMENT_EVENTS" in norm and "SET S2S_VERIFICATION_STATUS = 'S2S_IN_FLIGHT'" in norm:
-            c_at, l_exp, w_id, up_at, ev_id = params
-            self._rows = []
-            self.rowcount = 0
-            for r in self.db.payment_events:
-                if r["provider"] == "DUITKU" and r["event_id"] == ev_id and r["status"] == "PROCESSING":
-                    r["s2s_verification_status"] = "S2S_IN_FLIGHT"
-                    r["s2s_claimed_at"] = c_at
-                    r["s2s_lease_expires_at"] = l_exp
-                    r["s2s_claimed_by"] = w_id
-                    r["s2s_attempt_count"] = int(r.get("s2s_attempt_count", 0)) + 1
-                    r["updated_at"] = up_at
-                    self._rows = [(r["s2s_attempt_count"],)]
-                    self.rowcount = 1
-                    break
-        elif "UPDATE PAYMENT_EVENTS" in norm and "SET S2S_VERIFICATION_STATUS = 'S2S_RETRYABLE_FAILURE'" in norm:
-            err_msg, up_at, ev_id, w_id, att = params
-            self._rows = []
-            self.rowcount = 0
-            for r in self.db.payment_events:
-                if (
-                    r["provider"] == "DUITKU"
-                    and r["event_id"] == ev_id
-                    and r["status"] == "PROCESSING"
-                    and r.get("s2s_claimed_by") == w_id
-                    and int(r.get("s2s_attempt_count", 0)) == int(att)
-                ):
-                    r["s2s_verification_status"] = "S2S_RETRYABLE_FAILURE"
-                    r["s2s_last_error"] = err_msg
-                    r["updated_at"] = up_at
-                    self.rowcount = 1
-                    break
-        elif "UPDATE PAYMENT_EVENTS" in norm and "SET S2S_VERIFICATION_STATUS = 'S2S_VERIFIED'" in norm:
-            v_at, s_code, s_ref, s_resp, up_at, ev_id, w_id, att, fin_at = params
-            self._rows = []
-            self.rowcount = 0
-            for r in self.db.payment_events:
-                l_exp = r.get("s2s_lease_expires_at")
-                if (
-                    r["provider"] == "DUITKU"
-                    and r["event_id"] == ev_id
-                    and r["status"] == "PROCESSING"
-                    and r.get("s2s_verification_status") == "S2S_IN_FLIGHT"
-                    and r.get("s2s_claimed_by") == w_id
-                    and int(r.get("s2s_attempt_count", 0)) == int(att)
-                    and l_exp is not None
-                    and l_exp >= fin_at
-                ):
-                    r["s2s_verification_status"] = "S2S_VERIFIED"
-                    r["s2s_last_error"] = None
-                    r["s2s_verified_at"] = v_at
-                    r["s2s_status_code"] = s_code
-                    r["s2s_reference"] = s_ref
-                    r["s2s_response_payload"] = json.loads(s_resp)
-                    r["updated_at"] = up_at
-                    self._rows = [(ev_id,)]
-                    self.rowcount = 1
-                    break
-        elif "UPDATE PAYMENT_EVENTS" in norm:
-            if self.db.fail_on_step == "update_payment_events":
-                raise RuntimeError("Simulated PostgreSQL error on payment_events update")
-            payload_json, raw_json, p_at, u_at, prov, ev_id = params
-            ev_type = "PAYMENT_SETTLED_LATE" if "PAYMENT_SETTLED_LATE" in norm else "PAYMENT_SETTLED"
-            status = "QUARANTINED_LATE_SETTLEMENT" if "QUARANTINED_LATE_SETTLEMENT" in norm else "PROCESSED"
-            self._rows = []
-            self.rowcount = 0
-            for r in self.db.payment_events:
-                if r["provider"] == prov and r["event_id"] == ev_id and r["status"] == "PROCESSING":
-                    r["event_type"] = ev_type
-                    r["payload"] = json.loads(payload_json)
-                    r["raw_payload"] = json.loads(raw_json)
-                    r["status"] = status
-                    r["processed_at"] = p_at
-                    r["updated_at"] = u_at
-                    if prov == "DUITKU":
-                        r["s2s_verification_status"] = "S2S_VERIFIED"
-                    self._rows = [(ev_id,)]
-                    self.rowcount = 1
-                    break
-        elif "UPDATE ORDERS SET STATUS = 'PAID'" in norm:
-            if self.db.fail_on_step == "update_orders":
-                raise RuntimeError("Simulated PostgreSQL error on orders update")
-            paid_at, updated_at, ord_id, t_id, amt = params
-            order = self.db.orders.get(ord_id)
-            if (
-                order
-                and order["tenant_id"] == t_id
-                and order["gross_amount"] == amt
-                and order["status"].upper() in ("PENDING", "WAITING_PAYMENT", "UNPAID", "")
-            ):
-                order["status"] = "PAID"
-                order["payment_status"] = "PAID"
-                order["order_status"] = "PAID"
-                order["fulfillment_status"] = "PENDING_STAGE4_VERIFICATION"
-                order["paid_at"] = order["paid_at"] or paid_at
-                order["updated_at"] = updated_at
-                self.rowcount = 1
-            else:
-                self.rowcount = 0
-        elif "INSERT INTO FINANCIAL_LEDGER" in norm:
+            return
+
+        if "INSERT INTO PUBLIC.FINANCIAL_LEDGER" in norm:
             if self.db.fail_on_step == "insert_financial_ledger":
                 raise RuntimeError("Simulated PostgreSQL error on financial_ledger insert")
-            ord_id, t_id, prov, ev_id, gross, meta_json, c_at, chk_ord_id = params
+            order_id, tenant_id, provider, event_id, gross, net, meta_json, created_at, check_order_id = params
             if not any(
-                l["order_id"] == chk_ord_id and l["transaction_type"] == "PAYMENT_CREDIT"
-                for l in self.db.financial_ledger
+                row["order_id"] == check_order_id and row["transaction_type"] == "PAYMENT_CREDIT"
+                for row in self.db.financial_ledger
             ):
-                self.db.financial_ledger.append(
-                    {
-                        "order_id": ord_id,
-                        "tenant_id": t_id,
-                        "provider": prov,
-                        "event_id": ev_id,
-                        "gross_amount": gross,
-                        "fee_amount": None,
-                        "net_amount": None,
-                        "currency": "IDR",
-                        "transaction_type": "PAYMENT_CREDIT",
-                        "status": "SETTLED",
-                        "transaction_status": "SETTLED",
-                        "reconciliation_status": "PENDING_RECONCILIATION",
-                        "metadata": json.loads(meta_json),
-                        "created_at": c_at,
-                    }
-                )
+                self.db.financial_ledger.append({
+                    "order_id": order_id,
+                    "tenant_id": tenant_id,
+                    "provider": provider,
+                    "event_id": event_id,
+                    "gross_amount": gross,
+                    "fee_amount": 0,
+                    "net_amount": net,
+                    "currency": "IDR",
+                    "transaction_type": "PAYMENT_CREDIT",
+                    "status": "SETTLED",
+                    "metadata": json.loads(meta_json),
+                    "created_at": created_at,
+                })
                 self.rowcount = 1
-            else:
-                self.rowcount = 0
-        else:
-            raise AssertionError(f"Unexpected SQL in _Step1MockCursor: {sql}")
+            return
+
+        raise AssertionError(f"Unexpected SQL in _Step1MockCursor: {sql}")
 
     def fetchone(self) -> Any:
         return self._rows[0] if self._rows else None
 
     def fetchall(self) -> List[Any]:
         return list(self._rows)
+
 def test_01_provider_and_verification_method_allowlist() -> None:
     """Test Boundary #1 & Finding A: Stage 3 Native PG policy is separated from global policy,
     Stage 3 permits strictly XENDIT, MIDTRANS, DUITKU; DOKU, STRIPE, MANUAL_BANK_MUTATION,
@@ -732,8 +675,9 @@ def test_03_duitku_hmac_sha256_and_s2s_single_call_pre_s2s_idempotency() -> None
     assert exc_stale.value.error_code == "DUITKU_S2S_STALE_WORKER_FENCED"
     assert exc_stale.value.http_status == 409
     assert len(s2s_calls) == 1
-    assert shared_db.payment_events[0]["s2s_attempt_count"] == 2
-    assert shared_db.payment_events[0]["s2s_claimed_by"] == "verifier-2"
+    s2s_meta = shared_db.payment_events[0]["raw_payload"]["_boontrack_duitku_s2s"]
+    assert s2s_meta["attempt_count"] == 2
+    assert s2s_meta["worker_id"] == "verifier-2"
 
     cap_2 = _call_duitku({}, worker_id="verifier-2")
     assert len(s2s_calls) == 1
@@ -856,8 +800,8 @@ def _mint_xendit_cap_for_order(
 
 def test_05_atomic_settlement_persistence_and_ledger_outbox_invariants() -> None:
     """Test Boundary #5 & #7 & #8: Atomic persistence of order update, payment_events,
-    financial_ledger (fee_amount=NULL, net_amount=NULL, PENDING_RECONCILIATION),
-    outbox (PENDING_STAGE4_VERIFICATION), and strictly zero fulfillment/CAPI.
+    financial_ledger (non-NULL fee/net, PENDING_RECONCILIATION metadata),
+    retained audit outbox, and strictly zero fulfillment/CAPI.
     """
     db = _Step1TransactionalMockDB()
     signer, verifier = _build_signer_and_verifier()
@@ -873,28 +817,28 @@ def test_05_atomic_settlement_persistence_and_ledger_outbox_invariants() -> None
     assert res["status"] == "PERSISTED"
     assert res["http_status"] == 200
     assert res["idempotent"] is False
-    assert res["fulfillment_status"] == "PENDING_STAGE4_VERIFICATION"
+    assert res["order_status"] == "PAID"
     assert res["ledger_reconciliation_status"] == "PENDING_RECONCILIATION"
-    assert res["ledger_fee_amount"] is None
-    assert res["ledger_net_amount"] is None
+    assert res["ledger_fee_amount"] == 0
+    assert res["ledger_net_amount"] == 249000
     assert res["fulfillment_triggered"] is False
     assert res["capi_triggered"] is False
 
     assert db.commit_count == 1
-    assert db.orders["ORD-S1-XEN-01"]["status"] == "PAID"
-    assert db.orders["ORD-S1-XEN-01"]["payment_status"] == "PAID"
-    assert db.orders["ORD-S1-XEN-01"]["fulfillment_status"] == "PENDING_STAGE4_VERIFICATION"
+    # Unit mocks do not claim to prove durable Production order projection.
+    assert db.orders["ORD-S1-XEN-01"]["status"] == "PENDING"
+    assert not any("UPDATE PUBLIC.ORDERS" in " ".join(sql.split()).upper() for sql in db.executed_sql)
     assert len(db.payment_events) == 1
     assert db.payment_events[0]["status"] == "PROCESSED"
-    assert db.payment_events[0]["record_classification"] == "STAGE3_SETTLEMENT"
+    assert db.payment_events[0]["tenant_id"] == TENANT_A_UUID
+    assert db.payment_events[0]["processed_at"] is not None
     assert "_provenance" in db.payment_events[0]["payload"]
     assert len(db.financial_ledger) == 1
     ledger = db.financial_ledger[0]
     assert ledger["gross_amount"] == 249000
-    assert ledger["fee_amount"] is None
-    assert ledger["net_amount"] is None
-    assert ledger["transaction_status"] == "SETTLED"
-    assert ledger["reconciliation_status"] == "PENDING_RECONCILIATION"
+    assert ledger["fee_amount"] == 0
+    assert ledger["net_amount"] == 249000
+    assert ledger["metadata"]["reconciliation_status"] == "PENDING_RECONCILIATION"
 
     # Unregistered ghost order -> 404 ORDER_NOT_FOUND with zero auto-insert
     ghost_cap, ghost_payload = _mint_xendit_cap_for_order("ORD-GHOST-404", "evt_ghost", "qrpy_ghost")
@@ -925,16 +869,16 @@ def test_05a_settlement_join_uses_uuid_equality_and_preserves_string_tenant_id()
 
     assert db.executed_sql, "Settlement transaction did not issue its orders lock query"
     orders_lock_sql = " ".join(db.executed_sql[0].split()).upper()
-    assert "INNER JOIN TENANTS T ON O.TENANT_ID = T.ID" in orders_lock_sql
-    assert "INNER JOIN TENANTS T ON O.TENANT_ID = T.ID::TEXT" not in orders_lock_sql
+    assert "INNER JOIN PUBLIC.TENANTS T ON O.TENANT_ID = T.ID" in orders_lock_sql
+    assert "INNER JOIN PUBLIC.TENANTS T ON O.TENANT_ID = T.ID::TEXT" not in orders_lock_sql
     assert "T.ID::TEXT AS CANONICAL_TENANT_ID" in orders_lock_sql
     assert isinstance(result["canonical_tenant_id"], str)
     assert result["canonical_tenant_id"] == TENANT_A_UUID
 
 
 def test_06_composite_idempotency_conflicting_replay_and_late_settlement_quarantine() -> None:
-    """Test Boundary #6: Duplicate idempotency on (provider, event_id) / (provider, provider_event_id),
-    cross-provider composite key isolation, conflicting replay (409), and CTO Decision #4
+    """Test Boundary #6: Duplicate idempotency on event_id / provider_event_id,
+    global cross-provider event_id conflict (409), and CTO Decision #4
     late settlement quarantine on EXPIRED / CANCELLED / FAILED orders.
     """
     db = _Step1TransactionalMockDB()
@@ -951,7 +895,7 @@ def test_06_composite_idempotency_conflicting_replay_and_late_settlement_quarant
     assert len(db.payment_events) == 1
     assert len(db.financial_ledger) == 1
 
-    # 2. Same event_id on a DIFFERENT provider (MIDTRANS) succeeds (composite uniqueness)
+    # 2. Same global event_id on a DIFFERENT provider conflicts (Production UNIQUE(event_id)).
     mid_sig = hashlib.sha512(f"ORD-S1-MID-01200249000.00{MIDTRANS_SERVER_KEY}".encode("utf-8")).hexdigest().lower()
     mid_payload = {
         "order_id": "ORD-S1-MID-01",
@@ -977,9 +921,11 @@ def test_06_composite_idempotency_conflicting_replay_and_late_settlement_quarant
         authoritative_sku_id="sku-ctwa-scale",
         verified_at_utc="2026-11-06T00:00:00Z",
     )
-    res_mid = commit_verified_settlement_transaction(mid_cap, signer, verifier, mid_payload, db.connect)
-    assert res_mid["status"] == "PERSISTED"
-    assert len(db.payment_events) == 2
+    with pytest.raises(SettlementProvenanceError) as exc_cross_provider:
+        commit_verified_settlement_transaction(mid_cap, signer, verifier, mid_payload, db.connect)
+    assert exc_cross_provider.value.error_code == "CONFLICTING_PAYMENT_EVENT_REPLAY"
+    assert exc_cross_provider.value.http_status == 409
+    assert len(db.payment_events) == 1
 
     # 3. Conflicting replay on (provider, event_id) or (provider, provider_event_id) -> 409
     cap_conf, payload_conf = _mint_xendit_cap_for_order("ORD-S1-DK-01", "evt_shared_01", "qrpy_other_99")
@@ -995,13 +941,10 @@ def test_06_composite_idempotency_conflicting_replay_and_late_settlement_quarant
             "id": ord_id,
             "tenant_id": TENANT_A_UUID,
             "gross_amount": 249000,
-            "amount": 249000,
-            "sku_id": "sku-ctwa-scale",
             "product_id": "sku-ctwa-scale",
             "status": late_state,
             "payment_status": late_state,
             "order_status": late_state,
-            "fulfillment_status": "UNFULFILLED",
             "paid_at": None,
             "updated_at": None,
         }
@@ -1013,14 +956,13 @@ def test_06_composite_idempotency_conflicting_replay_and_late_settlement_quarant
         assert res_late["fulfillment_triggered"] is False
         assert res_late["capi_triggered"] is False
         assert db.orders[ord_id]["status"] == late_state
-        assert db.orders[ord_id]["fulfillment_status"] == "UNFULFILLED"
         assert len(db.financial_ledger) == ledger_before
         quarantined_ev = [e for e in db.payment_events if e["event_id"] == f"evt_late_{idx}"][0]
-        assert quarantined_ev["status"] == "QUARANTINED_LATE_SETTLEMENT"
+        assert quarantined_ev["status"] == "QUARANTINED"
         assert "_provenance" in quarantined_ev["payload"]
 def test_07_08_zero_fulfillment_capi_and_ledger_outbox_contract() -> None:
-    """Test Boundary #7 & #8: Verifies ledger fee/net NULL + PENDING_RECONCILIATION,
-    outbox PENDING_STAGE4_VERIFICATION, and strictly zero Stage 4 fulfillment, entitlement,
+    """Test Boundary #7 & #8: Verifies non-NULL ledger fee/net and PENDING_RECONCILIATION metadata,
+    audit outbox persistence (proved in the live PostgreSQL suite), and strictly zero Stage 4 fulfillment, entitlement,
     Telegram invite, WhatsApp delivery, Meta CAPI, or TikTok CAPI dispatches.
     """
     import app.core.security.provenance_authority as pa_mod
@@ -1073,18 +1015,18 @@ def test_07_08_zero_fulfillment_capi_and_ledger_outbox_contract() -> None:
     )
     res = commit_verified_settlement_transaction(dk_cap, signer, verifier, dk_payload, db.connect)
     assert res["status"] == "PERSISTED"
-    assert res["fulfillment_status"] == "PENDING_STAGE4_VERIFICATION"
+    assert res["order_status"] == "PAID"
     assert res["ledger_reconciliation_status"] == "PENDING_RECONCILIATION"
-    assert res["ledger_fee_amount"] is None
-    assert res["ledger_net_amount"] is None
+    assert res["ledger_fee_amount"] == 0
+    assert res["ledger_net_amount"] == 249000
     assert res["fulfillment_triggered"] is False
     assert res["capi_triggered"] is False
 
 
 def test_09_database_failure_triggers_atomic_rollback_and_fail_closed_503() -> None:
-    """Test Boundary #9: Database failure at any step (connect, select_order,
-    insert_payment_events, update_orders, insert_financial_ledger, commit)
-    triggers full atomic rollback and raises SettlementProvenanceError(DATABASE_UNAVAILABLE, 503).
+    """Test Boundary #9: Database failure at any mocked persistence boundary (connect,
+    select_order, insert_payment_events, insert_financial_ledger, commit) rolls back
+    and raises SettlementProvenanceError(DATABASE_UNAVAILABLE, 503).
     """
     signer, verifier = _build_signer_and_verifier()
 
@@ -1092,7 +1034,6 @@ def test_09_database_failure_triggers_atomic_rollback_and_fail_closed_503() -> N
         "connect",
         "select_order",
         "insert_payment_events",
-        "update_orders",
         "insert_financial_ledger",
         "commit",
     ):
@@ -1109,7 +1050,6 @@ def test_09_database_failure_triggers_atomic_rollback_and_fail_closed_503() -> N
         assert exc_db.value.http_status == 503
         # Prove atomic rollback: zero partial mutations remain
         assert db.orders["ORD-S1-XEN-01"]["status"] == "PENDING"
-        assert db.orders["ORD-S1-XEN-01"]["fulfillment_status"] == "UNFULFILLED"
         assert len(db.payment_events) == 0
         assert len(db.financial_ledger) == 0
         if fail_step != "connect":
@@ -1304,18 +1244,96 @@ def _drop_disposable_pg_step1_db(dsn: Optional[str] = None, db_name: Optional[st
             return remaining
     finally:
         adm.close()
+def _create_step1_production_parity_schema(cur: Any) -> None:
+    """Build a disposable schema from current Production settlement contracts."""
+    cur.execute(
+        """
+        CREATE TYPE public.tenant_tier_enum AS ENUM (
+          'FREE','STARTER','PRO_SCALE','ENTERPRISE','CHECKOUT_LITE',
+          'ADS_PERFORMANCE','SOLO','TEAM_SCALE','FREE_FOREVER'
+        );
+        CREATE TABLE public.tenants (
+          id UUID PRIMARY KEY, name VARCHAR(128) NOT NULL, slug VARCHAR(64) NOT NULL UNIQUE,
+          tier public.tenant_tier_enum NOT NULL DEFAULT 'STARTER',
+          is_active BOOLEAN NOT NULL DEFAULT TRUE, created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+          metadata JSONB DEFAULT '{}'::jsonb
+        );
+        CREATE TABLE public.orders (
+          id TEXT PRIMARY KEY NOT NULL, tenant_slug TEXT NOT NULL, product_id TEXT NOT NULL,
+          product_title TEXT NOT NULL, gross_amount NUMERIC NOT NULL, customer_name TEXT NOT NULL,
+          customer_phone TEXT NOT NULL, customer_email TEXT, status TEXT DEFAULT 'PENDING_PAYMENT',
+          created_at TIMESTAMPTZ DEFAULT NOW(), updated_at TIMESTAMPTZ DEFAULT NOW(),
+          paid_at TIMESTAMPTZ, tenant_id UUID, order_status VARCHAR(32) DEFAULT 'PENDING',
+          payment_status VARCHAR(32) DEFAULT 'PENDING', metadata JSONB DEFAULT '{}'::jsonb
+        );
+        CREATE TABLE public.payment_events (
+          id UUID PRIMARY KEY DEFAULT gen_random_uuid(), provider VARCHAR(32) NOT NULL DEFAULT 'XENDIT',
+          event_id VARCHAR(128) NOT NULL, event_type VARCHAR(64), payload JSONB NOT NULL,
+          status VARCHAR(20) NOT NULL DEFAULT 'PROCESSED', processed_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+          reference_id VARCHAR(128), created_at TIMESTAMPTZ DEFAULT CURRENT_TIMESTAMP,
+          updated_at TIMESTAMPTZ DEFAULT CURRENT_TIMESTAMP, tenant_id UUID REFERENCES public.tenants(id),
+          idempotency_key VARCHAR(128), order_id TEXT, provider_event_id TEXT, amount NUMERIC,
+          raw_payload JSONB DEFAULT '{}'::jsonb,
+          CONSTRAINT uq_payment_events_event_id UNIQUE (event_id),
+          CONSTRAINT uq_payment_events_tenant_idempotency UNIQUE (tenant_id,idempotency_key)
+        );
+        CREATE TABLE public.financial_ledger (
+          id UUID PRIMARY KEY DEFAULT gen_random_uuid(), order_id VARCHAR(128) NOT NULL,
+          tenant_id VARCHAR(64) NOT NULL, provider VARCHAR(64) NOT NULL, event_id VARCHAR(128),
+          gross_amount NUMERIC NOT NULL DEFAULT 0, fee_amount NUMERIC NOT NULL DEFAULT 0,
+          net_amount NUMERIC NOT NULL DEFAULT 0, currency VARCHAR(16) NOT NULL DEFAULT 'IDR',
+          transaction_type VARCHAR(64) NOT NULL DEFAULT 'PAYMENT_CREDIT',
+          status VARCHAR(32) NOT NULL DEFAULT 'SETTLED', metadata JSONB NOT NULL DEFAULT '{}'::jsonb,
+          created_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP
+        );
+        CREATE UNIQUE INDEX uq_financial_ledger_order_credit ON public.financial_ledger(order_id)
+          WHERE transaction_type = 'PAYMENT_CREDIT';
+        CREATE TABLE public.payment_intents (
+          id UUID PRIMARY KEY DEFAULT gen_random_uuid(), tenant_id VARCHAR(100) NOT NULL,
+          order_id VARCHAR(150) NOT NULL, amount BIGINT NOT NULL, unique_code INTEGER DEFAULT 0,
+          total_amount BIGINT NOT NULL, qr_string TEXT, qr_image_url TEXT,
+          status VARCHAR(50) DEFAULT 'PENDING', expires_at TIMESTAMPTZ DEFAULT (NOW() + INTERVAL '1 day'),
+          created_at TIMESTAMPTZ DEFAULT NOW(), idempotency_key VARCHAR(255),
+          request_fingerprint VARCHAR(128), initiation_state VARCHAR(64) NOT NULL DEFAULT 'INITIATING',
+          updated_at TIMESTAMPTZ DEFAULT CURRENT_TIMESTAMP,
+          CONSTRAINT uq_payment_intent_tenant_order UNIQUE (tenant_id,order_id),
+          CONSTRAINT uq_payment_intents_idempotency_key UNIQUE (idempotency_key),
+          CONSTRAINT chk_payment_intents_initiation_state CHECK (
+            initiation_state IN ('INITIATING','ACTIVE','PROVIDER_UNKNOWN','PAID',
+              'EXPIRED','CANCELLED','QUARANTINED_LATE_SETTLEMENT')
+          )
+        );
+        CREATE TABLE public.payment_outbox_events (
+          id UUID PRIMARY KEY DEFAULT gen_random_uuid(), event_id VARCHAR(128) NOT NULL DEFAULT gen_random_uuid()::text,
+          aggregate_id VARCHAR(150) NOT NULL, event_type VARCHAR(64) NOT NULL,
+          payload JSONB NOT NULL DEFAULT '{}'::jsonb, signature VARCHAR(255), canonical_tenant_id VARCHAR(100),
+          order_id VARCHAR(150), payment_intent_id UUID, provider VARCHAR(64), provider_event_id VARCHAR(150),
+          idempotency_key VARCHAR(255), provenance_envelope JSONB DEFAULT '{}'::jsonb,
+          status VARCHAR(32) NOT NULL DEFAULT 'PENDING', attempt_count INTEGER NOT NULL DEFAULT 0,
+          next_attempt_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP, locked_by VARCHAR(100),
+          locked_at TIMESTAMPTZ, last_error TEXT, delivery_status VARCHAR(32) NOT NULL DEFAULT 'PENDING',
+          retry_count INTEGER NOT NULL DEFAULT 0, next_retry_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP,
+          delivered_at TIMESTAMPTZ, created_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP,
+          updated_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP,
+          CONSTRAINT uq_payment_outbox_events_event_id UNIQUE (event_id),
+          CONSTRAINT uq_payment_outbox_events_idempotency_key UNIQUE (idempotency_key),
+          CONSTRAINT chk_payment_outbox_delivery_status
+            CHECK (delivery_status IN ('PENDING','DELIVERED','FAILED','DEAD_LETTER'))
+        );
+        """
+    )
+
+
 def test_10_live_disposable_postgres_step1_settlement_and_s2s_concurrency_integration(
     skip_drop: bool = False,
 ) -> None:
-    """Findings B & C: Live local disposable PostgreSQL integration test (`bt_stage1_disposable_test_step1`)
-    using Step 0 schema (`033a` + `033b` + `033c`):
-    1. Two-instance Duitku S2S concurrency (active lease contention + expired lease takeover + stale worker fencing).
-    2. Atomic settlement persistence (`commit_verified_settlement_transaction`) for Xendit, Midtrans, and Duitku.
-    3. Composite duplicate idempotency & conflicting replay (HTTP 409).
-    4. Late settlement quarantine on EXPIRED/CANCELLED orders (CTO Decision #4).
-    5. Financial ledger (`fee_amount IS NULL`, `net_amount IS NULL`, `PENDING_RECONCILIATION`) & outbox (`PENDING_STAGE4_VERIFICATION`).
-    6. Mid-transaction PostgreSQL failure rollback (`503 DATABASE_UNAVAILABLE` with 0 partial rows).
-    7. Disposable database `DROP DATABASE` cleanup verified (`remaining_db_count == 0`).
+    """Live disposable PostgreSQL regression on current Production schema parity:
+    1. Two-instance Duitku JSONB lease contention, reclaim, and stale-worker fencing.
+    2. Atomic order + intent PAID projection for Xendit, Midtrans, and Duitku.
+    3. Global UNIQUE(event_id) replay conflict and late-settlement quarantine.
+    4. Non-NULL ledger fee/net, reconciliation metadata, and required outbox aggregate_id.
+    5. Commit-failure rollback proves no partial order, intent, event, ledger, or outbox writes.
+    6. Disposable database cleanup is verified by its ownership marker.
     """
     from decimal import Decimal
     import psycopg2
@@ -1326,65 +1344,12 @@ def test_10_live_disposable_postgres_step1_settlement_and_s2s_concurrency_integr
         setup_conn.autocommit = True
         try:
             with setup_conn.cursor() as cur:
+                _create_step1_production_parity_schema(cur)
                 cur.execute(
-                    """
-                    CREATE TABLE public.tenants (
-                        id UUID PRIMARY KEY,
-                        slug VARCHAR(128) NOT NULL UNIQUE
-                    );
-                    CREATE TABLE public.orders (
-                        id VARCHAR(128) PRIMARY KEY,
-                        tenant_id VARCHAR(64) NOT NULL,
-                        tenant_slug VARCHAR(128),
-                        product_id VARCHAR(128),
-                        gross_amount NUMERIC(14, 2) NOT NULL,
-                        status VARCHAR(64) NOT NULL,
-                        created_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP,
-                        updated_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP
-                    );
-                    CREATE TABLE public.payment_events (
-                        id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
-                        provider VARCHAR(64) NOT NULL,
-                        event_id VARCHAR(128) UNIQUE NOT NULL,
-                        provider_event_id VARCHAR(128),
-                        reference_id VARCHAR(128),
-                        order_id VARCHAR(128),
-                        tenant_id VARCHAR(64) NOT NULL,
-                        event_type VARCHAR(64) NOT NULL,
-                        amount NUMERIC(14, 2),
-                        payload JSONB NOT NULL DEFAULT '{}'::jsonb,
-                        raw_payload JSONB NOT NULL DEFAULT '{}'::jsonb,
-                        status VARCHAR(64) NOT NULL DEFAULT 'PROCESSING'
-                    );
-                    CREATE TABLE public.financial_ledger (
-                        id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
-                        order_id VARCHAR(128) NOT NULL,
-                        tenant_id VARCHAR(64) NOT NULL,
-                        provider VARCHAR(64) NOT NULL,
-                        event_id VARCHAR(128),
-                        gross_amount NUMERIC(14, 2) NOT NULL DEFAULT 0,
-                        fee_amount NUMERIC(14, 2) NOT NULL DEFAULT 0,
-                        net_amount NUMERIC(14, 2) NOT NULL DEFAULT 0,
-                        currency VARCHAR(16) NOT NULL DEFAULT 'IDR',
-                        transaction_type VARCHAR(64) NOT NULL DEFAULT 'PAYMENT_CREDIT',
-                        status VARCHAR(32) NOT NULL DEFAULT 'SETTLED',
-                        metadata JSONB NOT NULL DEFAULT '{}'::jsonb,
-                        created_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP
-                    );
-                    """
-                )
-                for mig_name in (
-                    "033a_stage3_payment_settlement_expand_phase.sql",
-                    "033b_stage3_payment_settlement_migrate_validate_phase.sql",
-                    "033c_stage3_payment_settlement_contract_phase.sql",
-                ):
-                    cur.execute((REPO_ROOT / "migrations" / mig_name).read_text(encoding="utf-8"))
-
-                cur.execute(
-                    "INSERT INTO public.tenants (id, slug) VALUES (%s::uuid, 'onlineboost');",
+                    "INSERT INTO public.tenants (id, name, slug) VALUES (%s::uuid, 'OnlineBoost', 'onlineboost');",
                     (TENANT_A_UUID,),
                 )
-                for oid, st in (
+                order_rows = (
                     ("ORD-PG-XEN-01", "PENDING"),
                     ("ORD-PG-MID-01", "PENDING"),
                     ("ORD-PG-DK-01", "PENDING"),
@@ -1392,15 +1357,28 @@ def test_10_live_disposable_postgres_step1_settlement_and_s2s_concurrency_integr
                     ("ORD-PG-LATE-EXP", "EXPIRED"),
                     ("ORD-PG-LATE-CAN", "CANCELLED"),
                     ("ORD-PG-ROLLBACK", "PENDING"),
-                ):
+                )
+                for oid, order_state in order_rows:
                     cur.execute(
                         """
                         INSERT INTO public.orders (
-                            id, tenant_id, tenant_slug, sku_id, product_id, gross_amount, amount,
-                            status, payment_status, order_status, fulfillment_status
-                        ) VALUES (%s, %s, 'onlineboost', 'sku-ctwa-scale', 'sku-ctwa-scale', 249000, 249000, %s, %s, %s, 'UNFULFILLED');
+                          id, tenant_slug, product_id, product_title, gross_amount,
+                          customer_name, customer_phone, tenant_id, status,
+                          payment_status, order_status
+                        ) VALUES (
+                          %s, 'onlineboost', 'sku-ctwa-scale', 'CTWA Scale Test',
+                          249000, 'QA Buyer', '+628123456789', %s::uuid, %s, %s, %s
+                        );
                         """,
-                        (oid, TENANT_A_UUID, st, st, st),
+                        (oid, TENANT_A_UUID, order_state, order_state, order_state),
+                    )
+                    cur.execute(
+                        """
+                        INSERT INTO public.payment_intents (
+                          tenant_id, order_id, amount, total_amount, status, initiation_state
+                        ) VALUES (%s, %s, 249000, 249000, 'PENDING', 'ACTIVE');
+                        """,
+                        (TENANT_A_UUID, oid),
                     )
         finally:
             setup_conn.close()
@@ -1599,39 +1577,61 @@ def test_10_live_disposable_postgres_step1_settlement_and_s2s_concurrency_integr
 
             # 6. Verify authoritative PostgreSQL table state
             with conn_w1.cursor() as cur:
-                cur.execute("SELECT id, status, fulfillment_status FROM public.orders ORDER BY id;")
-                orders_map = {r[0]: (r[1], r[2]) for r in cur.fetchall()}
-                assert orders_map["ORD-PG-XEN-01"] == ("PAID", "PENDING_STAGE4_VERIFICATION")
-                assert orders_map["ORD-PG-MID-01"] == ("PAID", "PENDING_STAGE4_VERIFICATION")
-                assert orders_map["ORD-PG-DK-01"] == ("PAID", "PENDING_STAGE4_VERIFICATION")
-                assert orders_map["ORD-PG-LATE-EXP"] == ("EXPIRED", "UNFULFILLED")
-                assert orders_map["ORD-PG-LATE-CAN"] == ("CANCELLED", "UNFULFILLED")
-                assert orders_map["ORD-PG-ROLLBACK"] == ("PENDING", "UNFULFILLED")
+                cur.execute("SELECT id, status, order_status, payment_status, paid_at FROM public.orders ORDER BY id;")
+                orders_map = {r[0]: r[1:] for r in cur.fetchall()}
+                for oid in ("ORD-PG-XEN-01", "ORD-PG-MID-01", "ORD-PG-DK-01"):
+                    assert orders_map[oid][0:3] == ("PAID", "PAID", "PAID")
+                    assert orders_map[oid][3] is not None
+                assert orders_map["ORD-PG-LATE-EXP"][0:3] == ("EXPIRED", "EXPIRED", "EXPIRED")
+                assert orders_map["ORD-PG-LATE-EXP"][3] is None
+                assert orders_map["ORD-PG-LATE-CAN"][0:3] == ("CANCELLED", "CANCELLED", "CANCELLED")
+                assert orders_map["ORD-PG-LATE-CAN"][3] is None
+                assert orders_map["ORD-PG-ROLLBACK"][0:3] == ("PENDING", "PENDING", "PENDING")
+                assert orders_map["ORD-PG-ROLLBACK"][3] is None
 
-                cur.execute(
-                    "SELECT order_id, gross_amount, fee_amount, net_amount, transaction_status, reconciliation_status FROM public.financial_ledger ORDER BY order_id;"
-                )
+                cur.execute("SELECT order_id, gross_amount, fee_amount, net_amount, metadata FROM public.financial_ledger ORDER BY order_id;")
                 ledger_rows = cur.fetchall()
                 assert len(ledger_rows) == 3
                 for l_row in ledger_rows:
                     assert l_row[1] == Decimal("249000.00")
-                    assert l_row[2] is None
-                    assert l_row[3] is None
-                    assert l_row[4] == "SETTLED"
-                    assert l_row[5] == "PENDING_RECONCILIATION"
+                    assert l_row[2] == Decimal("0")
+                    assert l_row[3] == Decimal("249000.00")
+                    assert l_row[4]["reconciliation_status"] == "PENDING_RECONCILIATION"
 
                 cur.execute(
-                    "SELECT event_id, status, s2s_attempt_count, s2s_claimed_by, (payload ? '_provenance') FROM public.payment_events ORDER BY event_id;"
+                    """
+                    SELECT event_id, status,
+                      raw_payload #>> '{_boontrack_duitku_s2s,attempt_count}',
+                      raw_payload #>> '{_boontrack_duitku_s2s,worker_id}',
+                      (payload ? '_provenance')
+                    FROM public.payment_events ORDER BY event_id;
+                    """
                 )
                 pe_map = {r[0]: (r[1], r[2], r[3], r[4]) for r in cur.fetchall()}
                 assert pe_map["evt_pg_xen_01"][0] == "PROCESSED"
                 assert pe_map["evt_pg_xen_01"][3] is True
-                assert pe_map[f"duitku:{DUITKU_MERCHANT_CODE}:DS12345PG0001"] == ("PROCESSED", 1, "pg-worker-1-active", True)
-                assert pe_map[f"duitku:{DUITKU_MERCHANT_CODE}:DS12345PGSTALE"][1] == 2
-                assert pe_map[f"duitku:{DUITKU_MERCHANT_CODE}:DS12345PGSTALE"][2] == "pg-worker-2-takeover"
-                assert pe_map["evt_pg_late_exp"][0] == "QUARANTINED_LATE_SETTLEMENT"
-                assert pe_map["evt_pg_late_can"][0] == "QUARANTINED_LATE_SETTLEMENT"
+                assert pe_map[f"duitku:{DUITKU_MERCHANT_CODE}:DS12345PG0001"] == (
+                    "PROCESSED", "1", "pg-worker-1-active", True
+                )
+                assert pe_map[f"duitku:{DUITKU_MERCHANT_CODE}:DS12345PGSTALE"][1:3] == (
+                    "2", "pg-worker-2-takeover"
+                )
+                assert pe_map["evt_pg_late_exp"][0] == "QUARANTINED"
+                assert pe_map["evt_pg_late_can"][0] == "QUARANTINED"
                 assert "evt_pg_rb_01" not in pe_map
+
+                cur.execute("SELECT order_id, status, initiation_state FROM public.payment_intents ORDER BY order_id;")
+                intents_map = {r[0]: (r[1], r[2]) for r in cur.fetchall()}
+                for oid in ("ORD-PG-XEN-01", "ORD-PG-MID-01", "ORD-PG-DK-01"):
+                    assert intents_map[oid] == ("PAID", "PAID")
+                for oid in ("ORD-PG-LATE-EXP", "ORD-PG-LATE-CAN", "ORD-PG-ROLLBACK"):
+                    assert intents_map[oid] == ("PENDING", "ACTIVE")
+
+                cur.execute("SELECT aggregate_id, delivery_status FROM public.payment_outbox_events ORDER BY aggregate_id;")
+                outbox_rows = cur.fetchall()
+                assert len(outbox_rows) == 5
+                assert all(row[0] for row in outbox_rows)
+                assert all(row[1] == "PENDING" for row in outbox_rows)
         finally:
             conn_w1.close()
             conn_w2.close()
@@ -1645,6 +1645,213 @@ def test_10_live_disposable_postgres_step1_settlement_and_s2s_concurrency_integr
             remaining = _drop_disposable_pg_step1_db(dsn, db_name)
             assert remaining == 0, f"Disposable DB {db_name} was not dropped!"
             print(f"[DISPOSABLE_PG_CLEANUP_PROOF] dropped={db_name} remaining_count={remaining}", flush=True)
+
+
+def test_11_xendit_qr_payment_callback_is_atomic_on_production_parity_schema() -> None:
+    """Exercise the actual FastAPI callback route against disposable PostgreSQL.
+
+    Identical replay must return HTTP 200, preserve the original paid_at, and leave
+    exactly one payment event, PAYMENT_CREDIT ledger row, and settlement outbox row.
+    """
+    from types import SimpleNamespace
+    import psycopg2
+    from fastapi import FastAPI
+    from fastapi.testclient import TestClient
+    import app.routes.xendit as xendit_module
+
+    order_id = "ORD-XENDIT-CALLBACK-E2E"
+    dsn, db_name = _prepare_disposable_pg_step1_db()
+    patched: List[Tuple[Any, str, Any]] = []
+
+    def _patch(obj: Any, attr: str, value: Any) -> None:
+        patched.append((obj, attr, getattr(obj, attr)))
+        setattr(obj, attr, value)
+
+    try:
+        setup_conn = psycopg2.connect(dsn)
+        setup_conn.autocommit = True
+        try:
+            with setup_conn.cursor() as cur:
+                _create_step1_production_parity_schema(cur)
+                cur.execute(
+                    "INSERT INTO public.tenants (id, name, slug, metadata) VALUES (%s::uuid, 'OnlineBoost', 'onlineboost', '{}'::jsonb);",
+                    (TENANT_A_UUID,),
+                )
+                cur.execute(
+                    """
+                    INSERT INTO public.orders (
+                      id, tenant_slug, product_id, product_title, gross_amount,
+                      customer_name, customer_phone, customer_email, tenant_id,
+                      status, order_status, payment_status, metadata
+                    ) VALUES (
+                      %s, 'onlineboost', 'sku-ctwa-scale', 'CTWA Scale E2E',
+                      249000, 'QA Buyer', '+628123456789', 'qa@example.invalid', %s::uuid,
+                      'PENDING_PAYMENT', 'PENDING', 'PENDING', '{}'::jsonb
+                    );
+                    """,
+                    (order_id, TENANT_A_UUID),
+                )
+                cur.execute(
+                    """
+                    INSERT INTO public.payment_intents (
+                      tenant_id, order_id, amount, total_amount, status, initiation_state
+                    ) VALUES (%s, %s, 249000, 249000, 'PENDING', 'ACTIVE');
+                    """,
+                    (TENANT_A_UUID, order_id),
+                )
+        finally:
+            setup_conn.close()
+
+        class _E2ECredentialProfileMapper:
+            def resolve_and_verify_callback_secret(self, **kwargs: Any) -> Any:
+                assert kwargs["provider"] == "XENDIT"
+                assert kwargs["inbound_account_id"] == XENDIT_BIZ_ID
+                assert kwargs["candidate_secret"] == XENDIT_SECRET
+                return SimpleNamespace(
+                    canonical_tenant_id=TENANT_A_UUID,
+                    credential_profile_id="cred_xendit_callback_e2e",
+                    expected_provider_account_id=XENDIT_BIZ_ID,
+                    matched_secret_version_id="secret-e2e-v1",
+                )
+
+            def parse_profiles_from_metadata(self, *args: Any, **kwargs: Any) -> List[Any]:
+                return []
+
+        _patch(xendit_module, "get_db_connection", lambda: psycopg2.connect(dsn))
+        _patch(xendit_module, "is_saas_billing_webhook_payload", lambda payload, external_id: False)
+        _patch(xendit_module, "is_saas_billing_reference_in_db", lambda reference_id: False)
+        _patch(xendit_module, "CredentialProfileMapper", _E2ECredentialProfileMapper)
+        _patch(xendit_module, "_get_provenance_signer_and_verifier", _build_signer_and_verifier)
+        _patch(xendit_module.xendit_service, "mark_settled", lambda _order_id: None)
+
+        app = FastAPI()
+        app.include_router(xendit_module.xendit_router)
+        callback_payload = {
+            "id": "evt_xendit_callback_e2e_01",
+            "event_id": "evt_xendit_callback_e2e_01",
+            "event": "qr.payment",
+            "business_id": XENDIT_BIZ_ID,
+            "data": {
+                "id": "qrpy_xendit_callback_e2e_01",
+                "reference_id": order_id,
+                "external_id": order_id,
+                "business_id": XENDIT_BIZ_ID,
+                "amount": 249000,
+                "currency": "IDR",
+                "status": "SUCCEEDED",
+            },
+        }
+
+        with TestClient(app) as client:
+            first = client.post(
+                "/api/v1/payments/xendit/callback",
+                json=callback_payload,
+                headers={"x-callback-token": XENDIT_SECRET},
+            )
+            assert first.status_code == 200, first.text
+            assert first.json()["status"] == "SUCCESS"
+
+            with psycopg2.connect(dsn) as verify_conn:
+                with verify_conn.cursor() as cur:
+                    cur.execute(
+                        "SELECT status, order_status, payment_status, paid_at FROM public.orders WHERE id = %s;",
+                        (order_id,),
+                    )
+                    order_row = cur.fetchone()
+                    assert order_row is not None
+                    assert order_row[0:3] == ("PAID", "PAID", "PAID")
+                    first_paid_at = order_row[3]
+                    assert first_paid_at is not None
+
+                    cur.execute(
+                        "SELECT status, initiation_state FROM public.payment_intents WHERE order_id = %s AND tenant_id = %s;",
+                        (order_id, TENANT_A_UUID),
+                    )
+                    assert cur.fetchone() == ("PAID", "PAID")
+
+                    cur.execute(
+                        "SELECT status, processed_at, payload ? '_provenance' FROM public.payment_events WHERE event_id = %s;",
+                        ("evt_xendit_callback_e2e_01",),
+                    )
+                    event_row = cur.fetchone()
+                    assert event_row is not None
+                    assert event_row[0] == "PROCESSED"
+                    assert event_row[1] is not None
+                    assert event_row[2] is True
+
+                    cur.execute(
+                        """
+                        SELECT COUNT(*), MIN(fee_amount), MIN(net_amount),
+                               MIN(metadata->>'reconciliation_status')
+                        FROM public.financial_ledger
+                        WHERE order_id = %s AND transaction_type = 'PAYMENT_CREDIT';
+                        """,
+                        (order_id,),
+                    )
+                    assert cur.fetchone() == (1, 0, 249000, "PENDING_RECONCILIATION")
+
+                    cur.execute(
+                        """
+                        SELECT COUNT(*), MIN(aggregate_id), MIN(delivery_status)
+                        FROM public.payment_outbox_events WHERE order_id = %s;
+                        """,
+                        (order_id,),
+                    )
+                    assert cur.fetchone() == (1, order_id, "PENDING")
+
+            second = client.post(
+                "/api/v1/payments/xendit/callback",
+                json=callback_payload,
+                headers={"x-callback-token": XENDIT_SECRET},
+            )
+            assert second.status_code == 200, second.text
+            assert second.json()["status"] == "ALREADY_PROCESSED"
+            assert second.json()["idempotent"] is True
+
+        with psycopg2.connect(dsn) as verify_conn:
+            with verify_conn.cursor() as cur:
+                cur.execute(
+                    "SELECT status, order_status, payment_status, paid_at FROM public.orders WHERE id = %s;",
+                    (order_id,),
+                )
+                final_order = cur.fetchone()
+                assert final_order is not None
+                assert final_order[0:3] == ("PAID", "PAID", "PAID")
+                assert final_order[3] == first_paid_at
+
+                cur.execute(
+                    "SELECT status, initiation_state FROM public.payment_intents WHERE order_id = %s AND tenant_id = %s;",
+                    (order_id, TENANT_A_UUID),
+                )
+                assert cur.fetchone() == ("PAID", "PAID")
+                cur.execute(
+                    "SELECT COUNT(*) FROM public.payment_events WHERE event_id = %s;",
+                    ("evt_xendit_callback_e2e_01",),
+                )
+                assert cur.fetchone()[0] == 1
+                cur.execute(
+                    "SELECT COUNT(*) FROM public.financial_ledger WHERE order_id = %s AND transaction_type = 'PAYMENT_CREDIT';",
+                    (order_id,),
+                )
+                assert cur.fetchone()[0] == 1
+                cur.execute(
+                    "SELECT COUNT(*) FROM public.payment_outbox_events WHERE order_id = %s;",
+                    (order_id,),
+                )
+                assert cur.fetchone()[0] == 1
+
+        print(
+            f"[XENDIT_CALLBACK_E2E_PROOF] db={db_name} route_http=200 replay_http=200 "
+            "orders_paid=True payment_intent_paid=True event=1 ledger=1 outbox=1 paid_at_stable=True",
+            flush=True,
+        )
+    finally:
+        for obj, attr, old_value in reversed(patched):
+            setattr(obj, attr, old_value)
+        remaining = _drop_disposable_pg_step1_db(dsn, db_name)
+        assert remaining == 0, f"Disposable DB {db_name} was not dropped!"
+        print(f"[DISPOSABLE_PG_CLEANUP_PROOF] dropped={db_name} remaining_count={remaining}", flush=True)
+
 
 
 if __name__ == "__main__":
@@ -1666,6 +1873,8 @@ if __name__ == "__main__":
     elif "--pg-run" in sys.argv:
         test_10_live_disposable_postgres_step1_settlement_and_s2s_concurrency_integration(skip_drop=False)
         print("PASSED [10_live_disposable_pg_integration] (EXIT_CODE=0)", flush=True)
+        test_11_xendit_qr_payment_callback_is_atomic_on_production_parity_schema()
+        print("PASSED [11_xendit_callback_e2e] (EXIT_CODE=0)", flush=True)
     elif "--pg-cleanup" in sys.argv:
         eff_dsn, eff_db = _get_effective_disposable_pg_dsn()
         rem = _drop_disposable_pg_step1_db(eff_dsn, eff_db)
@@ -1677,4 +1886,6 @@ if __name__ == "__main__":
             print(f"PASSED [{label}] {fn.__name__}", flush=True)
         test_10_live_disposable_postgres_step1_settlement_and_s2s_concurrency_integration(skip_drop=False)
         print("PASSED [10_live_disposable_pg_integration] test_10_live_disposable_postgres_step1_settlement_and_s2s_concurrency_integration", flush=True)
-        print("ALL 9 STEP 1 TARGETED + PG INTEGRATION TESTS PASSED (EXIT_CODE=0)", flush=True)
+        test_11_xendit_qr_payment_callback_is_atomic_on_production_parity_schema()
+        print("PASSED [11_xendit_callback_e2e] test_11_xendit_qr_payment_callback_is_atomic_on_production_parity_schema", flush=True)
+        print("ALL STEP 1 UNIT + PRODUCTION-PARITY POSTGRES TESTS PASSED (EXIT_CODE=0)", flush=True)

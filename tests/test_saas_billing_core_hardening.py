@@ -604,7 +604,7 @@ def test_11_topup_db_update_failure_after_xendit_and_pending_provider_retry_neve
 def test_12_postgres_live_concurrent_topup_idempotency_race_and_unique_constraint(monkeypatch):
     """
     Live disposable PostgreSQL proof:
-    - Verifies uq_saas_billing_invoices_tenant_idempotency constraint exists in pg_constraint.
+    - Verifies uq_saas_billing_invoices_tenant_idempotency partial unique index exists in pg_indexes/pg_index.
     - Runs 2 concurrent POST /api/v1/billing/topup-session requests against real PostgreSQL.
     - Proves only 1 DB claim wins and xendit_service.create_invoice is called at most once.
     """
@@ -625,16 +625,26 @@ def test_12_postgres_live_concurrent_topup_idempotency_race_and_unique_constrain
     tenant_slug = f"toko-pg-race-{uuid.uuid4().hex[:8]}"
     idemp_key = f"pg-race-key-{uuid.uuid4().hex}"
 
-    # Verify unique constraint exists in PostgreSQL
+    # Verify Production partial unique index exists in PostgreSQL (not a table UNIQUE constraint)
     with probe_conn.cursor() as cur:
         cur.execute(
             """
-            SELECT 1 FROM pg_constraint
-            WHERE conname = 'uq_saas_billing_invoices_tenant_idempotency'
-              AND conrelid = 'public.saas_billing_invoices'::regclass;
+            SELECT i.indisunique, pg_get_expr(i.indpred, i.indrelid), idx.indexdef
+            FROM pg_index i
+            JOIN pg_class c ON c.oid = i.indexrelid
+            JOIN pg_namespace n ON n.oid = c.relnamespace
+            JOIN pg_indexes idx ON idx.schemaname = n.nspname AND idx.indexname = c.relname
+            WHERE n.nspname = 'public'
+              AND c.relname = 'uq_saas_billing_invoices_tenant_idempotency'
+              AND i.indrelid = 'public.saas_billing_invoices'::regclass;
             """
         )
-        assert cur.fetchone() is not None, "Missing uq_saas_billing_invoices_tenant_idempotency in PostgreSQL"
+        idx_row = cur.fetchone()
+        assert idx_row is not None, "Missing uq_saas_billing_invoices_tenant_idempotency partial unique index in PostgreSQL"
+        assert idx_row[0] is True, "uq_saas_billing_invoices_tenant_idempotency must be UNIQUE"
+        assert idx_row[1] and "idempotency_key IS NOT NULL" in idx_row[1], (
+            f"Expected partial predicate WHERE (idempotency_key IS NOT NULL), got {idx_row[1]!r}"
+        )
 
         cur.execute(
             """

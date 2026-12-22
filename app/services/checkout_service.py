@@ -186,7 +186,7 @@ def execute_order_settlement_transaction(
                 order_id, provider_event_id, amount, raw_payload, tenant_id
             )
             VALUES (%s, %s, %s, 'PAYMENT_SETTLED', %s, 'PROCESSED', %s, %s, %s, %s, %s, %s, %s, %s)
-            ON CONFLICT (provider, event_id) DO NOTHING;
+            ON CONFLICT (event_id) DO NOTHING;
             """,
             (
                 provider.upper(),
@@ -205,12 +205,20 @@ def execute_order_settlement_transaction(
         )
 
         # 2. Financial Event Ledger
+        ledger_meta_json = json.dumps({
+            **(payload if isinstance(payload, dict) else {}),
+            "transaction_status": "SETTLED",
+            "reconciliation_status": "PENDING_RECONCILIATION",
+            "net_is_provisional": True,
+            "fee_net_classification": "PROVISIONAL_PENDING_RECONCILIATION",
+            "provider_fee_confirmed": False,
+        })
         cur.execute(
             """
-            INSERT INTO financial_ledger (
+            INSERT INTO public.financial_ledger (
                 order_id, tenant_id, provider, event_id, gross_amount, fee_amount, net_amount,
-                currency, transaction_type, status, transaction_status, reconciliation_status, metadata, created_at
-            ) VALUES (%s, %s, %s, %s, %s, NULL, NULL, 'IDR', 'PAYMENT_CREDIT', 'SETTLED', 'SETTLED', 'PENDING_RECONCILIATION', %s, %s);
+                currency, transaction_type, status, metadata, created_at
+            ) VALUES (%s, %s, %s, %s, %s, 0, 0, 'IDR', 'PAYMENT_CREDIT', 'SETTLED', %s::jsonb, %s);
             """,
             (
                 str(external_id),
@@ -218,7 +226,7 @@ def execute_order_settlement_transaction(
                 provider.upper(),
                 str(event_id),
                 amount,
-                payload_json,
+                ledger_meta_json,
                 now_utc,
             )
         )

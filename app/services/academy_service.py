@@ -1714,19 +1714,17 @@ def _insert_order_and_session_attempt(
     cur.execute(
         """
         INSERT INTO public.orders (
-            id, tenant_id, tenant_slug, sku_id, product_id, product_title,
-            gross_amount, amount, customer_name, customer_phone, customer_email,
+            id, tenant_id, tenant_slug, product_id, product_title,
+            gross_amount, customer_name, customer_phone, customer_email,
             status, payment_status, order_status, created_at, updated_at
-        ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, 'PENDING', 'PENDING', 'PENDING', %s, %s);
+        ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, 'PENDING', 'PENDING', 'PENDING', %s, %s);
         """,
         (
             order_id,
             tenant_id_col,
             tenant_slug,
             resolved_sku_id,
-            resolved_sku_id,
             resolved_sku_name,
-            total_amount,
             total_amount,
             customer_name,
             customer_phone,
@@ -2382,10 +2380,10 @@ def _execute_atomic_settlement_tx(
                 o.id,
                 o.tenant_id,
                 o.tenant_slug,
-                COALESCE(o.sku_id, o.product_id) AS sku_id,
+                o.product_id AS sku_id,
                 o.product_id,
                 o.gross_amount,
-                o.amount,
+                o.gross_amount AS amount,
                 o.status AS order_status,
                 o.payment_status,
                 cs.base_amount,
@@ -2531,7 +2529,7 @@ def _execute_atomic_settlement_tx(
                 tenant_id, event_type, amount, payload, raw_payload,
                 status, processed_at, created_at, updated_at
             ) VALUES (%s, %s, %s, %s, %s, %s, 'PAYMENT_SETTLED', %s, %s::jsonb, %s::jsonb, 'PROCESSED', %s, %s, %s)
-            ON CONFLICT (provider, event_id) DO NOTHING
+            ON CONFLICT (event_id) DO NOTHING
             RETURNING event_id;
             """,
             (
@@ -2601,14 +2599,21 @@ def _execute_atomic_settlement_tx(
                 (now_utc, now_utc, order_id),
             )
 
+        ledger_meta_json = json.dumps({
+            **(json.loads(payload_json) if payload_json else {}),
+            "transaction_status": "SETTLED",
+            "reconciliation_status": "PENDING_RECONCILIATION",
+            "net_is_provisional": True,
+            "fee_net_classification": "PROVISIONAL_PENDING_RECONCILIATION",
+            "provider_fee_confirmed": False,
+        })
         cur.execute(
             """
             INSERT INTO public.financial_ledger (
                 order_id, tenant_id, provider, event_id, gross_amount,
                 fee_amount, net_amount, currency, transaction_type,
-                status, transaction_status, reconciliation_status,
-                metadata, created_at
-            ) VALUES (%s, %s, %s, %s, %s, NULL, NULL, 'IDR', 'PAYMENT_CREDIT', 'SETTLED', 'SETTLED', 'PENDING_RECONCILIATION', %s::jsonb, %s)
+                status, metadata, created_at
+            ) VALUES (%s, %s, %s, %s, %s, 0, 0, 'IDR', 'PAYMENT_CREDIT', 'SETTLED', %s::jsonb, %s)
             ON CONFLICT (order_id) WHERE (transaction_type = 'PAYMENT_CREDIT') DO NOTHING
             RETURNING id;
             """,
@@ -2618,7 +2623,7 @@ def _execute_atomic_settlement_tx(
                 provider_upper,
                 event_id,
                 settle_amount,
-                payload_json,
+                ledger_meta_json,
                 now_utc,
             ),
         )
