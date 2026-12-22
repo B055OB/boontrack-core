@@ -279,7 +279,7 @@ def test_proof1b_failed_financial_ledger_rolls_back_prior_payment_events_and_ord
 
 def test_proof3_successful_settlement_commits_all_tables_with_canonical_tenant():
     """Proof 3: Successful settlement atomically commits orders, checkout_sessions,
-    payment_events (with canonical tenant_id), and financial_ledger (with valid nullable fee/net).
+    payment_events (with canonical tenant_id), and financial_ledger (provisional fee=0, net=0).
     """
     inv = generate_academy_qris_invoice(
         customer_name="Success Buyer",
@@ -326,12 +326,16 @@ def test_proof3_successful_settlement_commits_all_tables_with_canonical_tenant()
     assert len(snap["financial_ledger"]) == 1
     fl = snap["financial_ledger"][0]
     assert fl[1] == TENANT_ALPHA_UUID
-    assert fl[5] == 0  # Production NOT NULL fee_amount default
-    assert fl[6] == inv["total_amount"]  # Production NOT NULL net_amount
+    assert fl[4] == inv["total_amount"]  # gross_amount preserved
+    assert fl[5] == 0  # Production NOT NULL fee_amount default (provisional)
+    assert fl[6] == 0  # Provisional pending net_amount=0 (never final gross settlement)
     assert fl[7] == "PAYMENT_CREDIT"
     assert fl[8] == "SETTLED"
     assert isinstance(fl[9], dict)
     assert fl[9].get("reconciliation_status") == "PENDING_RECONCILIATION"
+    assert fl[9].get("net_is_provisional") is True
+    assert fl[9].get("provider_fee_confirmed") is False
+    assert fl[9].get("fee_net_classification") == "PROVISIONAL_PENDING_RECONCILIATION"
 
 
 def test_proof4_duplicate_callbacks_cannot_double_settle():

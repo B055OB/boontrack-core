@@ -209,20 +209,22 @@ def execute_order_settlement_transaction(
             **(payload if isinstance(payload, dict) else {}),
             "transaction_status": "SETTLED",
             "reconciliation_status": "PENDING_RECONCILIATION",
+            "net_is_provisional": True,
+            "fee_net_classification": "PROVISIONAL_PENDING_RECONCILIATION",
+            "provider_fee_confirmed": False,
         })
         cur.execute(
             """
             INSERT INTO public.financial_ledger (
                 order_id, tenant_id, provider, event_id, gross_amount, fee_amount, net_amount,
                 currency, transaction_type, status, metadata, created_at
-            ) VALUES (%s, %s, %s, %s, %s, 0, %s, 'IDR', 'PAYMENT_CREDIT', 'SETTLED', %s::jsonb, %s);
+            ) VALUES (%s, %s, %s, %s, %s, 0, 0, 'IDR', 'PAYMENT_CREDIT', 'SETTLED', %s::jsonb, %s);
             """,
             (
                 str(external_id),
                 tenant_id,
                 provider.upper(),
                 str(event_id),
-                amount,
                 amount,
                 ledger_meta_json,
                 now_utc,

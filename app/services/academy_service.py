@@ -2603,6 +2603,9 @@ def _execute_atomic_settlement_tx(
             **(json.loads(payload_json) if payload_json else {}),
             "transaction_status": "SETTLED",
             "reconciliation_status": "PENDING_RECONCILIATION",
+            "net_is_provisional": True,
+            "fee_net_classification": "PROVISIONAL_PENDING_RECONCILIATION",
+            "provider_fee_confirmed": False,
         })
         cur.execute(
             """
@@ -2610,7 +2613,7 @@ def _execute_atomic_settlement_tx(
                 order_id, tenant_id, provider, event_id, gross_amount,
                 fee_amount, net_amount, currency, transaction_type,
                 status, metadata, created_at
-            ) VALUES (%s, %s, %s, %s, %s, 0, %s, 'IDR', 'PAYMENT_CREDIT', 'SETTLED', %s::jsonb, %s)
+            ) VALUES (%s, %s, %s, %s, %s, 0, 0, 'IDR', 'PAYMENT_CREDIT', 'SETTLED', %s::jsonb, %s)
             ON CONFLICT (order_id) WHERE (transaction_type = 'PAYMENT_CREDIT') DO NOTHING
             RETURNING id;
             """,
@@ -2619,7 +2622,6 @@ def _execute_atomic_settlement_tx(
                 canonical_db_tenant_id,
                 provider_upper,
                 event_id,
-                settle_amount,
                 settle_amount,
                 ledger_meta_json,
                 now_utc,

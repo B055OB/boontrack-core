@@ -1224,24 +1224,20 @@ def init_test_schema():
       commission_eligible BOOLEAN NOT NULL DEFAULT FALSE, eligibility_reason TEXT,
       settlement_event_id TEXT UNIQUE, settled_at TIMESTAMPTZ,
       metadata JSONB NOT NULL DEFAULT '{}'::jsonb, created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
-      updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
-      CONSTRAINT uq_saas_billing_invoices_tenant_idempotency UNIQUE (tenant_id, idempotency_key)
+      updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
     );
+    -- Cabang B (anti scope creep): app/routes/billing_routes.py:589-603 still inserts these 4
+    -- non-Production columns (and omits invoice_id/tenant_slug/purchase_type/target_sku/
+    -- ssot_amount_idr/payable_amount_idr, so their defaults above remain required by app/).
     ALTER TABLE public.saas_billing_invoices ADD COLUMN IF NOT EXISTS request_fingerprint VARCHAR(128);
     ALTER TABLE public.saas_billing_invoices ADD COLUMN IF NOT EXISTS external_id VARCHAR(150);
     ALTER TABLE public.saas_billing_invoices ADD COLUMN IF NOT EXISTS target_type VARCHAR(64);
     ALTER TABLE public.saas_billing_invoices ADD COLUMN IF NOT EXISTS target_code VARCHAR(100);
-    DO $$
-    BEGIN
-      IF NOT EXISTS (
-        SELECT 1 FROM pg_constraint
-        WHERE conname = 'uq_saas_billing_invoices_tenant_idempotency'
-          AND conrelid = 'public.saas_billing_invoices'::regclass
-      ) THEN
-        ALTER TABLE public.saas_billing_invoices
-          ADD CONSTRAINT uq_saas_billing_invoices_tenant_idempotency UNIQUE (tenant_id, idempotency_key);
-      END IF;
-    END $$;
+    -- Production parity: partial unique index (not a table UNIQUE constraint).
+    ALTER TABLE public.saas_billing_invoices DROP CONSTRAINT IF EXISTS uq_saas_billing_invoices_tenant_idempotency;
+    CREATE UNIQUE INDEX IF NOT EXISTS uq_saas_billing_invoices_tenant_idempotency
+      ON public.saas_billing_invoices (tenant_id, idempotency_key)
+      WHERE (idempotency_key IS NOT NULL);
     ALTER TABLE public.saas_billing_invoices ENABLE ROW LEVEL SECURITY;
     ALTER TABLE public.saas_billing_invoices FORCE ROW LEVEL SECURITY;
     DROP POLICY IF EXISTS tenant_isolation_saas_billing_invoices ON public.saas_billing_invoices;
