@@ -104,7 +104,7 @@ def _fetch_order_db_snapshot(order_id: str):
         evt_rows = cur.fetchall()
         cur.execute(
             "SELECT order_id, tenant_id, provider, event_id, gross_amount, fee_amount, net_amount, "
-            "transaction_type, status, transaction_status, reconciliation_status "
+            "transaction_type, status, metadata "
             "FROM public.financial_ledger WHERE order_id = %s;",
             (order_id,),
         )
@@ -326,11 +326,12 @@ def test_proof3_successful_settlement_commits_all_tables_with_canonical_tenant()
     assert len(snap["financial_ledger"]) == 1
     fl = snap["financial_ledger"][0]
     assert fl[1] == TENANT_ALPHA_UUID
-    assert fl[5] is None  # fee_amount NULL for PENDING_RECONCILIATION
-    assert fl[6] is None  # net_amount NULL for PENDING_RECONCILIATION
+    assert fl[5] == 0  # Production NOT NULL fee_amount default
+    assert fl[6] == inv["total_amount"]  # Production NOT NULL net_amount
     assert fl[7] == "PAYMENT_CREDIT"
     assert fl[8] == "SETTLED"
-    assert fl[10] == "PENDING_RECONCILIATION"
+    assert isinstance(fl[9], dict)
+    assert fl[9].get("reconciliation_status") == "PENDING_RECONCILIATION"
 
 
 def test_proof4_duplicate_callbacks_cannot_double_settle():

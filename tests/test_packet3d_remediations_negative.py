@@ -140,9 +140,11 @@ def test_negative_provenance_authority_outbox_failure_rolls_back_settlement():
                 """
                 INSERT INTO public.orders (
                     id, tenant_id, tenant_slug, product_id, product_title,
+                    customer_name, customer_phone,
                     status, payment_status, order_status, gross_amount
                 ) VALUES (
                     %s, %s, %s, 'SKU-OBX-NEG', 'Outbox Rollback Test SKU',
+                    'Outbox Rollback Buyer', '628111999223',
                     'PENDING', 'PENDING', 'PENDING', %s
                 );
                 """,
@@ -239,9 +241,11 @@ def test_negative_checkout_service_outbox_failure_rolls_back_settlement():
                 """
                 INSERT INTO public.orders (
                     id, tenant_id, tenant_slug, product_id, product_title,
+                    customer_name, customer_phone,
                     status, payment_status, order_status, gross_amount
                 ) VALUES (
                     %s, %s, %s, 'prod_digital', 'Digital Checkout Rollback Test',
+                    'Checkout Rollback Buyer', '628111999224',
                     'PENDING', 'PENDING', 'PENDING', %s
                 );
                 """,
@@ -377,11 +381,24 @@ def test_negative_audit_zero_direct_orders_mutations_and_zero_runtime_ddl():
     xendit_src = (CORE_ROOT / "app" / "routes" / "xendit.py").read_text(encoding="utf-8")
     dispatcher_src = (CORE_ROOT / "app" / "workers" / "payment_outbox_dispatcher.py").read_text(encoding="utf-8")
 
-    # Blocker A: Zero direct orders mutations in settlement authority & services
-    assert "UPDATE orders" not in prov_src, "Direct 'UPDATE orders' found in provenance_authority.py"
-    assert "UPDATE public.orders" not in prov_src, "Direct 'UPDATE public.orders' found in provenance_authority.py"
+    # Blocker A: Only the single trusted settlement authority (provenance_authority.py)
+    # performs the founder-approved atomic paid projection inside commit_verified_settlement_transaction.
+    # All other settlement services & webhook routes must have ZERO direct orders mutations.
+    assert "UPDATE orders" not in prov_src, "Unguarded 'UPDATE orders' found in provenance_authority.py"
+    assert prov_src.count("UPDATE public.orders") == 1, (
+        "Expected exactly one guarded atomic 'UPDATE public.orders' in provenance_authority.py"
+    )
+    assert "paid_at = COALESCE(paid_at, NOW())" in prov_src, (
+        "Atomic orders update in provenance_authority.py must preserve initial paid_at on replay"
+    )
+    assert "WHERE id = %s AND tenant_id = %s::uuid;" in prov_src, (
+        "Atomic orders update in provenance_authority.py must scope strictly by (id, tenant_id::uuid)"
+    )
     assert "UPDATE public.orders" not in acad_src, "Direct 'UPDATE public.orders' found in academy_service.py"
     assert "UPDATE orders" not in acad_src, "Direct 'UPDATE orders' found in academy_service.py"
+    assert "UPDATE public.orders" not in checkout_src, "Direct 'UPDATE public.orders' found in checkout_service.py"
+    assert "UPDATE orders" not in checkout_src, "Direct 'UPDATE orders' found in checkout_service.py"
+    assert "UPDATE public.orders" not in xendit_src, "Direct 'UPDATE public.orders' found in xendit.py"
     assert "UPDATE orders" not in xendit_src, "Direct 'UPDATE orders' found in xendit.py"
 
     # Blocker B: Zero runtime DDL and zero swallowed outbox exceptions

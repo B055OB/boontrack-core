@@ -138,8 +138,14 @@ def init_test_schema():
     CREATE SCHEMA IF NOT EXISTS auth;
     CREATE TABLE IF NOT EXISTS auth.users (id UUID PRIMARY KEY);
     CREATE TABLE IF NOT EXISTS public.contacts (id UUID PRIMARY KEY);
+    ALTER TABLE public.contacts ENABLE ROW LEVEL SECURITY;
+    ALTER TABLE public.contacts NO FORCE ROW LEVEL SECURITY;
     CREATE TABLE IF NOT EXISTS public.reseller_attributions (id UUID PRIMARY KEY);
+    ALTER TABLE public.reseller_attributions ENABLE ROW LEVEL SECURITY;
+    ALTER TABLE public.reseller_attributions NO FORCE ROW LEVEL SECURITY;
     CREATE TABLE IF NOT EXISTS public.store_resellers (id UUID PRIMARY KEY);
+    ALTER TABLE public.store_resellers ENABLE ROW LEVEL SECURITY;
+    ALTER TABLE public.store_resellers NO FORCE ROW LEVEL SECURITY;
 
     -- Pre-declare tenants table so helper functions can compile; Production column parity.
     CREATE TABLE IF NOT EXISTS public.tenants (
@@ -448,10 +454,10 @@ def init_test_schema():
     CREATE POLICY tenant_isolation_payment_events ON public.payment_events
       FOR ALL TO authenticated
       USING (
-        tenant_id::text = current_setting('app.current_tenant_id', true)
+        tenant_id = public.current_app_tenant_uuid()
       )
       WITH CHECK (
-        tenant_id = current_setting('app.current_tenant_id', true)::text
+        tenant_id = public.current_app_tenant_uuid()
       );
 
     -- Table: financial_ledger (Production parity: NOT NULL fee/net, reconciliation state in JSONB metadata)
@@ -1197,17 +1203,17 @@ def init_test_schema():
     SELECT * FROM public.conversation_sessions;
 
     CREATE TABLE IF NOT EXISTS public.saas_billing_invoices (
-      id UUID PRIMARY KEY DEFAULT gen_random_uuid(), invoice_id TEXT NOT NULL UNIQUE,
+      id UUID PRIMARY KEY DEFAULT gen_random_uuid(), invoice_id TEXT NOT NULL UNIQUE DEFAULT gen_random_uuid()::text,
       xendit_invoice_id TEXT UNIQUE, xendit_external_id TEXT UNIQUE, invoice_url TEXT,
-      tenant_id UUID NOT NULL REFERENCES public.tenants(id) ON DELETE CASCADE, tenant_slug TEXT NOT NULL,
-      purchase_type TEXT NOT NULL CHECK (purchase_type IN ('TIER','ADDON')), target_sku TEXT NOT NULL,
+      tenant_id UUID NOT NULL REFERENCES public.tenants(id) ON DELETE CASCADE, tenant_slug TEXT NOT NULL DEFAULT '',
+      purchase_type TEXT NOT NULL DEFAULT 'ADDON' CHECK (purchase_type IN ('TIER','ADDON')), target_sku TEXT NOT NULL DEFAULT 'TOPUP',
       duration_months INTEGER NOT NULL DEFAULT 1 CHECK (duration_months IN (1,6,12)),
       gross_amount BIGINT NOT NULL DEFAULT 0 CHECK (gross_amount >= 0),
-      ssot_amount_idr BIGINT NOT NULL CHECK (ssot_amount_idr >= 0),
+      ssot_amount_idr BIGINT NOT NULL DEFAULT 0 CHECK (ssot_amount_idr >= 0),
       proration_credit_idr BIGINT NOT NULL DEFAULT 0 CHECK (proration_credit_idr >= 0),
       unique_code INTEGER NOT NULL DEFAULT 0 CHECK (unique_code >= 0 AND unique_code <= 999),
       invoice_amount BIGINT NOT NULL DEFAULT 0 CHECK (invoice_amount >= 0),
-      payable_amount_idr BIGINT NOT NULL CHECK (payable_amount_idr >= 0),
+      payable_amount_idr BIGINT NOT NULL DEFAULT 0 CHECK (payable_amount_idr >= 0),
       paid_amount_idr BIGINT CHECK (paid_amount_idr >= 0), currency TEXT NOT NULL DEFAULT 'IDR',
       status TEXT NOT NULL DEFAULT 'PENDING_PROVIDER'
         CHECK (status IN ('PENDING_PROVIDER','PROVIDER_UNKNOWN','PENDING','PROVIDER_FAILED','SETTLED','EXPIRED','FAILED','VOID')),
@@ -1218,8 +1224,24 @@ def init_test_schema():
       commission_eligible BOOLEAN NOT NULL DEFAULT FALSE, eligibility_reason TEXT,
       settlement_event_id TEXT UNIQUE, settled_at TIMESTAMPTZ,
       metadata JSONB NOT NULL DEFAULT '{}'::jsonb, created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
-      updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+      updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+      CONSTRAINT uq_saas_billing_invoices_tenant_idempotency UNIQUE (tenant_id, idempotency_key)
     );
+    ALTER TABLE public.saas_billing_invoices ADD COLUMN IF NOT EXISTS request_fingerprint VARCHAR(128);
+    ALTER TABLE public.saas_billing_invoices ADD COLUMN IF NOT EXISTS external_id VARCHAR(150);
+    ALTER TABLE public.saas_billing_invoices ADD COLUMN IF NOT EXISTS target_type VARCHAR(64);
+    ALTER TABLE public.saas_billing_invoices ADD COLUMN IF NOT EXISTS target_code VARCHAR(100);
+    DO $$
+    BEGIN
+      IF NOT EXISTS (
+        SELECT 1 FROM pg_constraint
+        WHERE conname = 'uq_saas_billing_invoices_tenant_idempotency'
+          AND conrelid = 'public.saas_billing_invoices'::regclass
+      ) THEN
+        ALTER TABLE public.saas_billing_invoices
+          ADD CONSTRAINT uq_saas_billing_invoices_tenant_idempotency UNIQUE (tenant_id, idempotency_key);
+      END IF;
+    END $$;
     ALTER TABLE public.saas_billing_invoices ENABLE ROW LEVEL SECURITY;
     ALTER TABLE public.saas_billing_invoices FORCE ROW LEVEL SECURITY;
     DROP POLICY IF EXISTS tenant_isolation_saas_billing_invoices ON public.saas_billing_invoices;

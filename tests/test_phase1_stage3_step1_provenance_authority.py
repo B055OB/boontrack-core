@@ -356,7 +356,7 @@ class _Step1MockCursor:
             self.rowcount = 1
             return
 
-        if "INSERT INTO FINANCIAL_LEDGER" in norm:
+        if "INSERT INTO PUBLIC.FINANCIAL_LEDGER" in norm:
             if self.db.fail_on_step == "insert_financial_ledger":
                 raise RuntimeError("Simulated PostgreSQL error on financial_ledger insert")
             order_id, tenant_id, provider, event_id, gross, net, meta_json, created_at, check_order_id = params
