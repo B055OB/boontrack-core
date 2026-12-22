@@ -2222,17 +2222,110 @@ def commit_verified_settlement_transaction(
             "verified_amount": amount, "fulfillment_triggered": False, "capi_triggered": False,
         }
 
+    paid_states = ("PAID", "SETTLED", "COMPLETED")
+
     try:
         cur = conn.cursor()
 
-        # Step A: Production orders exposes gross_amount/product_id, not amount/sku_id.
+        def _project_payment_intent_paid(
+            intent_id: str,
+            target_order_id: str,
+            target_tenant_slug: str,
+        ) -> None:
+            if not target_tenant_slug:
+                _safe_rollback_conn(conn)
+                raise SettlementProvenanceError(
+                    f"Order '{target_order_id}' is missing canonical tenant slug for linked payment_intent '{intent_id}'.",
+                    error_code="PAYMENT_INTENT_TENANT_SLUG_MISSING",
+                    http_status=422,
+                )
+            # Production payment_intents.tenant_id is VARCHAR storing tenant slug (not UUID).
+            # Match by linked UUID + order_id + tenant_slug and fail closed if rowcount != 1.
+            cur.execute(
+                """
+                UPDATE public.payment_intents
+                SET status = 'PAID',
+                    initiation_state = 'PAID',
+                    updated_at = CASE
+                      WHEN status = 'PAID' AND initiation_state = 'PAID' THEN updated_at
+                      ELSE NOW()
+                    END
+                WHERE id = %s
+                  AND order_id = %s
+                  AND tenant_id = %s;
+                """,
+                (intent_id, target_order_id, target_tenant_slug),
+            )
+            if cur.rowcount != 1:
+                _safe_rollback_conn(conn)
+                raise SettlementProvenanceError(
+                    f"Linked payment_intent projection mismatch for order '{target_order_id}' "
+                    f"(payment_intent_id='{intent_id}', tenant_slug='{target_tenant_slug}', rowcount={cur.rowcount}).",
+                    error_code="PAYMENT_INTENT_PROJECTION_MISMATCH",
+                    http_status=409,
+                )
+
+        def _validate_order_row(row: Any) -> Tuple[str, str, Optional[str], str]:
+            if row is None:
+                _safe_rollback_conn(conn)
+                raise SettlementProvenanceError(
+                    f"Order '{order_id}' not found or not bound to a valid canonical tenant.",
+                    error_code="ORDER_NOT_FOUND", http_status=404,
+                )
+            db_order = str(_extract_row_field(row, 0, "id") or "").strip()
+            db_tenant = str(_extract_row_field(row, 1, "tenant_id") or "").strip()
+            canonical = str(_extract_row_field(row, 2, "canonical_tenant_id") or "").strip()
+            db_amount_raw = _extract_row_field(row, 3, "gross_amount")
+            db_product = str(_extract_row_field(row, 4, "sku_id") or "").strip()
+            row_status = str(_extract_row_field(row, 5, "status") or "").strip().upper()
+            row_payment_status = str(_extract_row_field(row, 6, "payment_status") or "").strip().upper()
+            raw_intent_id = _extract_row_field(row, 7, "payment_intent_id")
+            intent_id = (
+                str(raw_intent_id).strip()
+                if raw_intent_id is not None and str(raw_intent_id).strip()
+                else None
+            )
+            tenant_slug = str(_extract_row_field(row, 8, "canonical_tenant_slug") or "").strip()
+            db_amount = int(Decimal(str(db_amount_raw))) if db_amount_raw is not None else 0
+
+            if db_order != order_id:
+                _safe_rollback_conn(conn)
+                raise SettlementProvenanceError("Order ID mismatch in DB lock.", error_code="PROVENANCE_ORDER_MISMATCH", http_status=422)
+            if canonical != tenant_id or db_tenant != tenant_id:
+                _safe_rollback_conn(conn)
+                raise SettlementProvenanceError("Order canonical tenant mismatch.", error_code="ORDER_TENANT_MISMATCH", http_status=403)
+            if db_amount != amount:
+                _safe_rollback_conn(conn)
+                raise SettlementProvenanceError("Order gross_amount does not match verified_amount.", error_code="PROVENANCE_AMOUNT_MISMATCH", http_status=422)
+            if db_product and db_product != sku_id:
+                _safe_rollback_conn(conn)
+                raise SettlementProvenanceError("Order product_id does not match provenance sku_id.", error_code="PROVENANCE_SKU_MISMATCH", http_status=422)
+            return row_status, row_payment_status, intent_id, tenant_slug
+
+        def _converge_paid_order_intent_and_return(
+            row_status: str,
+            row_payment_status: str,
+            intent_id: Optional[str],
+            tenant_slug: str,
+        ) -> Dict[str, Any]:
+            if (row_status in paid_states or row_payment_status in paid_states) and intent_id is not None:
+                _project_payment_intent_paid(intent_id, order_id, tenant_slug)
+                conn.commit()
+                return _result("PROCESSED")
+            _safe_rollback_conn(conn)
+            return _result("PROCESSED")
+
+        # Step A: Production orders exposes gross_amount/product_id, payment_intent_id (UUID),
+        # and tenant_slug while public.payment_intents.tenant_id stores the tenant slug string.
         cur.execute(
             """
             SELECT o.id, o.tenant_id, t.id::text AS canonical_tenant_id,
                    COALESCE(o.gross_amount, 0) AS gross_amount,
                    COALESCE(NULLIF(TRIM(o.product_id), ''), '') AS sku_id,
                    COALESCE(UPPER(TRIM(o.status)), '') AS status,
-                   COALESCE(UPPER(TRIM(o.payment_status)), '') AS payment_status
+                   COALESCE(UPPER(TRIM(o.payment_status)), '') AS payment_status,
+                   o.payment_intent_id::text AS payment_intent_id,
+                   COALESCE(NULLIF(BTRIM(o.tenant_slug), ''), t.slug) AS canonical_tenant_slug
             FROM public.orders o
             INNER JOIN public.tenants t ON o.tenant_id = t.id
             WHERE o.id = %s
@@ -2261,6 +2354,7 @@ def commit_verified_settlement_transaction(
         )
         existing = cur.fetchall() or []
         existing_processing = False
+        existing_processed = False
         for row in existing:
             r_provider = _extract_row_field(row, 0, "provider")
             r_event = _extract_row_field(row, 1, "event_id")
@@ -2290,8 +2384,8 @@ def commit_verified_settlement_transaction(
                         error_code="CONFLICTING_PAYMENT_EVENT_REPLAY", http_status=409,
                     )
             if r_status == "PROCESSED":
-                _safe_rollback_conn(conn)
-                return _result("PROCESSED")
+                existing_processed = True
+                continue
             if r_status in ("QUARANTINED", "QUARANTINED_LATE_SETTLEMENT"):
                 _safe_rollback_conn(conn)
                 return _result("QUARANTINED")
@@ -2304,33 +2398,11 @@ def commit_verified_settlement_transaction(
                     )
                 existing_processing = True
 
-        if order_row is None:
-            _safe_rollback_conn(conn)
-            raise SettlementProvenanceError(
-                f"Order '{order_id}' not found or not bound to a valid canonical tenant.",
-                error_code="ORDER_NOT_FOUND", http_status=404,
+        db_status, db_payment_status, order_payment_intent_id, canonical_tenant_slug = _validate_order_row(order_row)
+        if existing_processed:
+            return _converge_paid_order_intent_and_return(
+                db_status, db_payment_status, order_payment_intent_id, canonical_tenant_slug
             )
-        db_order = str(_extract_row_field(order_row, 0, "id") or "").strip()
-        db_tenant = str(_extract_row_field(order_row, 1, "tenant_id") or "").strip()
-        canonical = str(_extract_row_field(order_row, 2, "canonical_tenant_id") or "").strip()
-        db_amount_raw = _extract_row_field(order_row, 3, "gross_amount")
-        db_product = str(_extract_row_field(order_row, 4, "sku_id") or "").strip()
-        db_status = str(_extract_row_field(order_row, 5, "status") or "").strip().upper()
-        db_payment_status = str(_extract_row_field(order_row, 6, "payment_status") or "").strip().upper()
-        db_amount = int(Decimal(str(db_amount_raw))) if db_amount_raw is not None else 0
-
-        if db_order != order_id:
-            _safe_rollback_conn(conn)
-            raise SettlementProvenanceError("Order ID mismatch in DB lock.", error_code="PROVENANCE_ORDER_MISMATCH", http_status=422)
-        if canonical != tenant_id or db_tenant != tenant_id:
-            _safe_rollback_conn(conn)
-            raise SettlementProvenanceError("Order canonical tenant mismatch.", error_code="ORDER_TENANT_MISMATCH", http_status=403)
-        if db_amount != amount:
-            _safe_rollback_conn(conn)
-            raise SettlementProvenanceError("Order gross_amount does not match verified_amount.", error_code="PROVENANCE_AMOUNT_MISMATCH", http_status=422)
-        if db_product and db_product != sku_id:
-            _safe_rollback_conn(conn)
-            raise SettlementProvenanceError("Order product_id does not match provenance sku_id.", error_code="PROVENANCE_SKU_MISMATCH", http_status=422)
 
         late_states = ("EXPIRED", "CANCELLED", "CANCELED", "FAILED")
         if db_status in late_states or db_payment_status in late_states:
@@ -2414,9 +2486,10 @@ def commit_verified_settlement_transaction(
                 "fulfillment_triggered": False, "capi_triggered": False,
             }
 
-        if db_status in ("PAID", "SETTLED", "COMPLETED") or db_payment_status in ("PAID", "SETTLED", "COMPLETED"):
-            _safe_rollback_conn(conn)
-            return _result("PROCESSED")
+        if db_status in paid_states or db_payment_status in paid_states:
+            return _converge_paid_order_intent_and_return(
+                db_status, db_payment_status, order_payment_intent_id, canonical_tenant_slug
+            )
 
         # Step C: schema-parity event persistence. event_id is globally unique in Production.
         if existing_processing:
@@ -2477,17 +2550,10 @@ def commit_verified_settlement_transaction(
             if cur.rowcount != 1:
                 raise RuntimeError(f"Atomic paid orders update affected {cur.rowcount} rows (expected exactly one).")
 
-            # status, initiation_state, and updated_at are confirmed Production columns.
-            # Missing intent row is an intentional no-op; an existing PAID row remains PAID.
-            cur.execute(
-                """
-                UPDATE public.payment_intents
-                SET status = 'PAID', initiation_state = 'PAID', updated_at = NOW()
-                WHERE order_id = %s AND tenant_id = %s;
-                """,
-                (order_id, tenant_id),
-            )
+        if order_payment_intent_id is not None:
+            _project_payment_intent_paid(order_payment_intent_id, order_id, canonical_tenant_slug)
 
+        if not is_mock_conn:
             digest = hashlib.sha256(f"{provider}:{event_id}:settled".encode("utf-8")).hexdigest()
             settled_key = f"settled:{digest}"
             settled_event_id = f"settled_{digest}"
