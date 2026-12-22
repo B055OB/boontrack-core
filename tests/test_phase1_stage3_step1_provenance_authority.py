@@ -83,6 +83,7 @@ from app.core.security.provenance_authority import (
 from app.services.payment.base import SettlementProvenanceError
 
 TENANT_A_UUID = "7f9c2a10-4b55-4e88-9c11-112233445566"
+TENANT_A_SLUG = "onlineboost"
 TENANT_B_UUID = "9a8b7c6d-5e4f-4a3b-8c2d-665544332211"
 
 PROV_KEY_ID = "prv_step1_ed25519_active_v1"
@@ -129,11 +130,13 @@ class _Step1TransactionalMockDB:
             }
         self.payment_events: List[Dict[str, Any]] = []
         self.financial_ledger: List[Dict[str, Any]] = []
+        self.payment_intents: Dict[str, Dict[str, Any]] = {}
         self.fail_on_step: Optional[str] = None
         self.commit_count: int = 0
         self.rollback_count: int = 0
         self.executed_sql: List[str] = []
-        self._snapshot: Optional[Tuple[Any, Any, Any]] = None
+        self.executed_params: List[Tuple[Any, ...]] = []
+        self._snapshot: Optional[Tuple[Any, Any, Any, Any]] = None
 
     def connect(self) -> "_Step1TransactionalMockDB":
         if self.fail_on_step == "connect":
@@ -143,6 +146,7 @@ class _Step1TransactionalMockDB:
                 copy.deepcopy(self.orders),
                 copy.deepcopy(self.payment_events),
                 copy.deepcopy(self.financial_ledger),
+                copy.deepcopy(self.payment_intents),
             )
         return self
 
@@ -152,6 +156,7 @@ class _Step1TransactionalMockDB:
                 copy.deepcopy(self.orders),
                 copy.deepcopy(self.payment_events),
                 copy.deepcopy(self.financial_ledger),
+                copy.deepcopy(self.payment_intents),
             )
         return _Step1MockCursor(self)
 
@@ -163,7 +168,7 @@ class _Step1TransactionalMockDB:
 
     def rollback(self) -> None:
         if self._snapshot is not None:
-            self.orders, self.payment_events, self.financial_ledger = self._snapshot
+            self.orders, self.payment_events, self.financial_ledger, self.payment_intents = self._snapshot
             self._snapshot = None
         self.rollback_count += 1
 class _Step1MockCursor:
@@ -176,6 +181,7 @@ class _Step1MockCursor:
 
     def execute(self, sql: str, params: Tuple[Any, ...] = ()) -> None:
         self.db.executed_sql.append(sql)
+        self.db.executed_params.append(tuple(params))
         norm = " ".join(sql.split()).upper()
         self._rows = []
         self.rowcount = 0
@@ -191,6 +197,7 @@ class _Step1MockCursor:
             oid = params[0]
             order = self.db.orders.get(oid)
             if order and order["tenant_id"] in self.db.tenants:
+                tenant_slug = str(order.get("tenant_slug") or "").strip() or self.db.tenants[order["tenant_id"]]["slug"]
                 self._rows = [(
                     order["id"],
                     order["tenant_id"],
@@ -199,8 +206,23 @@ class _Step1MockCursor:
                     order["product_id"],
                     order["status"],
                     order["payment_status"],
+                    order.get("payment_intent_id"),
+                    tenant_slug,
                 )]
             self.rowcount = len(self._rows)
+            return
+
+        if "UPDATE PUBLIC.PAYMENT_INTENTS" in norm:
+            if self.db.fail_on_step == "update_payment_intents":
+                raise RuntimeError("Simulated PostgreSQL error on payment_intents update")
+            intent_id, target_order_id, target_tenant_slug = params
+            row = self.db.payment_intents.get(str(intent_id))
+            if row and row["order_id"] == target_order_id and row["tenant_id"] == target_tenant_slug:
+                if not (row["status"] == "PAID" and row["initiation_state"] == "PAID"):
+                    row["status"] = "PAID"
+                    row["initiation_state"] = "PAID"
+                    row["updated_at"] = f"updated-{len(self.db.executed_sql)}"
+                self.rowcount = 1
             return
 
         if "FROM PUBLIC.PAYMENT_EVENTS" in norm and "WHERE EVENT_ID = %S" in norm:
@@ -872,8 +894,114 @@ def test_05a_settlement_join_uses_uuid_equality_and_preserves_string_tenant_id()
     assert "INNER JOIN PUBLIC.TENANTS T ON O.TENANT_ID = T.ID" in orders_lock_sql
     assert "INNER JOIN PUBLIC.TENANTS T ON O.TENANT_ID = T.ID::TEXT" not in orders_lock_sql
     assert "T.ID::TEXT AS CANONICAL_TENANT_ID" in orders_lock_sql
+    assert "O.PAYMENT_INTENT_ID::TEXT AS PAYMENT_INTENT_ID" in orders_lock_sql
+    assert "COALESCE(NULLIF(BTRIM(O.TENANT_SLUG), ''), T.SLUG) AS CANONICAL_TENANT_SLUG" in orders_lock_sql
     assert isinstance(result["canonical_tenant_id"], str)
     assert result["canonical_tenant_id"] == TENANT_A_UUID
+
+
+def test_05b_payment_intent_slug_projection_replay_convergence_and_fail_closed() -> None:
+    """PR #56 unit regression:
+    - Linked payment_intents are matched by (id, order_id, tenant_slug), never tenant UUID.
+    - Replay of a PROCESSED event when orders is PAID and payment_intents drifted to PENDING
+      converges payment_intents to PAID without duplicating payment_events or financial_ledger.
+    - Second replay keeps payment_intents.updated_at stable.
+    - Mismatched UUID, slug, order_id, or UUID-typed payment_intents.tenant_id fails closed and rolls back.
+    """
+    signer, verifier = _build_signer_and_verifier()
+
+    # 1. Fresh settlement with linked intent using tenant slug
+    db = _Step1TransactionalMockDB()
+    intent_id = str(uuid.uuid4())
+    db.orders["ORD-S1-XEN-01"]["tenant_slug"] = TENANT_A_SLUG
+    db.orders["ORD-S1-XEN-01"]["payment_intent_id"] = intent_id
+    db.payment_intents[intent_id] = {
+        "id": intent_id,
+        "order_id": "ORD-S1-XEN-01",
+        "tenant_id": TENANT_A_SLUG,
+        "status": "PENDING",
+        "initiation_state": "ACTIVE",
+        "updated_at": "initial-t0",
+    }
+    cap, payload = _mint_xendit_cap_for_order("ORD-S1-XEN-01", "evt_pi_slug_01", "qrpy_pi_slug_01")
+    res = commit_verified_settlement_transaction(cap, signer, verifier, payload, db.connect)
+    assert res["status"] == "PERSISTED"
+    assert db.payment_intents[intent_id]["status"] == "PAID"
+    assert db.payment_intents[intent_id]["initiation_state"] == "PAID"
+    intent_updates = [
+        params
+        for sql, params in zip(db.executed_sql, db.executed_params)
+        if "UPDATE PUBLIC.PAYMENT_INTENTS" in " ".join(sql.split()).upper()
+    ]
+    assert intent_updates == [(intent_id, "ORD-S1-XEN-01", TENANT_A_SLUG)]
+    assert intent_updates[0][2] != TENANT_A_UUID
+
+    # 2. Replay PROCESSED event when order is PAID but payment_intent is stale PENDING
+    db.orders["ORD-S1-XEN-01"]["status"] = "PAID"
+    db.orders["ORD-S1-XEN-01"]["payment_status"] = "PAID"
+    db.payment_intents[intent_id]["status"] = "PENDING"
+    db.payment_intents[intent_id]["initiation_state"] = "ACTIVE"
+    db.payment_intents[intent_id]["updated_at"] = "drifted-t0"
+    res_replay_1 = commit_verified_settlement_transaction(cap, signer, verifier, payload, db.connect)
+    assert res_replay_1["status"] == "ALREADY_PROCESSED"
+    assert res_replay_1["http_status"] == 200
+    assert res_replay_1["idempotent"] is True
+    assert db.payment_intents[intent_id]["status"] == "PAID"
+    assert db.payment_intents[intent_id]["initiation_state"] == "PAID"
+    converged_ts = db.payment_intents[intent_id]["updated_at"]
+    assert converged_ts != "drifted-t0"
+    assert len(db.payment_events) == 1
+    assert len(db.financial_ledger) == 1
+
+    # 3. Second replay when already PAID preserves updated_at and creates zero duplicates
+    res_replay_2 = commit_verified_settlement_transaction(cap, signer, verifier, payload, db.connect)
+    assert res_replay_2["status"] == "ALREADY_PROCESSED"
+    assert res_replay_2["idempotent"] is True
+    assert db.payment_intents[intent_id]["updated_at"] == converged_ts
+    assert len(db.payment_events) == 1
+    assert len(db.financial_ledger) == 1
+
+    # 4. Fail-closed on UUID stored in payment_intents.tenant_id, wrong intent UUID, wrong slug, wrong order_id
+    for label, setup_fn in (
+        ("uuid_in_intent_tenant_id", lambda d, iid: d.payment_intents[iid].update({"tenant_id": TENANT_A_UUID})),
+        ("missing_intent_uuid", lambda d, iid: d.orders["ORD-S1-XEN-01"].update({"payment_intent_id": str(uuid.uuid4())})),
+        ("wrong_order_slug", lambda d, iid: d.orders["ORD-S1-XEN-01"].update({"tenant_slug": "wrong-slug"})),
+        ("wrong_intent_order_id", lambda d, iid: d.payment_intents[iid].update({"order_id": "ORD-OTHER-999"})),
+    ):
+        bad_db = _Step1TransactionalMockDB()
+        bad_iid = str(uuid.uuid4())
+        bad_db.orders["ORD-S1-XEN-01"]["tenant_slug"] = TENANT_A_SLUG
+        bad_db.orders["ORD-S1-XEN-01"]["payment_intent_id"] = bad_iid
+        bad_db.payment_intents[bad_iid] = {
+            "id": bad_iid,
+            "order_id": "ORD-S1-XEN-01",
+            "tenant_id": TENANT_A_SLUG,
+            "status": "PENDING",
+            "initiation_state": "ACTIVE",
+            "updated_at": "bad-t0",
+        }
+        setup_fn(bad_db, bad_iid)
+        bad_cap, bad_payload = _mint_xendit_cap_for_order("ORD-S1-XEN-01", f"evt_bad_{label}", f"qrpy_bad_{label}")
+        with pytest.raises(SettlementProvenanceError) as exc_bad:
+            commit_verified_settlement_transaction(bad_cap, signer, verifier, bad_payload, bad_db.connect)
+        assert exc_bad.value.error_code == "PAYMENT_INTENT_PROJECTION_MISMATCH", label
+        assert exc_bad.value.http_status == 409, label
+        assert bad_db.rollback_count >= 1, label
+        assert len(bad_db.payment_events) == 0, label
+        assert len(bad_db.financial_ledger) == 0, label
+        assert bad_db.payment_intents[bad_iid]["status"] == "PENDING", label
+
+    # 5. Replay PROCESSED on PAID order with bad payment_intent_id fails closed without modifying intent
+    db.orders["ORD-S1-XEN-01"]["payment_intent_id"] = str(uuid.uuid4())
+    db.payment_intents[intent_id]["status"] = "PENDING"
+    db.payment_intents[intent_id]["initiation_state"] = "ACTIVE"
+    with pytest.raises(SettlementProvenanceError) as exc_replay_bad:
+        commit_verified_settlement_transaction(cap, signer, verifier, payload, db.connect)
+    assert exc_replay_bad.value.error_code == "PAYMENT_INTENT_PROJECTION_MISMATCH"
+    assert exc_replay_bad.value.http_status == 409
+    assert db.payment_intents[intent_id]["status"] == "PENDING"
+    assert len(db.payment_events) == 1
+    assert len(db.financial_ledger) == 1
 
 
 def test_06_composite_idempotency_conflicting_replay_and_late_settlement_quarantine() -> None:
@@ -1264,7 +1392,8 @@ def _create_step1_production_parity_schema(cur: Any) -> None:
           customer_phone TEXT NOT NULL, customer_email TEXT, status TEXT DEFAULT 'PENDING_PAYMENT',
           created_at TIMESTAMPTZ DEFAULT NOW(), updated_at TIMESTAMPTZ DEFAULT NOW(),
           paid_at TIMESTAMPTZ, tenant_id UUID, order_status VARCHAR(32) DEFAULT 'PENDING',
-          payment_status VARCHAR(32) DEFAULT 'PENDING', metadata JSONB DEFAULT '{}'::jsonb
+          payment_status VARCHAR(32) DEFAULT 'PENDING', payment_intent_id UUID,
+          metadata JSONB DEFAULT '{}'::jsonb
         );
         CREATE TABLE public.payment_events (
           id UUID PRIMARY KEY DEFAULT gen_random_uuid(), provider VARCHAR(32) NOT NULL DEFAULT 'XENDIT',
@@ -1346,8 +1475,8 @@ def test_10_live_disposable_postgres_step1_settlement_and_s2s_concurrency_integr
             with setup_conn.cursor() as cur:
                 _create_step1_production_parity_schema(cur)
                 cur.execute(
-                    "INSERT INTO public.tenants (id, name, slug) VALUES (%s::uuid, 'OnlineBoost', 'onlineboost');",
-                    (TENANT_A_UUID,),
+                    "INSERT INTO public.tenants (id, name, slug) VALUES (%s::uuid, 'OnlineBoost', %s);",
+                    (TENANT_A_UUID, TENANT_A_SLUG),
                 )
                 order_rows = (
                     ("ORD-PG-XEN-01", "PENDING"),
@@ -1357,29 +1486,59 @@ def test_10_live_disposable_postgres_step1_settlement_and_s2s_concurrency_integr
                     ("ORD-PG-LATE-EXP", "EXPIRED"),
                     ("ORD-PG-LATE-CAN", "CANCELLED"),
                     ("ORD-PG-ROLLBACK", "PENDING"),
+                    ("ORD-PG-BAD-INTENT", "PENDING"),
+                    ("ORD-PG-BAD-SLUG", "PENDING"),
+                    ("ORD-PG-WRONG-LINK", "PENDING"),
+                    ("ORD-PG-UUID-INTENT", "PENDING"),
                 )
+                intent_ids: Dict[str, str] = {}
                 for oid, order_state in order_rows:
+                    intent_id = str(uuid.uuid4())
+                    intent_ids[oid] = intent_id
+                    intent_tenant_val = TENANT_A_UUID if oid == "ORD-PG-UUID-INTENT" else TENANT_A_SLUG
+                    order_slug_val = "wrong-slug" if oid == "ORD-PG-BAD-SLUG" else TENANT_A_SLUG
+                    linked_intent_val = (
+                        str(uuid.uuid4())
+                        if oid == "ORD-PG-BAD-INTENT"
+                        else intent_ids["ORD-PG-ROLLBACK"]
+                        if oid == "ORD-PG-WRONG-LINK"
+                        else intent_id
+                    )
+                    cur.execute(
+                        """
+                        INSERT INTO public.payment_intents (
+                          id, tenant_id, order_id, amount, total_amount, status, initiation_state
+                        ) VALUES (%s::uuid, %s, %s, 249000, 249000, 'PENDING', 'ACTIVE');
+                        """,
+                        (intent_id, intent_tenant_val, oid),
+                    )
                     cur.execute(
                         """
                         INSERT INTO public.orders (
                           id, tenant_slug, product_id, product_title, gross_amount,
                           customer_name, customer_phone, tenant_id, status,
-                          payment_status, order_status
+                          payment_status, order_status, payment_intent_id
                         ) VALUES (
-                          %s, 'onlineboost', 'sku-ctwa-scale', 'CTWA Scale Test',
-                          249000, 'QA Buyer', '+628123456789', %s::uuid, %s, %s, %s
+                          %s, %s, 'sku-ctwa-scale', 'CTWA Scale Test',
+                          249000, 'QA Buyer', '+628123456789', %s::uuid, %s, %s, %s, %s::uuid
                         );
                         """,
-                        (oid, TENANT_A_UUID, order_state, order_state, order_state),
+                        (oid, order_slug_val, TENANT_A_UUID, order_state, order_state, order_state, linked_intent_val),
                     )
-                    cur.execute(
-                        """
-                        INSERT INTO public.payment_intents (
-                          tenant_id, order_id, amount, total_amount, status, initiation_state
-                        ) VALUES (%s, %s, 249000, 249000, 'PENDING', 'ACTIVE');
-                        """,
-                        (TENANT_A_UUID, oid),
-                    )
+                # Legacy order without linked payment_intent_id (must settle safely without crashing)
+                cur.execute(
+                    """
+                    INSERT INTO public.orders (
+                      id, tenant_slug, product_id, product_title, gross_amount,
+                      customer_name, customer_phone, tenant_id, status,
+                      payment_status, order_status, payment_intent_id
+                    ) VALUES (
+                      'ORD-PG-LEGACY-NULL', %s, 'sku-ctwa-scale', 'Legacy No Intent',
+                      249000, 'Legacy Buyer', '+628123456780', %s::uuid, 'PENDING', 'PENDING', 'PENDING', NULL
+                    );
+                    """,
+                    (TENANT_A_SLUG, TENANT_A_UUID),
+                )
         finally:
             setup_conn.close()
         signer, verifier = _build_signer_and_verifier()
@@ -1575,23 +1734,43 @@ def test_10_live_disposable_postgres_step1_settlement_and_s2s_concurrency_integr
             assert exc_pg_rb.value.error_code == "DATABASE_UNAVAILABLE"
             assert exc_pg_rb.value.http_status == 503
 
+            # 5b. Fail-closed on mismatched payment_intent_id, wrong slug, wrong order_id, or UUID in payment_intents.tenant_id
+            for bad_oid, bad_sfx in (
+                ("ORD-PG-BAD-INTENT", "bad_intent"),
+                ("ORD-PG-BAD-SLUG", "bad_slug"),
+                ("ORD-PG-WRONG-LINK", "wrong_link"),
+                ("ORD-PG-UUID-INTENT", "uuid_intent"),
+            ):
+                b_cap, b_payload = _mint_xendit_cap_for_order(bad_oid, f"evt_pg_{bad_sfx}", f"qrpy_pg_{bad_sfx}")
+                with pytest.raises(SettlementProvenanceError) as exc_bad_pi:
+                    commit_verified_settlement_transaction(b_cap, signer, verifier, b_payload, pg_factory)
+                assert exc_bad_pi.value.error_code == "PAYMENT_INTENT_PROJECTION_MISMATCH", bad_oid
+                assert exc_bad_pi.value.http_status == 409, bad_oid
+
+            # 5c. Legacy order with payment_intent_id IS NULL settles and replays cleanly
+            leg_cap, leg_payload = _mint_xendit_cap_for_order("ORD-PG-LEGACY-NULL", "evt_pg_legacy_null", "qrpy_pg_legacy_null")
+            assert commit_verified_settlement_transaction(leg_cap, signer, verifier, leg_payload, pg_factory)["status"] == "PERSISTED"
+            leg_replay = commit_verified_settlement_transaction(leg_cap, signer, verifier, leg_payload, pg_factory)
+            assert leg_replay["status"] == "ALREADY_PROCESSED" and leg_replay["idempotent"] is True
+
             # 6. Verify authoritative PostgreSQL table state
             with conn_w1.cursor() as cur:
                 cur.execute("SELECT id, status, order_status, payment_status, paid_at FROM public.orders ORDER BY id;")
                 orders_map = {r[0]: r[1:] for r in cur.fetchall()}
-                for oid in ("ORD-PG-XEN-01", "ORD-PG-MID-01", "ORD-PG-DK-01"):
+                for oid in ("ORD-PG-XEN-01", "ORD-PG-MID-01", "ORD-PG-DK-01", "ORD-PG-LEGACY-NULL"):
                     assert orders_map[oid][0:3] == ("PAID", "PAID", "PAID")
                     assert orders_map[oid][3] is not None
                 assert orders_map["ORD-PG-LATE-EXP"][0:3] == ("EXPIRED", "EXPIRED", "EXPIRED")
                 assert orders_map["ORD-PG-LATE-EXP"][3] is None
                 assert orders_map["ORD-PG-LATE-CAN"][0:3] == ("CANCELLED", "CANCELLED", "CANCELLED")
                 assert orders_map["ORD-PG-LATE-CAN"][3] is None
-                assert orders_map["ORD-PG-ROLLBACK"][0:3] == ("PENDING", "PENDING", "PENDING")
-                assert orders_map["ORD-PG-ROLLBACK"][3] is None
+                for pending_oid in ("ORD-PG-ROLLBACK", "ORD-PG-BAD-INTENT", "ORD-PG-BAD-SLUG", "ORD-PG-WRONG-LINK", "ORD-PG-UUID-INTENT"):
+                    assert orders_map[pending_oid][0:3] == ("PENDING", "PENDING", "PENDING")
+                    assert orders_map[pending_oid][3] is None
 
                 cur.execute("SELECT order_id, gross_amount, fee_amount, net_amount, metadata FROM public.financial_ledger ORDER BY order_id;")
                 ledger_rows = cur.fetchall()
-                assert len(ledger_rows) == 3
+                assert len(ledger_rows) == 4
                 for l_row in ledger_rows:
                     assert l_row[1] == Decimal("249000.00")
                     assert l_row[2] == Decimal("0")
@@ -1610,6 +1789,7 @@ def test_10_live_disposable_postgres_step1_settlement_and_s2s_concurrency_integr
                 pe_map = {r[0]: (r[1], r[2], r[3], r[4]) for r in cur.fetchall()}
                 assert pe_map["evt_pg_xen_01"][0] == "PROCESSED"
                 assert pe_map["evt_pg_xen_01"][3] is True
+                assert pe_map["evt_pg_legacy_null"][0] == "PROCESSED"
                 assert pe_map[f"duitku:{DUITKU_MERCHANT_CODE}:DS12345PG0001"] == (
                     "PROCESSED", "1", "pg-worker-1-active", True
                 )
@@ -1618,26 +1798,28 @@ def test_10_live_disposable_postgres_step1_settlement_and_s2s_concurrency_integr
                 )
                 assert pe_map["evt_pg_late_exp"][0] == "QUARANTINED"
                 assert pe_map["evt_pg_late_can"][0] == "QUARANTINED"
-                assert "evt_pg_rb_01" not in pe_map
+                for absent_evt in ("evt_pg_rb_01", "evt_pg_bad_intent", "evt_pg_bad_slug", "evt_pg_wrong_link", "evt_pg_uuid_intent"):
+                    assert absent_evt not in pe_map
 
-                cur.execute("SELECT order_id, status, initiation_state FROM public.payment_intents ORDER BY order_id;")
-                intents_map = {r[0]: (r[1], r[2]) for r in cur.fetchall()}
+                cur.execute("SELECT order_id, tenant_id, status, initiation_state FROM public.payment_intents ORDER BY order_id;")
+                intents_map = {r[0]: (r[1], r[2], r[3]) for r in cur.fetchall()}
                 for oid in ("ORD-PG-XEN-01", "ORD-PG-MID-01", "ORD-PG-DK-01"):
-                    assert intents_map[oid] == ("PAID", "PAID")
-                for oid in ("ORD-PG-LATE-EXP", "ORD-PG-LATE-CAN", "ORD-PG-ROLLBACK"):
-                    assert intents_map[oid] == ("PENDING", "ACTIVE")
+                    assert intents_map[oid] == (TENANT_A_SLUG, "PAID", "PAID")
+                for oid in ("ORD-PG-LATE-EXP", "ORD-PG-LATE-CAN", "ORD-PG-ROLLBACK", "ORD-PG-BAD-INTENT", "ORD-PG-BAD-SLUG", "ORD-PG-WRONG-LINK"):
+                    assert intents_map[oid] == (TENANT_A_SLUG, "PENDING", "ACTIVE")
+                assert intents_map["ORD-PG-UUID-INTENT"] == (TENANT_A_UUID, "PENDING", "ACTIVE")
 
                 cur.execute("SELECT aggregate_id, delivery_status FROM public.payment_outbox_events ORDER BY aggregate_id;")
                 outbox_rows = cur.fetchall()
-                assert len(outbox_rows) == 5
+                assert len(outbox_rows) == 6
                 assert all(row[0] for row in outbox_rows)
                 assert all(row[1] == "PENDING" for row in outbox_rows)
         finally:
             conn_w1.close()
             conn_w2.close()
         print(
-            f"[PG_STEP1_INTEGRATION_PROOF] db={db_name} orders_paid=3 late_quarantined=2 "
-            f"ledger_rows=3 s2s_fenced=True rollback_verified=True",
+            f"[PG_STEP1_INTEGRATION_PROOF] db={db_name} orders_paid=4 legacy_null_ok=True "
+            f"late_quarantined=2 ledger_rows=4 intent_mismatch_rejected=4 s2s_fenced=True rollback_verified=True",
             flush=True,
         )
     finally:
@@ -1668,36 +1850,37 @@ def test_11_xendit_qr_payment_callback_is_atomic_on_production_parity_schema() -
         setattr(obj, attr, value)
 
     try:
+        intent_id = str(uuid.uuid4())
         setup_conn = psycopg2.connect(dsn)
         setup_conn.autocommit = True
         try:
             with setup_conn.cursor() as cur:
                 _create_step1_production_parity_schema(cur)
                 cur.execute(
-                    "INSERT INTO public.tenants (id, name, slug, metadata) VALUES (%s::uuid, 'OnlineBoost', 'onlineboost', '{}'::jsonb);",
-                    (TENANT_A_UUID,),
+                    "INSERT INTO public.tenants (id, name, slug, metadata) VALUES (%s::uuid, 'OnlineBoost', %s, '{}'::jsonb);",
+                    (TENANT_A_UUID, TENANT_A_SLUG),
+                )
+                cur.execute(
+                    """
+                    INSERT INTO public.payment_intents (
+                      id, tenant_id, order_id, amount, total_amount, status, initiation_state
+                    ) VALUES (%s::uuid, %s, %s, 249000, 249000, 'PENDING', 'ACTIVE');
+                    """,
+                    (intent_id, TENANT_A_SLUG, order_id),
                 )
                 cur.execute(
                     """
                     INSERT INTO public.orders (
                       id, tenant_slug, product_id, product_title, gross_amount,
                       customer_name, customer_phone, customer_email, tenant_id,
-                      status, order_status, payment_status, metadata
+                      status, order_status, payment_status, payment_intent_id, metadata
                     ) VALUES (
-                      %s, 'onlineboost', 'sku-ctwa-scale', 'CTWA Scale E2E',
+                      %s, %s, 'sku-ctwa-scale', 'CTWA Scale E2E',
                       249000, 'QA Buyer', '+628123456789', 'qa@example.invalid', %s::uuid,
-                      'PENDING_PAYMENT', 'PENDING', 'PENDING', '{}'::jsonb
+                      'PENDING_PAYMENT', 'PENDING', 'PENDING', %s::uuid, '{}'::jsonb
                     );
                     """,
-                    (order_id, TENANT_A_UUID),
-                )
-                cur.execute(
-                    """
-                    INSERT INTO public.payment_intents (
-                      tenant_id, order_id, amount, total_amount, status, initiation_state
-                    ) VALUES (%s, %s, 249000, 249000, 'PENDING', 'ACTIVE');
-                    """,
-                    (TENANT_A_UUID, order_id),
+                    (order_id, TENANT_A_SLUG, TENANT_A_UUID, intent_id),
                 )
         finally:
             setup_conn.close()
@@ -1764,10 +1947,10 @@ def test_11_xendit_qr_payment_callback_is_atomic_on_production_parity_schema() -
                     assert first_paid_at is not None
 
                     cur.execute(
-                        "SELECT status, initiation_state FROM public.payment_intents WHERE order_id = %s AND tenant_id = %s;",
-                        (order_id, TENANT_A_UUID),
+                        "SELECT tenant_id, status, initiation_state FROM public.payment_intents WHERE id = %s::uuid AND order_id = %s;",
+                        (intent_id, order_id),
                     )
-                    assert cur.fetchone() == ("PAID", "PAID")
+                    assert cur.fetchone() == (TENANT_A_SLUG, "PAID", "PAID")
 
                     cur.execute(
                         "SELECT status, processed_at, payload ? '_provenance' FROM public.payment_events WHERE event_id = %s;",
@@ -1799,6 +1982,19 @@ def test_11_xendit_qr_payment_callback_is_atomic_on_production_parity_schema() -
                     )
                     assert cur.fetchone() == (1, order_id, "PENDING")
 
+                    # Simulate pre-PR56 Production drift: orders=PAID, event=PROCESSED, intent stuck PENDING
+                    cur.execute(
+                        """
+                        UPDATE public.payment_intents
+                        SET status = 'PENDING', initiation_state = 'ACTIVE',
+                            updated_at = '2026-01-01T00:00:00+00'::timestamptz
+                        WHERE id = %s::uuid AND order_id = %s AND tenant_id = %s;
+                        """,
+                        (intent_id, order_id, TENANT_A_SLUG),
+                    )
+                verify_conn.commit()
+
+            # Replay #1 (PROCESSED event, stale PENDING intent) must converge intent to PAID
             second = client.post(
                 "/api/v1/payments/xendit/callback",
                 json=callback_payload,
@@ -1807,6 +2003,66 @@ def test_11_xendit_qr_payment_callback_is_atomic_on_production_parity_schema() -
             assert second.status_code == 200, second.text
             assert second.json()["status"] == "ALREADY_PROCESSED"
             assert second.json()["idempotent"] is True
+
+            with psycopg2.connect(dsn) as verify_conn:
+                with verify_conn.cursor() as cur:
+                    cur.execute(
+                        "SELECT status, initiation_state, updated_at FROM public.payment_intents WHERE id = %s::uuid AND order_id = %s AND tenant_id = %s;",
+                        (intent_id, order_id, TENANT_A_SLUG),
+                    )
+                    conv_row = cur.fetchone()
+                    assert conv_row is not None
+                    assert conv_row[0:2] == ("PAID", "PAID")
+                    converged_updated_at = conv_row[2]
+                    assert converged_updated_at > datetime.fromisoformat("2026-01-01T00:00:00+00:00")
+
+            # Replay #2 (already PAID intent) must keep updated_at stable and zero duplicates
+            third = client.post(
+                "/api/v1/payments/xendit/callback",
+                json=callback_payload,
+                headers={"x-callback-token": XENDIT_SECRET},
+            )
+            assert third.status_code == 200, third.text
+            assert third.json()["status"] == "ALREADY_PROCESSED"
+            assert third.json()["idempotent"] is True
+
+            # Negative replay: wrong linked payment_intent_id must fail closed (409) without mutating intent
+            with psycopg2.connect(dsn) as verify_conn:
+                with verify_conn.cursor() as cur:
+                    cur.execute(
+                        "UPDATE public.orders SET payment_intent_id = %s::uuid WHERE id = %s;",
+                        (str(uuid.uuid4()), order_id),
+                    )
+                    cur.execute(
+                        "UPDATE public.payment_intents SET status = 'PENDING', initiation_state = 'ACTIVE' WHERE id = %s::uuid;",
+                        (intent_id,),
+                    )
+                verify_conn.commit()
+            bad_replay = client.post(
+                "/api/v1/payments/xendit/callback",
+                json=callback_payload,
+                headers={"x-callback-token": XENDIT_SECRET},
+            )
+            assert bad_replay.status_code == 409, bad_replay.text
+            assert "Linked payment_intent projection mismatch" in bad_replay.json()["detail"]
+            assert f"tenant_slug='{TENANT_A_SLUG}'" in bad_replay.json()["detail"]
+            assert "rowcount=0" in bad_replay.json()["detail"]
+            with psycopg2.connect(dsn) as verify_conn:
+                with verify_conn.cursor() as cur:
+                    cur.execute(
+                        "SELECT status, initiation_state FROM public.payment_intents WHERE id = %s::uuid;",
+                        (intent_id,),
+                    )
+                    assert cur.fetchone() == ("PENDING", "ACTIVE")
+                    cur.execute(
+                        "UPDATE public.orders SET payment_intent_id = %s::uuid WHERE id = %s;",
+                        (intent_id, order_id),
+                    )
+                    cur.execute(
+                        "UPDATE public.payment_intents SET status = 'PAID', initiation_state = 'PAID', updated_at = %s WHERE id = %s::uuid;",
+                        (converged_updated_at, intent_id),
+                    )
+                verify_conn.commit()
 
         with psycopg2.connect(dsn) as verify_conn:
             with verify_conn.cursor() as cur:
@@ -1820,10 +2076,16 @@ def test_11_xendit_qr_payment_callback_is_atomic_on_production_parity_schema() -
                 assert final_order[3] == first_paid_at
 
                 cur.execute(
-                    "SELECT status, initiation_state FROM public.payment_intents WHERE order_id = %s AND tenant_id = %s;",
+                    "SELECT tenant_id, status, initiation_state, updated_at FROM public.payment_intents WHERE id = %s::uuid AND order_id = %s;",
+                    (intent_id, order_id),
+                )
+                final_intent = cur.fetchone()
+                assert final_intent == (TENANT_A_SLUG, "PAID", "PAID", converged_updated_at)
+                cur.execute(
+                    "SELECT COUNT(*) FROM public.payment_intents WHERE order_id = %s AND tenant_id = %s;",
                     (order_id, TENANT_A_UUID),
                 )
-                assert cur.fetchone() == ("PAID", "PAID")
+                assert cur.fetchone()[0] == 0
                 cur.execute(
                     "SELECT COUNT(*) FROM public.payment_events WHERE event_id = %s;",
                     ("evt_xendit_callback_e2e_01",),
@@ -1840,6 +2102,12 @@ def test_11_xendit_qr_payment_callback_is_atomic_on_production_parity_schema() -
                 )
                 assert cur.fetchone()[0] == 1
 
+        print(
+            f"[REPLAY_CONVERGENCE_PROOF] db={db_name} intent_tenant_id={TENANT_A_SLUG} "
+            "payment_intents=PENDING->PAID replay_http=200 second_replay_updated_at_stable=True "
+            "event=1 ledger=1 outbox=1 mismatch_replay_http=409",
+            flush=True,
+        )
         print(
             f"[XENDIT_CALLBACK_E2E_PROOF] db={db_name} route_http=200 replay_http=200 "
             "orders_paid=True payment_intent_paid=True event=1 ledger=1 outbox=1 paid_at_stable=True",
@@ -1861,6 +2129,7 @@ if __name__ == "__main__":
         ("3_duitku_hmac_s2s_single_call", test_03_duitku_hmac_sha256_and_s2s_single_call_pre_s2s_idempotency),
         ("4_capability_minting_ed25519", test_04_capability_minting_and_ed25519_provenance_verification),
         ("5_atomic_settlement_persistence", test_05_atomic_settlement_persistence_and_ledger_outbox_invariants),
+        ("5b_payment_intent_slug_replay_convergence", test_05b_payment_intent_slug_projection_replay_convergence_and_fail_closed),
         ("6_idempotency_conflict_late_quarantine", test_06_composite_idempotency_conflicting_replay_and_late_settlement_quarantine),
         ("7_8_ledger_outbox_zero_fulfillment_capi", test_07_08_zero_fulfillment_capi_and_ledger_outbox_contract),
         ("9_db_failure_rollback_503", test_09_database_failure_triggers_atomic_rollback_and_fail_closed_503),
