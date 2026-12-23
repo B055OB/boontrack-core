@@ -1496,6 +1496,35 @@ async def generate_fast_path_xendit_qris_batch1(
             "latency_ms": int((time.monotonic() - t0) * 1000),
         }
 
+    # Fail-closed first-party Xendit Dynamic QRIS allowlist gate BEFORE
+    # creating order ID or calling Xendit /qr_codes directly.
+    from app.core.security.xendit_first_party_allowlist import (
+        ERROR_CODE_NOT_AUTHORIZED,
+        XenditFirstPartyAllowlistError,
+        enforce_direct_xendit_qris_allowlist,
+    )
+    try:
+        enforce_direct_xendit_qris_allowlist(
+            checkout_purpose=None,
+            resolved_canonical_tenant_id=None,
+            credential_profile=None,
+            caller="academy_service.generate_fast_path_xendit_qris_batch1",
+        )
+    except XenditFirstPartyAllowlistError as allow_err:
+        return {
+            "status": "NOT_AUTHORIZED",
+            "error_code": ERROR_CODE_NOT_AUTHORIZED,
+            "reason": allow_err.reason,
+            "strict_hold": False,
+            "order_id": None,
+            "amount": amount,
+            "qr_string": "",
+            "qr_image_url": "",
+            "invoice_url": "",
+            "message": "Mohon maaf Kak, gerbang pembayaran resmi saat ini belum diotorisasi.",
+            "latency_ms": int((time.monotonic() - t0) * 1000),
+        }
+
     order_id = f"OB1-{uuid.uuid4().hex[:8].upper()}"
     product_name = "Kelas Inkubasi OnlineBoost Batch 1"
 

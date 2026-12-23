@@ -417,6 +417,14 @@ async def create_dynamic_qris_endpoint(
 
     try:
         adapter = PaymentAdapterFactory.resolve(tenant_ctx)
+    except PaymentAuthorizationError as auth_err:
+        from app.core.security.xendit_first_party_allowlist import build_payment_auth_error_detail
+
+        status_code, detail = build_payment_auth_error_detail(auth_err)
+        raise HTTPException(
+            status_code=status_code,
+            detail=detail,
+        )
     except PaymentConfigurationError as cfg_err:
         raise HTTPException(
             status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,

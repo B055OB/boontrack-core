@@ -552,6 +552,13 @@ async def generate_fast_track_checkout_response(
 
     # XENDIT IN-CHAT DYNAMIC QRIS (Nominal Pas, Tanpa Kode Unik Acak)
     if p_provider == "xendit" or clean_slug == "onlineboost":
+        from app.core.security.xendit_first_party_allowlist import enforce_direct_xendit_qris_allowlist
+        enforce_direct_xendit_qris_allowlist(
+            checkout_purpose=None,
+            resolved_canonical_tenant_id=None,
+            credential_profile=None,
+            caller="whatsapp.commerce.generate_fast_track_checkout_response",
+        )
         amount = base_amount
         unique_code = 0
         from app.services.xendit_service import xendit_service

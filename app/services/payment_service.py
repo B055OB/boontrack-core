@@ -259,6 +259,13 @@ class PaymentService:
                 metadata=metadata
             )
         else:
+            from app.core.security.xendit_first_party_allowlist import enforce_direct_xendit_qris_allowlist
+            enforce_direct_xendit_qris_allowlist(
+                checkout_purpose=None,
+                resolved_canonical_tenant_id=None,
+                credential_profile=None,
+                caller="payment_service.PaymentService.create_dynamic_qris",
+            )
             from app.services.xendit_service import xendit_service
             return await xendit_service.create_dynamic_qris(
                 external_id=order_id,

@@ -419,6 +419,32 @@ class CTWAStateEngine:
                 "caption": hold_caption,
             }
 
+        # Fail-closed first-party Xendit Dynamic QRIS allowlist gate BEFORE
+        # transitioning state, creating order ID, or invoking xendit_service.
+        from app.core.security.xendit_first_party_allowlist import (
+            ERROR_CODE_NOT_AUTHORIZED,
+            XenditFirstPartyAllowlistError,
+            enforce_direct_xendit_qris_allowlist,
+        )
+        try:
+            enforce_direct_xendit_qris_allowlist(
+                checkout_purpose=None,
+                resolved_canonical_tenant_id=None,
+                credential_profile=None,
+                caller="ctwa_state_engine.execute_deterministic_gatekeeper",
+            )
+        except XenditFirstPartyAllowlistError as allow_err:
+            return {
+                "status": "NOT_AUTHORIZED",
+                "error_code": ERROR_CODE_NOT_AUTHORIZED,
+                "reason": allow_err.reason,
+                "strict_hold": False,
+                "order_id": None,
+                "total_amount": SINGLE_OFFER_PRICE,
+                "qris_payload": "",
+                "caption": "Mohon maaf Kak, gerbang pembayaran resmi saat ini belum diotorisasi.",
+            }
+
         session["current_state"] = "STATE_PAYMENT_PENDING"
 
         # 1. Hitung 3-digit kode unik downward (100 - 999)

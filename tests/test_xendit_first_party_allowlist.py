@@ -635,3 +635,526 @@ async def test_route_non_xendit_provider_not_blocked_by_xendit_allowlist(monkeyp
     assert resp.status_code == 200, resp.text
     assert fake_lifecycle.initiate_or_reconcile_intent.call_count == 1
     assert adapter.create_dynamic_qris.await_count == 1
+
+
+# =============================================================================
+# 4. PaymentAuthorizationError Mapping (Anti HTTP 500)
+# =============================================================================
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "http_status,error_code",
+    [
+        (403, "CREDENTIAL_PROFILE_REQUIRED_FOR_PRODUCTION"),
+        (403, "AMBIGUOUS_CREDENTIAL_SECRET_VERSION"),
+        (401, "INTERNAL_HMAC_INVALID"),
+    ],
+)
+async def test_payment_route_maps_payment_authorization_error_without_500(
+    monkeypatch,
+    http_status,
+    error_code,
+):
+    from app.services.payment.base import PaymentAuthorizationError
+
+    monkeypatch.setenv(ENV_DEPLOYMENT_ENV, "production")
+    monkeypatch.setenv(ENV_XENDIT_FIRST_PARTY_ALLOWLIST_JSON, json.dumps(_make_allowlist_dict()))
+
+    auth_ctx = _make_auth_ctx()
+    tenant_ctx = TenantRuntimeContext(tenant_id=TEST_TENANT_UUID, slug="test-first-party", name="Test")
+    fake_lifecycle = MagicMock()
+    fake_lifecycle.initiate_or_reconcile_intent = MagicMock()
+
+    with (
+        patch.object(payment_route, "get_db_connection", return_value=MagicMock()),
+        patch("app.core.security.payment_auth_guard.verify_stage2_payment_initiation_request", return_value=auth_ctx),
+        patch("app.services.tenant_context_resolver.tenant_context_resolver.resolve_context", new=AsyncMock(return_value=tenant_ctx)),
+        patch(
+            "app.services.payment.factory.PaymentAdapterFactory.resolve",
+            side_effect=PaymentAuthorizationError(
+                message="Sensitive internal detail rejected",
+                error_code=error_code,
+                http_status=http_status,
+            ),
+        ),
+        patch("app.services.payment_intent_lifecycle.PaymentIntentLifecycleService", return_value=fake_lifecycle),
+    ):
+        transport = httpx.ASGITransport(app=_make_test_app())
+        async with httpx.AsyncClient(transport=transport, base_url="http://testserver") as client:
+            resp = await client.post(
+                "/api/v1/payments/qris/create",
+                headers={"Idempotency-Key": f"ik-auth-err-{error_code}"},
+                json={
+                    "tenant_slug": "test-first-party",
+                    "external_id": "ORD-FP-AUTHERR-001",
+                    "amount": 249000,
+                    "product_name": "OB-BATCH1-249K",
+                    "checkout_purpose": TEST_PURPOSE,
+                },
+            )
+
+    assert resp.status_code == http_status, resp.text
+    assert resp.status_code != 500
+    assert resp.json()["detail"]["error_code"] == error_code
+    assert fake_lifecycle.initiate_or_reconcile_intent.call_count == 0
+
+
+# =============================================================================
+# 5. D2C Order Routes Perimeter & PaymentAuthorizationError Mapping
+# =============================================================================
+
+
+def _make_d2c_app() -> FastAPI:
+    from app.routes.d2c_order_routes import d2c_router
+
+    app = FastAPI()
+    app.include_router(d2c_router)
+    return app
+
+
+@pytest.mark.asyncio
+async def test_d2c_quick_qris_denies_xendit_without_hmac_and_allowlist(monkeypatch):
+    monkeypatch.delenv(ENV_DEPLOYMENT_ENV, raising=False)
+    monkeypatch.delenv(ENV_XENDIT_FIRST_PARTY_ALLOWLIST_JSON, raising=False)
+
+    profile = _make_profile()
+    adapter = _make_adapter(profile=profile)
+    tenant_ctx = TenantRuntimeContext(tenant_id=TEST_TENANT_UUID, slug="test-first-party", name="Test")
+
+    with (
+        patch("app.services.tenant_context_resolver.tenant_context_resolver.resolve_context", new=AsyncMock(return_value=tenant_ctx)),
+        patch("app.services.payment.factory.PaymentAdapterFactory.resolve", return_value=adapter),
+    ):
+        transport = httpx.ASGITransport(app=_make_d2c_app())
+        async with httpx.AsyncClient(transport=transport, base_url="http://testserver") as client:
+            resp = await client.post(
+                "/api/v1/orders/qris-checkout",
+                json={
+                    "merchant_slug": "test-first-party",
+                    "merchant_name": "Test Store",
+                    "product_name": "Produk Uji",
+                    "customer_phone": "081234567890",
+                    "total_amount": 249000,
+                },
+            )
+
+    assert resp.status_code == 403, resp.text
+    assert resp.json()["detail"]["error_code"] == ERROR_CODE_NOT_AUTHORIZED
+    assert adapter.create_dynamic_qris.await_count == 0
+
+
+@pytest.mark.asyncio
+async def test_d2c_quick_qris_rejects_client_account_override(monkeypatch):
+    monkeypatch.setenv(ENV_DEPLOYMENT_ENV, "production")
+    monkeypatch.setenv(ENV_XENDIT_FIRST_PARTY_ALLOWLIST_JSON, json.dumps(_make_allowlist_dict()))
+
+    adapter = _make_adapter(profile=_make_profile())
+    with patch("app.services.payment.factory.PaymentAdapterFactory.resolve", return_value=adapter):
+        transport = httpx.ASGITransport(app=_make_d2c_app())
+        async with httpx.AsyncClient(transport=transport, base_url="http://testserver") as client:
+            resp = await client.post(
+                "/api/v1/orders/qris-checkout",
+                json={
+                    "merchant_slug": "test-first-party",
+                    "merchant_name": "Test Store",
+                    "product_name": "Produk Uji",
+                    "customer_phone": "081234567890",
+                    "total_amount": 249000,
+                    "metadata": {"credential_profile_id": TEST_PROFILE_ID},
+                },
+            )
+
+    assert resp.status_code == 403, resp.text
+    assert resp.json()["detail"]["error_code"] == "CLIENT_ACCOUNT_OVERRIDE_FORBIDDEN"
+    assert adapter.create_dynamic_qris.await_count == 0
+
+
+@pytest.mark.asyncio
+async def test_d2c_quick_qris_maps_payment_authorization_error_to_403():
+    from app.services.payment.base import PaymentAuthorizationError
+
+    tenant_ctx = TenantRuntimeContext(tenant_id=TEST_TENANT_UUID, slug="test-first-party", name="Test")
+    with (
+        patch("app.services.tenant_context_resolver.tenant_context_resolver.resolve_context", new=AsyncMock(return_value=tenant_ctx)),
+        patch(
+            "app.services.payment.factory.PaymentAdapterFactory.resolve",
+            side_effect=PaymentAuthorizationError(
+                message="Denied by factory",
+                error_code="CREDENTIAL_PROFILE_REQUIRED_FOR_PRODUCTION",
+                http_status=403,
+            ),
+        ),
+    ):
+        transport = httpx.ASGITransport(app=_make_d2c_app())
+        async with httpx.AsyncClient(transport=transport, base_url="http://testserver") as client:
+            resp = await client.post(
+                "/api/v1/orders/qris-checkout",
+                json={
+                    "merchant_slug": "test-first-party",
+                    "merchant_name": "Test Store",
+                    "product_name": "Produk Uji",
+                    "customer_phone": "081234567890",
+                    "total_amount": 249000,
+                },
+            )
+
+    assert resp.status_code == 403, resp.text
+    assert resp.json()["detail"]["error_code"] == "CREDENTIAL_PROFILE_REQUIRED_FOR_PRODUCTION"
+
+
+@pytest.mark.asyncio
+async def test_d2c_quick_qris_allows_valid_hmac_and_allowlist(monkeypatch):
+    monkeypatch.setenv(ENV_DEPLOYMENT_ENV, "production")
+    monkeypatch.setenv(ENV_XENDIT_FIRST_PARTY_ALLOWLIST_JSON, json.dumps(_make_allowlist_dict()))
+
+    profile = _make_profile()
+    adapter = _make_adapter(profile=profile)
+    auth_ctx = _make_auth_ctx()
+    tenant_ctx = TenantRuntimeContext(tenant_id=TEST_TENANT_UUID, slug="test-first-party", name="Test")
+
+    with (
+        patch("app.services.tenant_context_resolver.tenant_context_resolver.resolve_context", new=AsyncMock(return_value=tenant_ctx)),
+        patch("app.services.payment.factory.PaymentAdapterFactory.resolve", return_value=adapter),
+        patch("app.core.security.payment_auth_guard.verify_stage2_payment_initiation_request", return_value=auth_ctx),
+    ):
+        transport = httpx.ASGITransport(app=_make_d2c_app())
+        async with httpx.AsyncClient(transport=transport, base_url="http://testserver") as client:
+            resp = await client.post(
+                "/api/v1/orders/qris-checkout",
+                headers={
+                    "x-payment-internal-key-id": "k1",
+                    "x-payment-internal-timestamp": "1700000000",
+                    "x-payment-internal-nonce": "n1",
+                    "x-payment-internal-signature": "sig1",
+                    "x-order-id": "ORD-D2C-ALLOW-001",
+                },
+                json={
+                    "merchant_slug": "test-first-party",
+                    "merchant_name": "Test Store",
+                    "product_name": "Produk Uji",
+                    "customer_phone": "081234567890",
+                    "total_amount": 249000,
+                    "checkout_purpose": TEST_PURPOSE,
+                },
+            )
+
+    assert resp.status_code == 200, resp.text
+    assert adapter.create_dynamic_qris.await_count == 1
+
+
+@pytest.mark.asyncio
+async def test_d2c_quick_qris_allows_non_xendit_provider_without_allowlist(monkeypatch):
+    monkeypatch.setenv(ENV_DEPLOYMENT_ENV, "production")
+    monkeypatch.delenv(ENV_XENDIT_FIRST_PARTY_ALLOWLIST_JSON, raising=False)
+
+    adapter = MagicMock()
+    adapter.provider = "DUITKU"
+    adapter.credential_profile = None
+    adapter.credential_profile_id = None
+    adapter.create_dynamic_qris = AsyncMock(
+        return_value={"external_id": "ORD-DK-D2C", "amount": 100000, "qr_string": "000201DK"}
+    )
+    tenant_ctx = TenantRuntimeContext(tenant_id=OTHER_TENANT_UUID, slug="merchant-duitku", name="Merchant Duitku")
+
+    with (
+        patch("app.services.tenant_context_resolver.tenant_context_resolver.resolve_context", new=AsyncMock(return_value=tenant_ctx)),
+        patch("app.services.payment.factory.PaymentAdapterFactory.resolve", return_value=adapter),
+    ):
+        transport = httpx.ASGITransport(app=_make_d2c_app())
+        async with httpx.AsyncClient(transport=transport, base_url="http://testserver") as client:
+            resp = await client.post(
+                "/api/v1/orders/qris-checkout",
+                json={
+                    "merchant_slug": "merchant-duitku",
+                    "merchant_name": "Merchant Duitku",
+                    "product_name": "Produk Merchant",
+                    "customer_phone": "081234567890",
+                    "total_amount": 100000,
+                },
+            )
+
+    assert resp.status_code == 200, resp.text
+    assert adapter.create_dynamic_qris.await_count == 1
+
+
+@pytest.mark.asyncio
+async def test_d2c_submit_checkout_denies_xendit_without_allowlist_and_maps_auth_error(monkeypatch):
+    from app.services.payment.base import PaymentAuthorizationError
+
+    monkeypatch.delenv(ENV_DEPLOYMENT_ENV, raising=False)
+    monkeypatch.delenv(ENV_XENDIT_FIRST_PARTY_ALLOWLIST_JSON, raising=False)
+
+    adapter = _make_adapter(profile=_make_profile())
+    tenant_ctx = TenantRuntimeContext(
+        tenant_id=TEST_TENANT_UUID,
+        slug="test-first-party",
+        name="Test",
+        metadata={"payment_config": {"active_provider": "XENDIT"}},
+    )
+    payload = {
+        "merchant_slug": "test-first-party",
+        "customer_name": "Buyer",
+        "customer_phone": "081234567890",
+        "items": [{"product_id": "prod_1", "title": "Item", "price": 249000, "quantity": 1}],
+        "total_amount": 249000,
+    }
+
+    with (
+        patch("app.services.tenant_context_resolver.tenant_context_resolver.resolve_context", new=AsyncMock(return_value=tenant_ctx)),
+        patch("app.services.payment.factory.PaymentAdapterFactory.resolve", return_value=adapter),
+        patch("app.routes.d2c_order_routes.create_d2c_order_and_dispatch_qris", new=AsyncMock()) as mock_dispatch,
+    ):
+        transport = httpx.ASGITransport(app=_make_d2c_app())
+        async with httpx.AsyncClient(transport=transport, base_url="http://testserver") as client:
+            resp = await client.post("/api/v1/orders/checkout", json=payload)
+
+    assert resp.status_code == 403, resp.text
+    assert resp.json()["detail"]["error_code"] == ERROR_CODE_NOT_AUTHORIZED
+    assert mock_dispatch.await_count == 0
+
+    with (
+        patch("app.services.tenant_context_resolver.tenant_context_resolver.resolve_context", new=AsyncMock(return_value=tenant_ctx)),
+        patch(
+            "app.services.payment.factory.PaymentAdapterFactory.resolve",
+            side_effect=PaymentAuthorizationError(
+                message="Denied by factory",
+                error_code="AMBIGUOUS_CREDENTIAL_SECRET_VERSION",
+                http_status=403,
+            ),
+        ),
+        patch("app.routes.d2c_order_routes.create_d2c_order_and_dispatch_qris", new=AsyncMock()) as mock_dispatch2,
+    ):
+        transport = httpx.ASGITransport(app=_make_d2c_app())
+        async with httpx.AsyncClient(transport=transport, base_url="http://testserver") as client:
+            resp2 = await client.post("/api/v1/orders/checkout", json=payload)
+
+    assert resp2.status_code == 403, resp2.text
+    assert resp2.json()["detail"]["error_code"] == "AMBIGUOUS_CREDENTIAL_SECRET_VERSION"
+    assert mock_dispatch2.await_count == 0
+
+
+# =============================================================================
+# 6. Legacy Unmounted checkout_router.py Defense-in-Depth
+# =============================================================================
+
+
+@pytest.mark.asyncio
+async def test_checkout_router_unmounted_and_fail_closed():
+    from app.api.v1.api import api_v1_router
+    import app.routes.checkout_router as checkout_router_mod
+    from app.services.payment.base import PaymentAuthorizationError
+
+    api_paths = {getattr(r, "path", "") for r in api_v1_router.routes}
+    assert "/v1/orders/qris-checkout" not in api_paths
+    main_source = (REPO_ROOT / "app" / "main.py").read_text(encoding="utf-8")
+    assert "checkout_router" not in main_source
+    assert "checkout_api_router" not in main_source
+
+    app = FastAPI()
+    app.include_router(checkout_router_mod.checkout_api_router)
+    adapter = _make_adapter(profile=_make_profile())
+    tenant_ctx = TenantRuntimeContext(tenant_id=TEST_TENANT_UUID, slug="test-first-party", name="Test")
+    body = {
+        "merchant_slug": "test-first-party",
+        "merchant_name": "Test Store",
+        "product_name": "Produk Uji",
+        "customer_phone": "081234567890",
+        "total_amount": 249000,
+    }
+
+    with (
+        patch.object(checkout_router_mod.tenant_context_resolver, "resolve_context", new=AsyncMock(return_value=tenant_ctx)),
+        patch.object(checkout_router_mod.PaymentAdapterFactory, "resolve", return_value=adapter),
+    ):
+        transport = httpx.ASGITransport(app=app)
+        async with httpx.AsyncClient(transport=transport, base_url="http://testserver") as client:
+            resp = await client.post("/v1/orders/qris-checkout", json=body)
+    assert resp.status_code == 403, resp.text
+    assert resp.json()["detail"]["error_code"] == ERROR_CODE_NOT_AUTHORIZED
+    assert adapter.create_dynamic_qris.await_count == 0
+
+    with (
+        patch.object(checkout_router_mod.tenant_context_resolver, "resolve_context", new=AsyncMock(return_value=tenant_ctx)),
+        patch.object(
+            checkout_router_mod.PaymentAdapterFactory,
+            "resolve",
+            side_effect=PaymentAuthorizationError(
+                message="Denied",
+                error_code="CREDENTIAL_PROFILE_REQUIRED_FOR_PRODUCTION",
+                http_status=403,
+            ),
+        ),
+    ):
+        transport = httpx.ASGITransport(app=app)
+        async with httpx.AsyncClient(transport=transport, base_url="http://testserver") as client:
+            resp2 = await client.post("/v1/orders/qris-checkout", json=body)
+    assert resp2.status_code == 403, resp2.text
+    assert resp2.json()["detail"]["error_code"] == "CREDENTIAL_PROFILE_REQUIRED_FOR_PRODUCTION"
+
+
+# =============================================================================
+# 7. Active Direct Xendit Paths Fail-Closed Regardless of Legacy Env Flags
+# =============================================================================
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "tenant_slug,tenant_meta",
+    [
+        ("onlineboost", {"payment_provider": "xendit"}),
+        ("other-xendit-tenant", {"payment_provider": "xendit"}),
+    ],
+)
+async def test_unified_conversation_service_blocks_xendit_without_allowlist(
+    monkeypatch,
+    tenant_slug,
+    tenant_meta,
+):
+    from app.services.unified_conversation_service import unified_conversation_engine
+
+    monkeypatch.setenv("ENABLE_ACADEMY_DIRECT_CHECKOUT", "true")
+    monkeypatch.setenv("ONLINEBOOST_PAYMENT_STRICT_HOLD", "false")
+    monkeypatch.delenv(ENV_DEPLOYMENT_ENV, raising=False)
+    monkeypatch.delenv(ENV_XENDIT_FIRST_PARTY_ALLOWLIST_JSON, raising=False)
+
+    fake_tenant_details = {
+        "tenant": {"id": TEST_TENANT_UUID, "slug": tenant_slug, "name": "Test Tenant", "metadata": tenant_meta},
+        "metadata": tenant_meta,
+        "products": [{"id": "p1", "slug": "produk-uji", "title": "Produk Uji", "price": 249000}],
+    }
+
+    with (
+        patch("app.services.whatsapp_service.get_supabase", return_value=None),
+        patch("app.services.conversation_history_service.get_recent_chat_history", new=AsyncMock(return_value=[])),
+        patch("app.services.ctwa_state_engine.ctwa_state_engine.process_turn", new=AsyncMock(return_value=None)),
+        patch("app.services.onboarding_service.onboarding_service.get_tenant_details_by_slug", return_value=fake_tenant_details),
+        patch("app.services.unified_conversation_service.get_tenant_products_from_db", return_value=("Test Tenant", fake_tenant_details["products"])),
+        patch("app.services.xendit_service.xendit_service.create_dynamic_qris", new=AsyncMock()) as mock_xendit_qr,
+    ):
+        res = await unified_conversation_engine.process_chat(
+            tenant_slug=tenant_slug,
+            message="minta qris sekarang",
+            sender_id="6281234567890",
+            sender_name="Buyer",
+            channel="webchat",
+        )
+
+    assert res["success"] is False, res
+    assert res["error_code"] == ERROR_CODE_NOT_AUTHORIZED
+    assert res["media_url"] is None
+    assert res["qr_code_url"] is None
+    assert mock_xendit_qr.await_count == 0
+
+
+@pytest.mark.asyncio
+async def test_direct_xendit_callers_deny_even_when_legacy_flags_enabled(monkeypatch):
+    from app.services.academy_service import generate_fast_path_xendit_qris_batch1
+    from app.services.ctwa_state_engine import ctwa_state_engine
+    from app.services.official_support_router import handle_official_support_vip_upsell
+    from app.services.payment_orchestrator import PaymentOrchestrator
+    from app.services.payment_service import PaymentService
+    from app.services.whatsapp.commerce import generate_fast_track_checkout_response
+
+    monkeypatch.setenv("ENABLE_ACADEMY_DIRECT_CHECKOUT", "true")
+    monkeypatch.setenv("ONLINEBOOST_PAYMENT_STRICT_HOLD", "false")
+    monkeypatch.setenv("PILOT_INTERNAL_WHITELIST", "6288226098088")
+    monkeypatch.setenv("PAYMENT_GATEWAY_PROVIDER", "xendit")
+    monkeypatch.delenv(ENV_DEPLOYMENT_ENV, raising=False)
+    monkeypatch.delenv(ENV_XENDIT_FIRST_PARTY_ALLOWLIST_JSON, raising=False)
+
+    ctwa_state_engine.sessions.clear()
+    caller_phone = "6288226098088"
+
+    # 1. ctwa_state_engine.execute_deterministic_gatekeeper
+    with (
+        patch("app.services.ctwa_state_engine.xendit_service.create_dynamic_qris", new=AsyncMock()) as mock_ctwa_xendit,
+        patch("app.services.academy_service.is_onlineboost_payment_held", return_value=False),
+    ):
+        ctwa_res = await ctwa_state_engine.execute_deterministic_gatekeeper(
+            phone=caller_phone,
+            name="Whitelisted Pilot",
+            email="pilot@example.invalid",
+            phone_number_id="1419090974617162",
+        )
+    assert ctwa_res["status"] == "NOT_AUTHORIZED"
+    assert ctwa_res["error_code"] == ERROR_CODE_NOT_AUTHORIZED
+    assert ctwa_res["order_id"] is None
+    assert ctwa_res["qris_payload"] == ""
+    assert mock_ctwa_xendit.await_count == 0
+    assert ctwa_state_engine.sessions.get(caller_phone, {}).get("current_state") != "STATE_PAYMENT_PENDING"
+
+    # 2. academy_service.generate_fast_path_xendit_qris_batch1
+    with (
+        patch("app.services.academy_service.is_onlineboost_payment_held", return_value=False),
+        patch("httpx.AsyncClient.post", new=AsyncMock()) as mock_http_post,
+    ):
+        fp_res = await generate_fast_path_xendit_qris_batch1(
+            customer_phone=caller_phone,
+            customer_name="Whitelisted Pilot",
+            customer_email="pilot@example.invalid",
+            tenant_id="onlineboost",
+        )
+    assert fp_res["status"] == "NOT_AUTHORIZED"
+    assert fp_res["error_code"] == ERROR_CODE_NOT_AUTHORIZED
+    assert fp_res["order_id"] is None
+    assert fp_res["qr_string"] == ""
+    assert mock_http_post.await_count == 0
+
+    # 3. official_support_router.handle_official_support_vip_upsell
+    with (
+        patch("app.services.official_support_router.find_tenant_by_admin_phone_or_text", new=AsyncMock(return_value={"id": TEST_TENANT_UUID, "slug": "test-shop", "name": "Test Shop", "metadata": {}})),
+        patch("app.services.official_support_router.xendit_service.create_qr_code", new=AsyncMock()) as mock_support_xendit,
+    ):
+        sup_res = await handle_official_support_vip_upsell(
+            incoming_text="ya bayar qris",
+            sender_phone=caller_phone,
+            contact_name="Owner",
+        )
+    assert sup_res is not None
+    assert sup_res["error_code"] == ERROR_CODE_NOT_AUTHORIZED
+    assert sup_res["media_url"] is None
+    assert mock_support_xendit.await_count == 0
+
+    # 4. whatsapp.commerce.generate_fast_track_checkout_response
+    fake_details = {
+        "tenant": {"id": TEST_TENANT_UUID, "slug": "onlineboost", "name": "OnlineBoost", "metadata": {"payment_provider": "xendit"}},
+        "metadata": {"payment_provider": "xendit"},
+    }
+    with (
+        patch("app.services.whatsapp.commerce.get_tenant_products_from_db", return_value=("OnlineBoost", [{"id": "p1", "slug": "batch-1", "title": "Batch 1", "price": 249000}])),
+        patch("app.services.onboarding_service.onboarding_service.get_tenant_details_by_slug", return_value=fake_details),
+        patch("app.services.xendit_service.xendit_service.create_qris_invoice", new=AsyncMock()) as mock_comm_xendit,
+    ):
+        with pytest.raises(XenditFirstPartyAllowlistError) as comm_exc:
+            await generate_fast_track_checkout_response(
+                tenant_slug="onlineboost",
+                from_phone=caller_phone,
+                contact_name="Buyer",
+            )
+    assert comm_exc.value.error_code == ERROR_CODE_NOT_AUTHORIZED
+    assert mock_comm_xendit.await_count == 0
+
+    # 5. PaymentService.create_dynamic_qris (Xendit branch)
+    with patch("app.services.xendit_service.xendit_service.create_dynamic_qris", new=AsyncMock()) as mock_ps_xendit:
+        with pytest.raises(XenditFirstPartyAllowlistError):
+            await PaymentService.create_dynamic_qris(order_id="ORD-PS-1", amount=249000, tenant_id="onlineboost")
+    assert mock_ps_xendit.await_count == 0
+
+    # 6. PaymentOrchestrator.create_qr_code (Xendit branch)
+    orch = PaymentOrchestrator(supabase_client=MagicMock())
+    with patch("app.services.xendit_service.xendit_service.create_qr_code", new=AsyncMock()) as mock_orch_xendit:
+        with pytest.raises(XenditFirstPartyAllowlistError):
+            await orch.create_qr_code(external_id="ORD-ORCH-1", amount=249000, tenant_id="onlineboost", gateway="xendit")
+    assert mock_orch_xendit.await_count == 0
+
+
+def test_saas_billing_paths_remain_isolated_from_payment_route():
+    shop_sub_src = (REPO_ROOT / "app" / "routes" / "shop_subscription_routes.py").read_text(encoding="utf-8")
+    billing_src = (REPO_ROOT / "app" / "routes" / "billing_routes.py").read_text(encoding="utf-8")
+    assert "create_dynamic_qris_endpoint" not in shop_sub_src
+    assert "create_dynamic_qris_endpoint" not in billing_src
+    assert "SAAS_BILLING_STAGE3_HOLD" in shop_sub_src or "SAAS_BILLING_STAGE3_HOLD" in (
+        REPO_ROOT / "app" / "services" / "saas_billing_service.py"
+    ).read_text(encoding="utf-8")
+    assert "SAAS_BILLING_STAGE3_HOLD" in billing_src

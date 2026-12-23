@@ -486,3 +486,109 @@ def validate_first_party_xendit_dynamic_qris_request(
         "Request tuple is not authorized by the first-party Xendit Dynamic QRIS allowlist.",
         reason="ALLOWLIST_TUPLE_NOT_ALLOWED",
     )
+
+
+def build_payment_auth_error_detail(
+    exc: PaymentAuthorizationError,
+    *,
+    fallback_status: int = 403,
+) -> Tuple[int, dict[str, Any]]:
+    """Maps PaymentAuthorizationError to safe HTTP status + JSON detail (never HTTP 500 or stack trace)."""
+    raw_status = getattr(exc, "http_status", None)
+    status_code = (
+        raw_status
+        if type(raw_status) is int and 400 <= raw_status < 500 or (type(raw_status) is int and raw_status == 503)
+        else fallback_status
+    )
+    error_code = str(getattr(exc, "error_code", None) or "PAYMENT_AUTHORIZATION_FAILED").strip()
+    message = str(getattr(exc, "message", None) or str(exc) or "Payment operation is not authorized.").strip()
+    detail: dict[str, Any] = {
+        "error_code": error_code,
+        "message": message,
+    }
+    reason = getattr(exc, "reason", None)
+    if type(reason) is str and reason.strip():
+        detail["reason"] = reason.strip()
+    return status_code, detail
+
+
+def resolve_and_verify_checkout_purpose(
+    *,
+    body_purpose_top: Any,
+    raw_meta: Mapping[str, Any],
+    auth_ctx: Any,
+    req_headers: Mapping[str, Any],
+) -> Tuple[Optional[str], bool]:
+    """Extracts and cross-checks checkout_purpose while rejecting unsigned headers or conflicts."""
+    meta_purpose_present = "checkout_purpose" in raw_meta
+    body_purpose_meta = raw_meta.get("checkout_purpose") if meta_purpose_present else None
+    auth_purpose_raw = getattr(auth_ctx, "checkout_purpose", None)
+    auth_purpose = auth_purpose_raw if type(auth_purpose_raw) is str else None
+    norm_req_headers = {str(k).strip().lower(): str(v) for k, v in req_headers.items()}
+    hdr_purpose_present = "x-checkout-purpose" in norm_req_headers
+    hdr_purpose = norm_req_headers.get("x-checkout-purpose") if hdr_purpose_present else None
+
+    if body_purpose_top is not None and meta_purpose_present and body_purpose_top != body_purpose_meta:
+        raise XenditFirstPartyAllowlistError(
+            "Conflicting checkout_purpose values between payload and metadata.",
+            reason="CHECKOUT_PURPOSE_MISMATCH",
+        )
+    signed_body_purpose = body_purpose_top if body_purpose_top is not None else body_purpose_meta
+    if auth_purpose is not None and signed_body_purpose is not None and auth_purpose != signed_body_purpose:
+        raise XenditFirstPartyAllowlistError(
+            "checkout_purpose conflicts with authenticated request context.",
+            reason="CHECKOUT_PURPOSE_MISMATCH",
+        )
+    resolved_checkout_purpose = auth_purpose if auth_purpose is not None else signed_body_purpose
+    if hdr_purpose_present:
+        if resolved_checkout_purpose is None:
+            raise XenditFirstPartyAllowlistError(
+                "Unsigned X-Checkout-Purpose header cannot authorize checkout without HMAC-bound purpose.",
+                reason="UNAUTHENTICATED_CHECKOUT_PURPOSE_HEADER",
+            )
+        if hdr_purpose != resolved_checkout_purpose:
+            raise XenditFirstPartyAllowlistError(
+                "X-Checkout-Purpose header conflicts with authenticated checkout_purpose.",
+                reason="CHECKOUT_PURPOSE_MISMATCH",
+            )
+
+    checkout_purpose_supplied = (
+        auth_purpose is not None
+        or body_purpose_top is not None
+        or meta_purpose_present
+        or hdr_purpose_present
+    )
+    return resolved_checkout_purpose, checkout_purpose_supplied
+
+
+def enforce_direct_xendit_qris_allowlist(
+    *,
+    checkout_purpose: Any = None,
+    resolved_canonical_tenant_id: Any = None,
+    credential_profile: Any = None,
+    provider: str = ALLOWED_PROVIDER,
+    channel: str = ALLOWED_CHANNEL,
+    caller: str = "",
+    environ: Optional[Mapping[str, str]] = None,
+) -> XenditFirstPartyAllowlistEntry:
+    """Unconditional fail-closed allowlist guard for direct/legacy Xendit Dynamic QRIS callers.
+
+    Cannot be bypassed by legacy env flags (ENABLE_ACADEMY_DIRECT_CHECKOUT,
+    ONLINEBOOST_PAYMENT_STRICT_HOLD, etc.) or missing BOONTRACK_DEPLOYMENT_ENV.
+    """
+    try:
+        return validate_first_party_xendit_dynamic_qris_request(
+            checkout_purpose=checkout_purpose,
+            resolved_canonical_tenant_id=resolved_canonical_tenant_id,
+            credential_profile=credential_profile,
+            provider=provider,
+            channel=channel,
+            environ=environ,
+        )
+    except XenditFirstPartyAllowlistError as exc:
+        logger.warning(
+            "[XENDIT_ALLOWLIST_DIRECT_DENY] caller=%s reason=%s",
+            caller or "unknown",
+            exc.reason,
+        )
+        raise
