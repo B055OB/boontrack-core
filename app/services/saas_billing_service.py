@@ -41,6 +41,8 @@ WIB_TZ = timezone(timedelta(hours=7))
 STAGE3_BILLING_HOLD_ERROR_CODE = "BILLING_STAGE3_HOLD"
 SAAS_BILLING_WEBHOOK_STAGE3_HOLD_CODE = "SAAS_BILLING_WEBHOOK_STAGE3_HOLD"
 SAAS_BILLING_LEGACY_WEBHOOK_RETIRED_CODE = "SAAS_BILLING_LEGACY_WEBHOOK_RETIRED"
+AI_TOPUP_DISABLED_WAVE1_ERROR_CODE = "AI_TOPUP_DISABLED_WAVE1"
+MIN_SAAS_INVOICE_DURATION_SECONDS = 86400
 STAGE3_BILLING_HOLD_MESSAGE = (
     "Transaksi dan aktivasi billing SaaS saat ini sedang ditahan (Stage 3 Billing Hold). "
     "Pembayaran otomatis belum diaktifkan."
@@ -96,6 +98,18 @@ def is_stage3_billing_hold_active() -> bool:
 def is_non_waba_enabled() -> bool:
     """Fail-closed Non-WABA release gate (disabled unless explicitly 'true')."""
     return str(os.environ.get("WHATSAPP_NON_WABA_ENABLED", "")).strip().lower() == "true"
+
+
+def get_saas_invoice_duration_seconds() -> int:
+    """Returns Xendit /v2/invoices duration with fail-safe lower bound >= 86400s (24 hours)."""
+    raw = str(os.environ.get("SAAS_BILLING_INVOICE_DURATION_SECONDS", "")).strip()
+    if not raw:
+        return MIN_SAAS_INVOICE_DURATION_SECONDS
+    try:
+        parsed = int(raw)
+    except ValueError:
+        return MIN_SAAS_INVOICE_DURATION_SECONDS
+    return max(MIN_SAAS_INVOICE_DURATION_SECONDS, parsed)
 
 
 def is_valid_uuid(raw: Any) -> bool:
@@ -509,61 +523,156 @@ def compute_tier_lifecycle_pricing(
     target_tier = target.get("canonical_tier")
     if not target_tier or not has_future_active_expiry or parsed_expiry is None:
         invoice_amount = gross_amount + unique_code
+        if is_trial and gross_amount > 0:
+            billing_mode = "TRIAL_CONVERSION"
+        elif current_spec.monthly_idr == 0 and gross_amount > 0:
+            billing_mode = "FREE_TIER_CONVERSION"
+        else:
+            billing_mode = "STANDARD_PLAN"
         return {
             "is_renewal": False,
             "is_upgrade": False,
+            "billing_mode": billing_mode,
+            "current_tier": current_spec.canonical_tier,
+            "current_tier_price": current_spec.monthly_idr,
+            "new_tier_price": gross_amount,
+            "days_remaining": 0,
             "gross_amount": gross_amount,
             "proration_credit_idr": 0,
             "unique_code": unique_code,
             "invoice_amount": invoice_amount,
             "payable_amount_idr": invoice_amount,
             "anchor_date": cur_now,
+            "renewal_date": cur_now.isoformat(),
         }
 
     current_rank = TIER_RANK.get(current_spec.canonical_tier, 0)
     target_rank = TIER_RANK.get(target_tier, 0)
+    remaining_seconds = max(0.0, (parsed_expiry - cur_now).total_seconds())
+    remaining_days = min(30, max(0, math.ceil(remaining_seconds / 86400.0)))
 
     if current_rank == target_rank:
         invoice_amount = gross_amount + unique_code
         return {
             "is_renewal": True,
             "is_upgrade": False,
+            "billing_mode": "SAME_TIER_RENEWAL",
+            "current_tier": current_spec.canonical_tier,
+            "current_tier_price": current_spec.monthly_idr,
+            "new_tier_price": gross_amount,
+            "days_remaining": remaining_days,
             "gross_amount": gross_amount,
             "proration_credit_idr": 0,
             "unique_code": unique_code,
             "invoice_amount": invoice_amount,
             "payable_amount_idr": invoice_amount,
             "anchor_date": parsed_expiry,
+            "renewal_date": parsed_expiry.isoformat(),
         }
 
     if target_rank > current_rank:
-        remaining_seconds = max(0.0, (parsed_expiry - cur_now).total_seconds())
-        remaining_days = min(30, max(0, math.ceil(remaining_seconds / 86400.0)))
         proration_credit_idr = int(round((remaining_days / 30.0) * current_spec.monthly_idr))
         net_after_proration = max(0, gross_amount - proration_credit_idr)
         invoice_amount = net_after_proration + unique_code
         return {
             "is_renewal": False,
             "is_upgrade": True,
+            "billing_mode": "UPGRADE_PRORATION",
+            "current_tier": current_spec.canonical_tier,
+            "current_tier_price": current_spec.monthly_idr,
+            "new_tier_price": gross_amount,
+            "days_remaining": remaining_days,
             "gross_amount": gross_amount,
             "proration_credit_idr": proration_credit_idr,
             "unique_code": unique_code,
             "invoice_amount": invoice_amount,
             "payable_amount_idr": invoice_amount,
             "anchor_date": cur_now,
+            "renewal_date": parsed_expiry.isoformat(),
         }
 
     invoice_amount = gross_amount + unique_code
     return {
         "is_renewal": False,
         "is_upgrade": False,
+        "billing_mode": "STANDARD_PLAN",
+        "current_tier": current_spec.canonical_tier,
+        "current_tier_price": current_spec.monthly_idr,
+        "new_tier_price": gross_amount,
+        "days_remaining": remaining_days,
         "gross_amount": gross_amount,
         "proration_credit_idr": 0,
         "unique_code": unique_code,
         "invoice_amount": invoice_amount,
         "payable_amount_idr": invoice_amount,
         "anchor_date": cur_now,
+        "renewal_date": parsed_expiry.isoformat(),
     }
+
+
+def calculate_saas_billing_lifecycle(
+    *,
+    tenant: Dict[str, Any],
+    plan_tier: Optional[str] = None,
+    addon_sku: Optional[str] = None,
+    billing_cycle: Optional[str] = None,
+    duration_months: Optional[int] = None,
+    unique_code: int = 0,
+    now: Optional[datetime] = None,
+) -> Tuple[Dict[str, Any], Dict[str, Any]]:
+    """Single read-only SSOT lifecycle & pricing calculator shared by preview and invoice creation.
+
+    Performs zero database writes and zero provider calls.
+    """
+    target = resolve_canonical_billing_target(
+        plan_tier=plan_tier,
+        addon_sku=addon_sku,
+        billing_cycle=billing_cycle,
+        duration_months=duration_months,
+    )
+    cur_now = now or datetime.now(timezone.utc)
+    if cur_now.tzinfo is None:
+        cur_now = cur_now.replace(tzinfo=timezone.utc)
+
+    t_meta = tenant.get("metadata") if isinstance(tenant.get("metadata"), dict) else {}
+    is_trial = (
+        "TRIAL" in str(tenant.get("tier") or "").upper()
+        or str(tenant.get("subscription_status") or "").strip().lower() == "trial"
+        or str(tenant.get("status") or "").strip().lower() == "trial"
+        or str(t_meta.get("subscription_status") or "").strip().lower() == "trial"
+        or bool(t_meta.get("is_trial"))
+    )
+
+    if target["purchase_type"] == "TIER":
+        lifecycle = compute_tier_lifecycle_pricing(
+            current_tier_raw=tenant.get("subscription_tier") or tenant.get("tier"),
+            current_status_raw=tenant.get("subscription_status") or tenant.get("status"),
+            current_expires_at=tenant.get("subscription_ends_at") or t_meta.get("subscription_ends_at"),
+            is_trial=is_trial,
+            target=target,
+            unique_code=unique_code,
+            now=cur_now,
+        )
+    else:
+        gross_amount = int(target["gross_amount"])
+        invoice_amount = gross_amount + unique_code
+        lifecycle = {
+            "is_renewal": False,
+            "is_upgrade": False,
+            "billing_mode": "ADDON_PURCHASE",
+            "current_tier": str(tenant.get("subscription_tier") or tenant.get("tier") or "FREE").strip().upper(),
+            "current_tier_price": 0,
+            "new_tier_price": gross_amount,
+            "days_remaining": 0,
+            "gross_amount": gross_amount,
+            "proration_credit_idr": 0,
+            "unique_code": unique_code,
+            "invoice_amount": invoice_amount,
+            "payable_amount_idr": invoice_amount,
+            "anchor_date": cur_now,
+            "renewal_date": cur_now.isoformat(),
+        }
+    return target, lifecycle
 
 
 def evaluate_affiliate_identity_and_self_referral(
@@ -1035,6 +1144,8 @@ def _build_existing_invoice_response(
         "external_id": resolved_external_id,
         "reference_id": resolved_reference_id,
         "invoice_url": inv.get("invoice_url"),
+        "payment_url": inv.get("invoice_url"),
+        "payment_instrument": inv_meta.get("payment_instrument") or "XENDIT_INVOICE",
         "qr_string": inv.get("qr_string"),
         "qr_id": resolved_qr_id,
         "expires_at": resolved_expires_at,
@@ -1168,12 +1279,24 @@ async def create_saas_billing_invoice(
             "is_renewal": False,
         }
 
+    cur_now = now or datetime.now(timezone.utc)
+    if cur_now.tzinfo is None:
+        cur_now = cur_now.replace(tzinfo=timezone.utc)
+
+    t_meta = tenant.get("metadata") if isinstance(tenant.get("metadata"), dict) else {}
+
+    # Observasi G2-01: Core authoritatively locks unique_code = 0 for SaaS Xendit invoices
+    # and NEVER accepts unique_code overrides from Inbox/client payloads.
+    authoritative_unique_code = 0
     try:
-        target = resolve_canonical_billing_target(
+        target, lifecycle = calculate_saas_billing_lifecycle(
+            tenant=tenant,
             plan_tier=plan_tier,
             addon_sku=addon_sku,
             billing_cycle=billing_cycle,
             duration_months=duration_months,
+            unique_code=authoritative_unique_code,
+            now=cur_now,
         )
     except PermissionError as perm_err:
         return {
@@ -1193,54 +1316,6 @@ async def create_saas_billing_invoice(
             "fail_closed": True,
             "error": str(val_err) or "INVALID_BILLING_TARGET",
             "message": "Target paket atau add-on tidak valid.",
-            "attribution": empty_attr,
-            "is_upgrade": False,
-            "is_renewal": False,
-        }
-
-    cur_now = now or datetime.now(timezone.utc)
-    if cur_now.tzinfo is None:
-        cur_now = cur_now.replace(tzinfo=timezone.utc)
-
-    t_meta = tenant.get("metadata") if isinstance(tenant.get("metadata"), dict) else {}
-    is_trial = (
-        "TRIAL" in str(tenant.get("tier") or "").upper()
-        or str(tenant.get("subscription_status") or "").strip().lower() == "trial"
-    )
-
-    # Observasi G2-01: Core authoritatively locks unique_code = 0 for SaaS Xendit invoices
-    # and NEVER accepts unique_code overrides from Inbox/client payloads.
-    authoritative_unique_code = 0
-    try:
-        if target["purchase_type"] == "TIER":
-            lifecycle = compute_tier_lifecycle_pricing(
-                current_tier_raw=tenant.get("subscription_tier") or tenant.get("tier"),
-                current_status_raw=tenant.get("subscription_status") or tenant.get("status"),
-                current_expires_at=tenant.get("subscription_ends_at") or t_meta.get("subscription_ends_at"),
-                is_trial=is_trial,
-                target=target,
-                unique_code=authoritative_unique_code,
-                now=cur_now,
-            )
-        else:
-            gross_amount = int(target["gross_amount"])
-            invoice_amount = gross_amount + authoritative_unique_code
-            lifecycle = {
-                "is_renewal": False,
-                "is_upgrade": False,
-                "gross_amount": gross_amount,
-                "proration_credit_idr": 0,
-                "unique_code": authoritative_unique_code,
-                "invoice_amount": invoice_amount,
-                "payable_amount_idr": invoice_amount,
-                "anchor_date": cur_now,
-            }
-    except ValueError as err:
-        return {
-            "success": False,
-            "status_code": 400,
-            "fail_closed": True,
-            "error": str(err),
             "attribution": empty_attr,
             "is_upgrade": False,
             "is_renewal": False,
@@ -1579,22 +1654,27 @@ async def create_saas_billing_invoice(
             logger.error("[SAAS_BILLING] Failed marking %s for %s: %s", target_status, generated_invoice_id, mark_err)
             return None
 
+    invoice_duration_seconds = get_saas_invoice_duration_seconds()
     xendit_api_url = (os.environ.get("XENDIT_API_URL") or "https://api.xendit.co").rstrip("/")
     basic_token = base64.b64encode(f"{xendit_key}:".encode("utf-8")).decode("ascii")
     xendit_headers = {
         "Authorization": f"Basic {basic_token}",
         "Content-Type": "application/json",
     }
+    # Single Payment Instrument Policy (Wave 1):
+    # - POST /v2/invoices ONLY (zero dual POST /qr_codes calls).
+    # - Do NOT restrict payment_methods or available_qr_codes so all active
+    #   Xendit channels (QRIS + Virtual Account incl. BRI VA) remain available.
+    # - Minimum invoice_duration >= 86400s (24 hours) for UKM/BRILink/VA payments.
     xendit_payload: Dict[str, Any] = {
         "external_id": xendit_external_id,
         "amount": lifecycle["invoice_amount"],
         "currency": "IDR",
-        "invoice_duration": 86400,
+        "invoice_duration": invoice_duration_seconds,
         "description": (
             f"{'Add-On' if target['purchase_type'] == 'ADDON' else 'Paket'} "
             f"{target['display_name']} ({target['duration_months']} bln) - {tenant.get('name') or clean_slug}"
         ),
-        "available_qr_codes": [{"qr_code_type": "QRIS"}],
         "items": [
             {
                 "name": target["display_name"],
@@ -1605,6 +1685,7 @@ async def create_saas_billing_invoice(
         ],
         "metadata": {
             "billing_domain": "SAAS_BILLING",
+            "payment_instrument": "XENDIT_INVOICE",
             "tenant_id": tenant["id"],
             "tenant_slug": clean_slug,
             "purchase_type": target["purchase_type"],
@@ -1633,175 +1714,98 @@ async def create_saas_billing_invoice(
     if effective_email:
         xendit_payload["payer_email"] = effective_email
 
-    # 1. Primary Direct Dynamic QRIS via Xendit /qr_codes (OnlineBoost pattern)
-    app_domain = (os.environ.get("APP_DOMAIN") or "https://api.boontrack.com").rstrip("/")
-    qris_callback_url = f"{app_domain}/api/v1/payments/xendit/callback"
-    qris_headers = {
-        "Authorization": f"Basic {basic_token}",
-        "Content-Type": "application/json",
-        "api-version": "2022-07-31",
-        "Idempotency-Key": f"qris:{clean_idempotency_key}" if clean_idempotency_key else xendit_external_id,
-    }
-    qris_payload: Dict[str, Any] = {
-        "reference_id": xendit_external_id,
-        "external_id": xendit_external_id,
-        "type": "DYNAMIC",
-        "currency": "IDR",
-        "amount": int(lifecycle["invoice_amount"]),
-        "callback_url": qris_callback_url,
-    }
-
-    direct_qr_string: Optional[str] = None
-    direct_qr_id: Optional[str] = None
-    direct_reference_id: Optional[str] = None
-    direct_expires_at: Optional[str] = None
-    qris_error_note: Optional[str] = None
-
-    should_attempt_direct_qris = qris_http_post is not None or http_post is None
-    if should_attempt_direct_qris:
-        qris_poster = qris_http_post or _default_xendit_qris_http_post
-        try:
-            q_status, q_data = await qris_poster(f"{xendit_api_url}/qr_codes", qris_headers, qris_payload)
-            if 200 <= q_status < 300 and isinstance(q_data, dict):
-                cand_qr = str(q_data.get("qr_string") or "").strip()
-                if cand_qr:
-                    direct_qr_string = cand_qr
-                    direct_qr_id = str(q_data.get("id") or q_data.get("qr_id") or "").strip() or None
-                    direct_reference_id = str(
-                        q_data.get("reference_id") or q_data.get("external_id") or xendit_external_id
-                    ).strip()
-                    direct_expires_at = str(
-                        q_data.get("expires_at") or q_data.get("expired_at") or ""
-                    ).strip() or None
-                else:
-                    qris_error_note = "XENDIT_QRIS_MISSING_QR_STRING"
-            else:
-                qris_error_note = f"XENDIT_QRIS_HTTP_{q_status}"
-        except Exception as qris_err:
-            qris_error_note = str(qris_err)
-            logger.warning(
-                "[SAAS_BILLING] Direct Dynamic QRIS (/qr_codes) failed for %s (%s); falling back to /v2/invoices.",
-                generated_invoice_id,
-                qris_err,
-            )
-
-    # 2. Fallback / Complementary Xendit Invoice (/v2/invoices)
+    # Single Instrument: Xendit Invoice (POST /v2/invoices) ONLY.
+    # qris_http_post parameter is retained solely for signature compatibility and is never invoked.
+    _ = qris_http_post
     poster = http_post or _default_xendit_http_post
     x_status: int = 0
     x_data: Optional[Dict[str, Any]] = None
-    invoice_call_error: Optional[str] = None
-    invoice_call_status_code: int = 502
-    invoice_err_code: str = "XENDIT_INVOICE_FAILED"
-    invoice_err_msg: str = "Gagal menerbitkan invoice Xendit."
-    invoice_is_definitive_4xx: bool = False
 
     try:
         x_status, x_data = await poster(f"{xendit_api_url}/v2/invoices", xendit_headers, xendit_payload)
     except Exception as fetch_err:
-        invoice_call_error = str(fetch_err)
-        invoice_err_code = "XENDIT_INVOICE_UNREACHABLE"
         invoice_err_msg = (
             "Status penerbitan invoice di Xendit belum terkonfirmasi (timeout/jaringan). "
             "Gunakan retry dengan idempotency key yang sama atau jalur recovery."
         )
-        if direct_qr_string:
-            logger.warning(
-                "[SAAS_BILLING] Fallback /v2/invoices failed for %s (%s), continuing with primary Dynamic QRIS.",
-                generated_invoice_id,
-                fetch_err,
+        # G2-06 & P1-B: CAS-protected PROVIDER_UNKNOWN; never downgrade concurrent SETTLED
+        concurrent_row = _mark_provider_outcome(
+            "PROVIDER_UNKNOWN",
+            "XENDIT_INVOICE_UNREACHABLE",
+            str(fetch_err),
+            {"provider_outcome": "AMBIGUOUS_NETWORK_OR_TIMEOUT", "payment_instrument": "XENDIT_INVOICE"},
+        )
+        if concurrent_row and str(concurrent_row.get("status") or "").strip().upper() in ("SETTLED", "PENDING"):
+            return _build_existing_invoice_response(
+                concurrent_row,
+                target=target,
+                attribution=attribution,
+                is_upgrade=lifecycle["is_upgrade"],
+                is_renewal=lifecycle["is_renewal"],
+                idempotent_replay=False,
             )
-        else:
-            # G2-06 & P1-B: CAS-protected PROVIDER_UNKNOWN; never downgrade concurrent SETTLED
-            concurrent_row = _mark_provider_outcome(
-                "PROVIDER_UNKNOWN",
-                "XENDIT_INVOICE_UNREACHABLE",
-                str(fetch_err),
-                {"provider_outcome": "AMBIGUOUS_NETWORK_OR_TIMEOUT", "qris_error": qris_error_note},
-            )
-            if concurrent_row and str(concurrent_row.get("status") or "").strip().upper() in ("SETTLED", "PENDING"):
-                return _build_existing_invoice_response(
-                    concurrent_row,
-                    target=target,
-                    attribution=attribution,
-                    is_upgrade=lifecycle["is_upgrade"],
-                    is_renewal=lifecycle["is_renewal"],
-                    idempotent_replay=False,
-                )
-            return {
-                "success": False,
-                "status_code": 502,
-                "fail_closed": True,
-                "status": "PROVIDER_UNKNOWN",
-                "recoverable": True,
-                "invoice_id": generated_invoice_id,
-                "external_id": xendit_external_id,
-                "error": "XENDIT_INVOICE_UNREACHABLE",
-                "message": invoice_err_msg,
-                "attribution": attribution,
-                "is_upgrade": lifecycle["is_upgrade"],
-                "is_renewal": lifecycle["is_renewal"],
-            }
+        return {
+            "success": False,
+            "status_code": 502,
+            "fail_closed": True,
+            "status": "PROVIDER_UNKNOWN",
+            "recoverable": True,
+            "invoice_id": generated_invoice_id,
+            "external_id": xendit_external_id,
+            "error": "XENDIT_INVOICE_UNREACHABLE",
+            "message": invoice_err_msg,
+            "attribution": attribution,
+            "is_upgrade": lifecycle["is_upgrade"],
+            "is_renewal": lifecycle["is_renewal"],
+        }
 
-    if invoice_call_error is None and (x_status < 200 or x_status >= 300 or not isinstance(x_data, dict)):
+    if x_status < 200 or x_status >= 300 or not isinstance(x_data, dict):
         invoice_err_code = str((x_data or {}).get("error_code") or (x_data or {}).get("error") or "XENDIT_INVOICE_FAILED")
         invoice_err_msg = str((x_data or {}).get("message") or "Gagal menerbitkan invoice Xendit.")
         invoice_is_definitive_4xx = (400 <= x_status < 500) and (x_status not in (408, 429))
         invoice_call_status_code = 403 if x_status == 403 else 502
-        invoice_call_error = f"HTTP_{x_status}:{invoice_err_code}"
-        if direct_qr_string:
-            logger.warning(
-                "[SAAS_BILLING] Fallback /v2/invoices returned HTTP %s for %s, continuing with primary Dynamic QRIS.",
-                x_status,
-                generated_invoice_id,
+        local_err_status = "PROVIDER_FAILED" if invoice_is_definitive_4xx else "PROVIDER_UNKNOWN"
+        concurrent_row = _mark_provider_outcome(
+            local_err_status,
+            invoice_err_code,
+            invoice_err_msg,
+            {
+                "provider_http_status": x_status,
+                "provider_outcome": "DEFINITIVE_4XX" if invoice_is_definitive_4xx else "AMBIGUOUS_PROVIDER_ERROR",
+                "payment_instrument": "XENDIT_INVOICE",
+            },
+        )
+        if concurrent_row and str(concurrent_row.get("status") or "").strip().upper() in ("SETTLED", "PENDING"):
+            return _build_existing_invoice_response(
+                concurrent_row,
+                target=target,
+                attribution=attribution,
+                is_upgrade=lifecycle["is_upgrade"],
+                is_renewal=lifecycle["is_renewal"],
+                idempotent_replay=False,
             )
-        else:
-            local_err_status = "PROVIDER_FAILED" if invoice_is_definitive_4xx else "PROVIDER_UNKNOWN"
-            concurrent_row = _mark_provider_outcome(
-                local_err_status,
-                invoice_err_code,
-                invoice_err_msg,
-                {
-                    "provider_http_status": x_status,
-                    "provider_outcome": "DEFINITIVE_4XX" if invoice_is_definitive_4xx else "AMBIGUOUS_PROVIDER_ERROR",
-                    "qris_error": qris_error_note,
-                },
-            )
-            if concurrent_row and str(concurrent_row.get("status") or "").strip().upper() in ("SETTLED", "PENDING"):
-                return _build_existing_invoice_response(
-                    concurrent_row,
-                    target=target,
-                    attribution=attribution,
-                    is_upgrade=lifecycle["is_upgrade"],
-                    is_renewal=lifecycle["is_renewal"],
-                    idempotent_replay=False,
-                )
-            return {
-                "success": False,
-                "status_code": invoice_call_status_code,
-                "fail_closed": True,
-                "status": local_err_status,
-                "recoverable": not invoice_is_definitive_4xx,
-                "invoice_id": generated_invoice_id,
-                "external_id": xendit_external_id,
-                "error": invoice_err_code,
-                "message": invoice_err_msg,
-                "attribution": attribution,
-                "is_upgrade": lifecycle["is_upgrade"],
-                "is_renewal": lifecycle["is_renewal"],
-            }
+        return {
+            "success": False,
+            "status_code": invoice_call_status_code,
+            "fail_closed": True,
+            "status": local_err_status,
+            "recoverable": not invoice_is_definitive_4xx,
+            "invoice_id": generated_invoice_id,
+            "external_id": xendit_external_id,
+            "error": invoice_err_code,
+            "message": invoice_err_msg,
+            "attribution": attribution,
+            "is_upgrade": lifecycle["is_upgrade"],
+            "is_renewal": lifecycle["is_renewal"],
+        }
 
-    inv_data_dict = x_data if (invoice_call_error is None and isinstance(x_data, dict)) else {}
-    provider_invoice_id = str(inv_data_dict.get("id") or direct_qr_id or "").strip()
-    external_id = str(
-        inv_data_dict.get("external_id") or direct_reference_id or xendit_external_id
-    ).strip()
+    inv_data_dict = x_data
+    provider_invoice_id = str(inv_data_dict.get("id") or "").strip()
+    external_id = str(inv_data_dict.get("external_id") or xendit_external_id).strip()
     invoice_url = str(inv_data_dict.get("invoice_url") or inv_data_dict.get("web_pay_url") or "").strip() or None
-    invoice_qr_string = _extract_qr_string_from_xendit_response(inv_data_dict) if inv_data_dict else None
-    qr_string = direct_qr_string or invoice_qr_string
-    resolved_reference_id = direct_reference_id or external_id
-    resolved_expires_at = direct_expires_at or (
-        str(inv_data_dict.get("expiry_date") or "").strip() or None
-    )
+    qr_string = _extract_qr_string_from_xendit_response(inv_data_dict)
+    resolved_reference_id = external_id
+    resolved_expires_at = str(inv_data_dict.get("expiry_date") or "").strip() or None
 
     if not provider_invoice_id:
         concurrent_row = _mark_provider_outcome(
@@ -1872,7 +1876,7 @@ async def create_saas_billing_invoice(
     qris_info = (
         inv_data_dict.get("available_qr_codes")
         if isinstance(inv_data_dict.get("available_qr_codes"), list)
-        else ([{"qr_code_type": "QRIS", "qr_string": qr_string, "qr_id": direct_qr_id}] if qr_string else None)
+        else None
     )
 
     try:
@@ -1886,15 +1890,14 @@ async def create_saas_billing_invoice(
                 "status": "PENDING",
                 "metadata": {
                     **reserved_metadata,
+                    "payment_instrument": "XENDIT_INVOICE",
                     "provider_invoice_id": provider_invoice_id,
                     "external_id": external_id,
                     "reference_id": resolved_reference_id,
                     "invoice_url": invoice_url,
-                    "qr_id": direct_qr_id,
+                    "invoice_duration_seconds": invoice_duration_seconds,
                     "expires_at": resolved_expires_at,
                     "qris_info": qris_info,
-                    **({"qris_error": qris_error_note} if qris_error_note else {}),
-                    **({"invoice_fallback_error": invoice_call_error} if invoice_call_error else {}),
                 },
                 "updated_at": format_wib_iso(),
             })
@@ -1978,8 +1981,11 @@ async def create_saas_billing_invoice(
         "external_id": external_id,
         "reference_id": resolved_reference_id,
         "invoice_url": invoice_url,
+        "payment_url": invoice_url,
+        "payment_instrument": "XENDIT_INVOICE",
+        "invoice_duration_seconds": invoice_duration_seconds,
         "qr_string": qr_string,
-        "qr_id": direct_qr_id,
+        "qr_id": None,
         "expires_at": resolved_expires_at,
         "gross_amount": lifecycle["gross_amount"],
         "ssot_amount_idr": target["ssot_amount_idr"],

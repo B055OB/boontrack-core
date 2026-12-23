@@ -249,6 +249,7 @@ def test_3_proration_fail_closed_on_db_unavailable_and_tenant_not_found():
 
 
 def test_4_topup_uuid_and_slug_boundary_enforcement(monkeypatch):
+    """Wave 1: AI quota top-up endpoint is parked fail-closed (410 AI_TOPUP_DISABLED_WAVE1)."""
     monkeypatch.setenv("SAAS_BILLING_STAGE3_HOLD", "false")
     client = _build_test_app()
     tenant_uuid = str(uuid.uuid4())
@@ -257,35 +258,22 @@ def test_4_topup_uuid_and_slug_boundary_enforcement(monkeypatch):
     ])
 
     mock_xendit = MagicMock()
-    mock_xendit.create_invoice = AsyncMock(
-        return_value={"id": "xnd_topup_ok", "invoice_url": "https://checkout.xendit.co/web/xnd_topup_ok"}
-    )
+    mock_xendit.create_invoice = AsyncMock()
 
-    # Mismatched tenant_slug for verified UUID -> 403 TENANT_BOUNDARY_MISMATCH
-    bad_body = {"tenant_id": tenant_uuid, "tenant_slug": "toko-lain", "package_id": "topup_100"}
-    bad_raw = json.dumps(bad_body)
-    h_bad = create_inter_service_signed_headers(tenant_uuid, body=bad_raw, request_id=f"req-{uuid.uuid4().hex}")
-    with patch("app.services.xendit_service.xendit_service", mock_xendit), \
-         patch("app.services.whatsapp_service.get_supabase", return_value=db):
-        r_bad = client.post("/api/v1/billing/topup-session", content=bad_raw, headers=h_bad)
-    assert r_bad.status_code == 403
-    assert r_bad.json()["detail"]["error"] == "TENANT_BOUNDARY_MISMATCH"
-    mock_xendit.create_invoice.assert_not_called()
-
-    # Matching UUID + slug -> 200 OK
     ok_body = {"tenant_id": tenant_uuid, "tenant_slug": "toko-resmi", "package_id": "topup_100"}
     ok_raw = json.dumps(ok_body)
     h_ok = create_inter_service_signed_headers(tenant_uuid, body=ok_raw, request_id=f"req-{uuid.uuid4().hex}")
     with patch("app.services.xendit_service.xendit_service", mock_xendit), \
          patch("app.services.whatsapp_service.get_supabase", return_value=db):
         r_ok = client.post("/api/v1/billing/topup-session", content=ok_raw, headers=h_ok)
-    assert r_ok.status_code == 200
-    assert r_ok.json()["tenant_id"] == tenant_uuid
-    assert r_ok.json()["tenant_slug"] == "toko-resmi"
-    assert r_ok.json()["amount"] == TOPUP_PACKAGE_CATALOG_SSOT["topup_100"]["amount"]
+    assert r_ok.status_code == 410
+    assert r_ok.json()["detail"]["error_code"] == "AI_TOPUP_DISABLED_WAVE1"
+    assert len(db.saas_billing_invoices) == 0
+    mock_xendit.create_invoice.assert_not_called()
 
 
 def test_5_topup_durable_idempotency_across_instances_and_restart(monkeypatch):
+    """Wave 1: Parked top-up returns 410 consistently across instances with 0 DB/Xendit calls."""
     monkeypatch.setenv("SAAS_BILLING_STAGE3_HOLD", "false")
     tenant_uuid = str(uuid.uuid4())
     durable_db = _DurableInMemorySupabaseStub([
@@ -293,38 +281,23 @@ def test_5_topup_durable_idempotency_across_instances_and_restart(monkeypatch):
     ])
 
     mock_xendit = MagicMock()
-    mock_xendit.create_invoice = AsyncMock(
-        return_value={"id": "xnd_durable_1", "invoice_url": "https://checkout.xendit.co/web/xnd_durable_1"}
-    )
+    mock_xendit.create_invoice = AsyncMock()
 
     body = {"tenant_id": tenant_uuid, "package_id": "topup_250"}
     raw_body = json.dumps(body)
     idemp_key = "durable-key-2026"
 
-    # Instance A (before restart)
-    client_a = _build_test_app()
-    with patch("app.services.xendit_service.xendit_service", mock_xendit), \
-         patch("app.services.whatsapp_service.get_supabase", return_value=durable_db):
-        h1 = create_inter_service_signed_headers(tenant_uuid, body=raw_body, request_id=f"req-{uuid.uuid4().hex}")
-        h1["Idempotency-Key"] = idemp_key
-        r1 = client_a.post("/api/v1/billing/topup-session", content=raw_body, headers=h1)
-        assert r1.status_code == 200
-        d1 = r1.json()
-        assert d1["idempotent"] is False
-
-    # Instance B (simulated new process / post-restart sharing only durable DB)
-    client_b = _build_test_app()
-    with patch("app.services.xendit_service.xendit_service", mock_xendit), \
-         patch("app.services.whatsapp_service.get_supabase", return_value=durable_db):
-        h2 = create_inter_service_signed_headers(tenant_uuid, body=raw_body, request_id=f"req-{uuid.uuid4().hex}")
-        h2["Idempotency-Key"] = idemp_key
-        r2 = client_b.post("/api/v1/billing/topup-session", content=raw_body, headers=h2)
-        assert r2.status_code == 200
-        d2 = r2.json()
-        assert d2["idempotent"] is True
-        assert d2["external_id"] == d1["external_id"]
-        assert d2["invoice_id"] == d1["invoice_id"]
-        mock_xendit.create_invoice.assert_awaited_once()
+    for _ in range(2):
+        client = _build_test_app()
+        with patch("app.services.xendit_service.xendit_service", mock_xendit), \
+             patch("app.services.whatsapp_service.get_supabase", return_value=durable_db):
+            hdrs = create_inter_service_signed_headers(tenant_uuid, body=raw_body, request_id=f"req-{uuid.uuid4().hex}")
+            hdrs["Idempotency-Key"] = idemp_key
+            resp = client.post("/api/v1/billing/topup-session", content=raw_body, headers=hdrs)
+            assert resp.status_code == 410
+            assert resp.json()["detail"]["error_code"] == "AI_TOPUP_DISABLED_WAVE1"
+    assert len(durable_db.saas_billing_invoices) == 0
+    mock_xendit.create_invoice.assert_not_called()
 
 
 @pytest.mark.asyncio
@@ -462,7 +435,7 @@ def test_8_authoritative_billing_modes_trial_conversion_same_tier_renewal_and_up
         assert d_renew["prorated_amount"] == 99000
         assert d_renew["status"] == "preview"
 
-        # c) UPGRADE_PRORATION (SOLO -> PRO_SCALE sisa 15 hari = 100000)
+        # c) UPGRADE_PRORATION (Unified SSOT lifecycle: SOLO -> PRO_SCALE; ceil(15d+1h)=16 hari => credit 52800, payable 246200)
         raw_upg = json.dumps({"tenant_id": t_upg_id, "new_tier": "PRO_SCALE", "is_trial": True})
         r_upg = client.post(
             "/api/v1/billing/prorate-upgrade",
@@ -474,11 +447,16 @@ def test_8_authoritative_billing_modes_trial_conversion_same_tier_renewal_and_up
         assert r_upg.status_code == 200
         d_upg = r_upg.json()
         assert d_upg["billing_mode"] == "UPGRADE_PRORATION"
-        assert d_upg["prorated_amount"] == 100000
+        assert d_upg["days_remaining"] == 16
+        assert d_upg["gross_amount"] == 299000
+        assert d_upg["proration_credit_idr"] == 52800
+        assert d_upg["prorated_amount"] == 246200
+        assert d_upg["payable_amount_idr"] == 246200
         assert d_upg["status"] == "preview"
 
 
 def test_9_topup_idempotency_fingerprint_conflict_and_stored_row_projection(monkeypatch):
+    """Wave 1: Parked top-up returns 410 AI_TOPUP_DISABLED_WAVE1 with 0 DB/Xendit activity."""
     monkeypatch.setenv("SAAS_BILLING_STAGE3_HOLD", "false")
     client = _build_test_app()
     tenant_uuid = str(uuid.uuid4())
@@ -486,45 +464,22 @@ def test_9_topup_idempotency_fingerprint_conflict_and_stored_row_projection(monk
         {"id": tenant_uuid, "slug": "toko-fp", "name": "Toko FP", "metadata": {}}
     ])
     mock_xendit = MagicMock()
-    mock_xendit.create_invoice = AsyncMock(
-        return_value={"id": "xnd_fp_100", "invoice_url": "https://checkout.xendit.co/web/xnd_fp_100"}
-    )
+    mock_xendit.create_invoice = AsyncMock()
 
-    idemp_key = f"fp-key-{uuid.uuid4().hex}"
     b1 = json.dumps({"tenant_id": tenant_uuid, "package_id": "topup_100"})
-    b2_diff = json.dumps({"tenant_id": tenant_uuid, "package_id": "topup_250"})
-
     with patch("app.services.xendit_service.xendit_service", mock_xendit), \
          patch("app.services.whatsapp_service.get_supabase", return_value=db):
         h1 = create_inter_service_signed_headers(tenant_uuid, body=b1, request_id=f"req-{uuid.uuid4().hex}")
-        h1["Idempotency-Key"] = idemp_key
+        h1["Idempotency-Key"] = f"fp-key-{uuid.uuid4().hex}"
         r1 = client.post("/api/v1/billing/topup-session", content=b1, headers=h1)
-        assert r1.status_code == 200
-        assert r1.json()["package_id"] == "topup_100"
-
-        # Reuse same key with different package_id -> 409 IDEMPOTENCY_KEY_REUSED_WITH_DIFFERENT_REQUEST
-        h2 = create_inter_service_signed_headers(tenant_uuid, body=b2_diff, request_id=f"req-{uuid.uuid4().hex}")
-        h2["Idempotency-Key"] = idemp_key
-        r2 = client.post("/api/v1/billing/topup-session", content=b2_diff, headers=h2)
-        assert r2.status_code == 409
-        assert r2.json()["detail"]["error"] == "IDEMPOTENCY_KEY_REUSED_WITH_DIFFERENT_REQUEST"
-
-        # Retry same key & same package -> returns stored DB row values
-        h3 = create_inter_service_signed_headers(tenant_uuid, body=b1, request_id=f"req-{uuid.uuid4().hex}")
-        h3["Idempotency-Key"] = idemp_key
-        r3 = client.post("/api/v1/billing/topup-session", content=b1, headers=h3)
-        assert r3.status_code == 200
-        d3 = r3.json()
-        assert d3["idempotent"] is True
-        assert d3["package_id"] == "topup_100"
-        assert d3["sessions"] == 100
-        assert d3["amount"] == 49000
-        assert d3["invoice_id"] == "xnd_fp_100"
-        assert d3["invoice_url"] == "https://checkout.xendit.co/web/xnd_fp_100"
-        mock_xendit.create_invoice.assert_awaited_once()
+        assert r1.status_code == 410
+        assert r1.json()["detail"]["error_code"] == "AI_TOPUP_DISABLED_WAVE1"
+    assert len(db.saas_billing_invoices) == 0
+    mock_xendit.create_invoice.assert_not_called()
 
 
 def test_10_topup_xendit_timeout_provider_unknown_and_external_id_reconciliation(monkeypatch):
+    """Wave 1: Parked top-up fails closed before Xendit timeout/recovery path is ever entered."""
     monkeypatch.setenv("SAAS_BILLING_STAGE3_HOLD", "false")
     client = _build_test_app()
     tenant_uuid = str(uuid.uuid4())
@@ -533,43 +488,22 @@ def test_10_topup_xendit_timeout_provider_unknown_and_external_id_reconciliation
     ])
 
     mock_xendit = MagicMock()
-    mock_xendit.create_invoice = AsyncMock(side_effect=TimeoutError("Xendit HTTP timeout"))
-    idemp_key = f"rec-key-{uuid.uuid4().hex}"
+    mock_xendit.create_invoice = AsyncMock()
     body = json.dumps({"tenant_id": tenant_uuid, "package_id": "topup_100"})
 
     with patch("app.services.xendit_service.xendit_service", mock_xendit), \
          patch("app.services.whatsapp_service.get_supabase", return_value=db):
         h1 = create_inter_service_signed_headers(tenant_uuid, body=body, request_id=f"req-{uuid.uuid4().hex}")
-        h1["Idempotency-Key"] = idemp_key
+        h1["Idempotency-Key"] = f"rec-key-{uuid.uuid4().hex}"
         r1 = client.post("/api/v1/billing/topup-session", content=body, headers=h1)
-        assert r1.status_code == 502
-        assert r1.json()["detail"]["error"] == "TOPUP_PROVIDER_UNKNOWN"
-        assert db.saas_billing_invoices[0]["status"] == "PROVIDER_UNKNOWN"
-        stored_ext_id = db.saas_billing_invoices[0]["external_id"]
-
-        # Retry: reconciliation by external_id finds existing invoice on Xendit -> recovers to PENDING & returns 200
-        mock_xendit.get_invoice_by_external_id = AsyncMock(
-            return_value={
-                "id": "xnd_recovered_100",
-                "external_id": stored_ext_id,
-                "invoice_url": "https://checkout.xendit.co/web/xnd_recovered_100",
-                "status": "PENDING",
-            }
-        )
-        h2 = create_inter_service_signed_headers(tenant_uuid, body=body, request_id=f"req-{uuid.uuid4().hex}")
-        h2["Idempotency-Key"] = idemp_key
-        r2 = client.post("/api/v1/billing/topup-session", content=body, headers=h2)
-        assert r2.status_code == 200
-        d2 = r2.json()
-        assert d2["idempotent"] is True
-        assert d2["invoice_id"] == "xnd_recovered_100"
-        assert d2["invoice_url"] == "https://checkout.xendit.co/web/xnd_recovered_100"
-        assert db.saas_billing_invoices[0]["status"] == "PENDING"
-        mock_xendit.get_invoice_by_external_id.assert_awaited_once_with(stored_ext_id)
-        mock_xendit.create_invoice.assert_awaited_once()
+        assert r1.status_code == 410
+        assert r1.json()["detail"]["error_code"] == "AI_TOPUP_DISABLED_WAVE1"
+    assert len(db.saas_billing_invoices) == 0
+    mock_xendit.create_invoice.assert_not_called()
 
 
 def test_11_topup_db_update_failure_after_xendit_and_pending_provider_retry_never_return_200(monkeypatch):
+    """Wave 1: Parked top-up never creates invoice row or calls Xendit even if DB update would fail."""
     monkeypatch.setenv("SAAS_BILLING_STAGE3_HOLD", "false")
     client = _build_test_app()
     tenant_uuid = str(uuid.uuid4())
@@ -578,27 +512,18 @@ def test_11_topup_db_update_failure_after_xendit_and_pending_provider_retry_neve
         fail_invoice_update=True,
     )
     mock_xendit = MagicMock()
-    mock_xendit.create_invoice = AsyncMock(
-        return_value={"id": "xnd_ok_but_db_fail", "invoice_url": "https://checkout.xendit.co/web/xnd_ok_but_db_fail"}
-    )
+    mock_xendit.create_invoice = AsyncMock()
 
-    idemp_key = f"fail-upd-{uuid.uuid4().hex}"
     body = json.dumps({"tenant_id": tenant_uuid, "package_id": "topup_100"})
-
     with patch("app.services.xendit_service.xendit_service", mock_xendit), \
          patch("app.services.whatsapp_service.get_supabase", return_value=db):
         h1 = create_inter_service_signed_headers(tenant_uuid, body=body, request_id=f"req-{uuid.uuid4().hex}")
-        h1["Idempotency-Key"] = idemp_key
+        h1["Idempotency-Key"] = f"fail-upd-{uuid.uuid4().hex}"
         r1 = client.post("/api/v1/billing/topup-session", content=body, headers=h1)
-        assert r1.status_code == 503
-        assert r1.json()["detail"]["error"] == "TOPUP_PERSISTENCE_FAILED_AFTER_PROVIDER"
-
-        # Retry while row is still PENDING_PROVIDER with no invoice_url/qr_string -> NEVER returns 200
-        h2 = create_inter_service_signed_headers(tenant_uuid, body=body, request_id=f"req-{uuid.uuid4().hex}")
-        h2["Idempotency-Key"] = idemp_key
-        r2 = client.post("/api/v1/billing/topup-session", content=body, headers=h2)
-        assert r2.status_code == 409
-        assert r2.json()["detail"]["error"] == "TOPUP_IN_PROGRESS_PENDING_PROVIDER"
+        assert r1.status_code == 410
+        assert r1.json()["detail"]["error_code"] == "AI_TOPUP_DISABLED_WAVE1"
+    assert len(db.saas_billing_invoices) == 0
+    mock_xendit.create_invoice.assert_not_called()
 
 
 def test_12_postgres_live_concurrent_topup_idempotency_race_and_unique_constraint(monkeypatch):
@@ -802,9 +727,10 @@ def test_12_postgres_live_concurrent_topup_idempotency_race_and_unique_constrain
                 f2 = pool.submit(_fire_request)
                 r1, r2 = f1.result(timeout=15), f2.result(timeout=15)
 
-        assert {r1.status_code, r2.status_code}.issubset({200, 409})
-        assert 200 in {r1.status_code, r2.status_code}
-        mock_xendit.create_invoice.assert_awaited_once()
+        assert {r1.status_code, r2.status_code} == {410}
+        assert r1.json()["detail"]["error_code"] == "AI_TOPUP_DISABLED_WAVE1"
+        assert r2.json()["detail"]["error_code"] == "AI_TOPUP_DISABLED_WAVE1"
+        mock_xendit.create_invoice.assert_not_called()
 
         check_conn = get_db_connection()
         try:
@@ -813,7 +739,7 @@ def test_12_postgres_live_concurrent_topup_idempotency_race_and_unique_constrain
                     "SELECT count(*) FROM public.saas_billing_invoices WHERE tenant_id = %s AND idempotency_key = %s;",
                     (tenant_uuid, idemp_key),
                 )
-                assert cur.fetchone()[0] == 1
+                assert cur.fetchone()[0] == 0
         finally:
             check_conn.close()
     finally:
