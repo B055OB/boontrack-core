@@ -7,7 +7,7 @@ Wave 1 SaaS Billing Tests:
 2. Fail-safe invoice_duration lower bound (>= 86400s) and single-invoice recover-pending.
 3. Preview upgrade vs actual invoice 100% parity (FREE->STARTER, CHECKOUT_LITE->PRO_SCALE,
    active prorata upgrades, renewal, annual) with 0 DB writes and 0 Xendit calls on preview.
-4. Parked AI quota top-up fail-closed (410 AI_TOPUP_DISABLED_WAVE1, 0 DB/Xendit) +
+4. Parked AI quota top-up fail-closed (410 AI_QUOTA_TOPUP_DISABLED_WAVE1, 0 DB/Xendit) +
    SAAS_BILLING_STAGE3_HOLD (403) + webhook TOPUP-/TOPUP_ blocked (403).
 5. Existing Xendit webhook settlement idempotency & storefront order isolation.
 """
@@ -72,13 +72,16 @@ def test_wave1_subscription_create_returns_direct_dynamic_qris_and_fallback_invo
         qris_calls.append((url, headers, payload))
         raise AssertionError("POST /qr_codes must NEVER be called under Wave 1 single-instrument policy")
 
+    from datetime import datetime, timedelta, timezone
+    valid_expiry = (datetime.now(timezone.utc) + timedelta(hours=24)).isoformat()
+
     async def fake_inv_post(url, headers, payload):
         inv_calls.append((url, headers, payload))
         return 200, {
             "id": "xnd_inv_wave1_001",
             "external_id": payload["external_id"],
             "invoice_url": "https://checkout.xendit.co/web/wave1001",
-            "expiry_date": "2026-12-24T00:00:00Z",
+            "expiry_date": valid_expiry,
         }
 
     body_dict = {
@@ -106,7 +109,7 @@ def test_wave1_subscription_create_returns_direct_dynamic_qris_and_fallback_invo
         assert d1["external_id"].startswith("SUB-")
         assert d1["invoice_url"] == "https://checkout.xendit.co/web/wave1001"
         assert d1["payment_url"] == "https://checkout.xendit.co/web/wave1001"
-        assert d1["expires_at"] == "2026-12-24T00:00:00Z"
+        assert d1["expires_at"] == valid_expiry
         assert d1["payable_amount_idr"] == 99000
         assert d1["payment_instrument"] == "XENDIT_INVOICE"
         assert d1["invoice_duration_seconds"] == 86400
@@ -138,7 +141,7 @@ def test_wave1_subscription_create_returns_direct_dynamic_qris_and_fallback_invo
         assert d2["invoice_url"] == d1["invoice_url"]
         assert d2["payment_url"] == d1["payment_url"]
         assert d2["payment_instrument"] == "XENDIT_INVOICE"
-        assert d2["expires_at"] == "2026-12-24T00:00:00Z"
+        assert d2["expires_at"] == valid_expiry
         assert len(qris_calls) == 0
         assert len(inv_calls) == 1
 
@@ -162,13 +165,16 @@ def test_wave1_qris_and_invoice_fallback_resilience(monkeypatch):
         seen_durations.append(payload["invoice_duration"])
         raise TimeoutError("Invoice API timeout")
 
+    from datetime import datetime, timedelta, timezone
+    valid_48h_expiry = (datetime.now(timezone.utc) + timedelta(hours=48)).isoformat()
+
     async def ok_inv(url, headers, payload):
         seen_durations.append(payload["invoice_duration"])
         return 200, {
             "id": "xnd_inv_dur_ok",
             "external_id": payload["external_id"],
             "invoice_url": "https://checkout.xendit.co/web/durok001",
-            "expiry_date": "2026-12-25T00:00:00Z",
+            "expiry_date": valid_48h_expiry,
         }
 
     # Case A: env < 86400 is clamped up to 86400; timeout yields PROVIDER_UNKNOWN (0 /qr_codes calls)
@@ -517,7 +523,7 @@ async def test_wave1_preview_upgrade_matches_actual_invoice_exactly(
             "id": f"xnd_parity_{len(xendit_posts)}",
             "external_id": payload["external_id"],
             "invoice_url": "https://checkout.xendit.co/web/parity001",
-            "expiry_date": "2026-12-24T12:00:00Z",
+            "expiry_date": (fixed_now + timedelta(hours=24)).isoformat(),
         }
 
     actual = await create_saas_billing_invoice(
@@ -560,31 +566,28 @@ def test_wave1_topup_parked_fail_closed_and_webhook_blocked(monkeypatch):
     mock_xendit = MagicMock()
     mock_xendit.create_invoice = AsyncMock()
 
-    # 1. Stage 3 hold active by default -> 403 BILLING_STAGE3_HOLD
-    monkeypatch.delenv("SAAS_BILLING_STAGE3_HOLD", raising=False)
-    with patch.object(replay_guard, "acquire_nonce", return_value=True), \
-         patch("app.services.whatsapp_service.get_supabase", return_value=mock_sb), \
-         patch("app.services.xendit_service.xendit_service", mock_xendit):
-        h_hold = create_inter_service_signed_headers(TENANT_UUID, body=raw_body, request_id="req-topup-hold")
-        r_hold = client.post("/api/v1/billing/topup-session", content=raw_body, headers=h_hold)
-    assert r_hold.status_code == 403
-    assert r_hold.json()["detail"]["error"] == "BILLING_STAGE3_HOLD"
-    assert not mock_sb.table.called
-    assert mock_xendit.create_invoice.await_count == 0
+    # 1. Hard gate returns 410 AI_QUOTA_TOPUP_DISABLED_WAVE1 BOTH when hold=true AND hold=false (0 DB, 0 Xendit)
+    for hold_val in (None, "true", "false"):
+        if hold_val is None:
+            monkeypatch.delenv("SAAS_BILLING_STAGE3_HOLD", raising=False)
+        else:
+            monkeypatch.setenv("SAAS_BILLING_STAGE3_HOLD", hold_val)
+        with patch.object(replay_guard, "acquire_nonce", return_value=True), \
+             patch("app.services.whatsapp_service.get_supabase", return_value=mock_sb), \
+             patch("app.services.xendit_service.xendit_service", mock_xendit):
+            h_req = create_inter_service_signed_headers(
+                TENANT_UUID,
+                body=raw_body,
+                request_id=f"req-topup-gate-{hold_val or 'unset'}",
+            )
+            r_gate = client.post("/api/v1/billing/topup-session", content=raw_body, headers=h_req)
+        assert r_gate.status_code == 410
+        assert r_gate.json()["detail"]["error_code"] == "AI_QUOTA_TOPUP_DISABLED_WAVE1"
+        assert not mock_sb.table.called
+        assert mock_xendit.create_invoice.await_count == 0
 
-    # 2. Even when hold is lifted, Wave 1 explicitly parks top-up -> 410 AI_TOPUP_DISABLED_WAVE1
+    # 2. Webhook TOPUP- and TOPUP_ remain strictly blocked 403 even when SAAS_BILLING_STAGE3_HOLD=false
     monkeypatch.setenv("SAAS_BILLING_STAGE3_HOLD", "false")
-    with patch.object(replay_guard, "acquire_nonce", return_value=True), \
-         patch("app.services.whatsapp_service.get_supabase", return_value=mock_sb), \
-         patch("app.services.xendit_service.xendit_service", mock_xendit):
-        h_park = create_inter_service_signed_headers(TENANT_UUID, body=raw_body, request_id="req-topup-park")
-        r_park = client.post("/api/v1/billing/topup-session", content=raw_body, headers=h_park)
-    assert r_park.status_code == 410
-    assert r_park.json()["detail"]["error_code"] == "AI_TOPUP_DISABLED_WAVE1"
-    assert not mock_sb.table.called
-    assert mock_xendit.create_invoice.await_count == 0
-
-    # 3. Webhook TOPUP- and TOPUP_ remain strictly blocked 403
     for prefix in ("TOPUP-shop-100-abc", "TOPUP_shop_100_abc"):
         r_wh = client.post(
             "/api/v1/payments/xendit/callback",
@@ -595,3 +598,363 @@ def test_wave1_topup_parked_fail_closed_and_webhook_blocked(monkeypatch):
         wh_json = r_wh.json()
         err_val = wh_json.get("error_code") or (wh_json.get("detail") if isinstance(wh_json.get("detail"), str) else (wh_json.get("detail") or {}).get("error_code"))
         assert "SAAS_BILLING_WEBHOOK_STAGE3_HOLD" in str(err_val)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "bad_url",
+    [
+        "",
+        "   ",
+        None,
+        "http://checkout.xendit.co/web/insecure",
+        "not-a-url",
+        "https:///nohost",
+        "javascript:alert(1)",
+    ],
+)
+async def test_wave1_adapter_rejects_invalid_invoice_urls_fail_closed(monkeypatch, bad_url):
+    from datetime import datetime, timedelta, timezone
+    from app.services.saas_billing_service import create_saas_billing_invoice
+
+    monkeypatch.setenv("SAAS_BILLING_STAGE3_HOLD", "false")
+    db = FakeSupabaseDB()
+    _seed_tenant(db)
+    fixed_now = datetime(2026, 12, 23, 12, 0, 0, tzinfo=timezone.utc)
+
+    async def fake_bad_url_post(_url, _hdr, payload):
+        return 200, {
+            "id": "xnd_bad_url_001",
+            "external_id": payload["external_id"],
+            "invoice_url": bad_url,
+            "expiry_date": (fixed_now + timedelta(hours=24)).isoformat(),
+        }
+
+    res = await create_saas_billing_invoice(
+        tenant_id=TENANT_UUID,
+        tenant_slug="shabu-ajhi",
+        plan_tier="STARTER",
+        idempotency_key=f"idem-badurl-{uuid.uuid4().hex[:8]}",
+        xendit_api_key="xnd_dev_test_key",
+        now=fixed_now,
+        supabase=db,
+        http_post=fake_bad_url_post,
+    )
+    assert res["success"] is False
+    assert res["status"] == "PROVIDER_UNKNOWN"
+    assert res["error"] == "INVALID_INVOICE_URL"
+    assert res.get("invoice_url") is None
+    assert res.get("payment_url") is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "expiry_offset_seconds,expect_ok,expected_err",
+    [
+        (86400, True, None),
+        (86345, True, None),   # within <=60s clock skew tolerance
+        (86330, False, "INVOICE_EXPIRY_TOO_SHORT"),  # beyond 60s tolerance
+        (900, False, "INVOICE_EXPIRY_TOO_SHORT"),    # 15m short expiry rejected
+        (None, False, "INVALID_INVOICE_EXPIRY"),     # missing expiry rejected
+    ],
+)
+async def test_wave1_adapter_validates_provider_expires_at_min_24h(
+    monkeypatch,
+    expiry_offset_seconds,
+    expect_ok,
+    expected_err,
+):
+    from datetime import datetime, timedelta, timezone
+    from app.services.saas_billing_service import create_saas_billing_invoice
+
+    monkeypatch.setenv("SAAS_BILLING_STAGE3_HOLD", "false")
+    db = FakeSupabaseDB()
+    _seed_tenant(db)
+    fixed_now = datetime(2026, 12, 23, 12, 0, 0, tzinfo=timezone.utc)
+    provider_expiry = (
+        (fixed_now + timedelta(seconds=expiry_offset_seconds)).isoformat()
+        if expiry_offset_seconds is not None
+        else None
+    )
+
+    async def fake_exp_post(_url, _hdr, payload):
+        body = {
+            "id": "xnd_exp_001",
+            "external_id": payload["external_id"],
+            "invoice_url": "https://checkout.xendit.co/web/exp001",
+        }
+        if provider_expiry is not None:
+            body["expiry_date"] = provider_expiry
+        return 200, body
+
+    res = await create_saas_billing_invoice(
+        tenant_id=TENANT_UUID,
+        tenant_slug="shabu-ajhi",
+        plan_tier="STARTER",
+        idempotency_key=f"idem-exp-{uuid.uuid4().hex[:8]}",
+        xendit_api_key="xnd_dev_test_key",
+        now=fixed_now,
+        supabase=db,
+        http_post=fake_exp_post,
+    )
+    if expect_ok:
+        assert res["success"] is True
+        assert res["expires_at"] == provider_expiry
+    else:
+        assert res["success"] is False
+        assert res["status"] == "PROVIDER_UNKNOWN"
+        assert res["error"] == expected_err
+
+
+@pytest.mark.asyncio
+async def test_wave1_full_sku_matrix_addon_and_tamper_ignored_parity(monkeypatch):
+    from datetime import datetime, timedelta, timezone
+    from app.routes.billing_routes import billing_router
+    from app.services.saas_billing_service import create_saas_billing_invoice
+
+    monkeypatch.setenv("BOONTRACK_HMAC_SECRET", "test-wave1-hmac-secret-32chars-ok")
+    monkeypatch.setenv("SAAS_BILLING_STAGE3_HOLD", "false")
+    fixed_now = datetime(2026, 12, 23, 12, 0, 0, tzinfo=timezone.utc)
+    fixed_anchor = (fixed_now + timedelta(days=15)).isoformat()
+
+    app = FastAPI()
+    app.include_router(billing_router)
+    client = TestClient(app)
+
+    class _FixedDatetime(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return fixed_now if tz is not None else fixed_now.replace(tzinfo=None)
+
+    cases = [
+        ("STARTER", None, "FREE_FOREVER", None, 99000, 0, 99000),
+        ("PRO_SCALE", None, "FREE_FOREVER", None, 299000, 0, 299000),
+        ("ADS_PERFORMANCE", None, "FREE_FOREVER", None, 299000, 0, 299000),
+        ("ENTERPRISE", None, "FREE_FOREVER", None, 499000, 0, 499000),
+        ("TEAM_SCALE", None, "FREE_FOREVER", None, 499000, 0, 499000),
+        ("PRO_SCALE", None, "STARTER", fixed_anchor, 299000, 49500, 249500),
+        (None, "SHOP-DYNAMIC-QRIS", "STARTER", fixed_anchor, 39000, 0, 39000),
+        (None, "SHOP-ADDON-DYNAMIC-QRIS-M30", "STARTER", fixed_anchor, 39000, 0, 39000),
+    ]
+
+    for plan_tier, addon_sku, cur_tier, ends_at, exp_gross, exp_credit, exp_payable in cases:
+        db = FakeSupabaseDB()
+        db.tables["tenants"].append({
+            "id": TENANT_UUID,
+            "slug": "shabu-ajhi",
+            "name": "Shabu Ajhi",
+            "tier": cur_tier,
+            "status": "ACTIVE",
+            "subscription_tier": cur_tier,
+            "subscription_status": "ACTIVE",
+            "subscription_ends_at": ends_at,
+            "metadata": {},
+        })
+        # Include tampered client values — server MUST ignore them all.
+        prev_payload = {
+            "tenant_id": TENANT_UUID,
+            "amount": 1,
+            "proration_credit": 999999,
+            "unique_code": 777,
+            "anchor_date": "1999-01-01T00:00:00Z",
+            "payable_amount": 1,
+        }
+        if plan_tier:
+            prev_payload["new_tier"] = plan_tier
+        if addon_sku:
+            prev_payload["addon_sku"] = addon_sku
+        raw = json.dumps(prev_payload, separators=(",", ":")).encode("utf-8")
+        hdrs = create_inter_service_signed_headers(TENANT_UUID, body=raw, request_id=f"req-sku-{uuid.uuid4().hex[:8]}")
+
+        with patch.object(replay_guard, "acquire_nonce", return_value=True), \
+             patch("app.services.billing_service.get_supabase", return_value=db), \
+             patch("app.services.saas_billing_service.datetime", _FixedDatetime):
+            r_prev = client.post("/api/v1/billing/prorate-upgrade", content=raw, headers=hdrs)
+        assert r_prev.status_code == 200, (plan_tier, addon_sku, r_prev.text)
+        prev = r_prev.json()
+        assert len(db.write_log) == 0
+        if ends_at and plan_tier == "PRO_SCALE" and cur_tier == "STARTER":
+            assert prev["renewal_date"] == fixed_anchor
+
+        async def _fake_inv(_url, _hdr, payload):
+            return 200, {
+                "id": f"xnd_sku_{uuid.uuid4().hex[:6]}",
+                "external_id": payload["external_id"],
+                "invoice_url": "https://checkout.xendit.co/web/sku001",
+                "expiry_date": (fixed_now + timedelta(hours=24)).isoformat(),
+            }
+
+        actual = await create_saas_billing_invoice(
+            tenant_id=TENANT_UUID,
+            tenant_slug="shabu-ajhi",
+            plan_tier=plan_tier,
+            addon_sku=addon_sku,
+            unique_code=777,
+            idempotency_key=f"idem-sku-{uuid.uuid4().hex[:8]}",
+            xendit_api_key="xnd_dev_test_key",
+            now=fixed_now,
+            supabase=db,
+            http_post=_fake_inv,
+        )
+        assert actual["success"] is True
+        assert prev["gross_amount"] == actual["gross_amount"] == exp_gross
+        assert prev["proration_credit_idr"] == actual["proration_credit_idr"] == exp_credit
+        assert prev["unique_code"] == actual["unique_code"] == 0
+        assert prev["payable_amount_idr"] == actual["payable_amount_idr"] == exp_payable
+        assert prev["prorated_amount"] == exp_payable
+
+
+def test_wave1_invoice_webhook_10_scenario_regression(monkeypatch):
+    """CTO Item #9: 10-scenario Xendit Invoice webhook regression (incl. late payment after EXPIRED)."""
+    secret = "xendit-wave1-callback-token"
+    monkeypatch.setenv("XENDIT_CALLBACK_TOKEN", secret)
+    monkeypatch.setenv("XENDIT_WEBHOOK_VERIFICATION_TOKEN", secret)
+    monkeypatch.setenv("SAAS_BILLING_STAGE3_HOLD", "false")
+
+    class _StrictExpiryFakeDB(FakeSupabaseDB):
+        def simulate_settle_rpc(self, params):
+            ev_status = str(params["p_event_status"] or "").upper()
+            is_settled = ev_status in ("PAID", "SETTLED", "SETTLEMENT", "SUCCEEDED", "SUCCESS", "COMPLETED")
+            lookup_id = params["p_invoice_lookup_id"]
+            if is_settled:
+                for row in self.tables["saas_billing_invoices"]:
+                    if row.get("invoice_id") == lookup_id or row.get("xendit_external_id") == lookup_id:
+                        if str(row.get("status") or "").upper() == "EXPIRED":
+                            return {
+                                "success": True,
+                                "status_code": 200,
+                                "outcome": "LATE_PAYMENT_EXPIRED_NO_AUTO_GRANT",
+                                "ignored_out_of_order": True,
+                                "invoice": dict(row),
+                            }
+            return super().simulate_settle_rpc(params)
+
+    app = FastAPI()
+    app.include_router(xendit_router)
+    client = TestClient(app)
+
+    def _seed_inv(db_obj, inv_id, status="PENDING"):
+        db_obj.tables["saas_billing_invoices"].append({
+            "invoice_id": inv_id,
+            "xendit_invoice_id": f"xnd_{inv_id}",
+            "xendit_external_id": inv_id,
+            "tenant_id": TENANT_UUID,
+            "tenant_slug": "shabu-ajhi",
+            "purchase_type": "TIER",
+            "target_sku": "STARTER",
+            "duration_months": 1,
+            "gross_amount": 99000,
+            "ssot_amount_idr": 99000,
+            "proration_credit_idr": 0,
+            "unique_code": 0,
+            "invoice_amount": 99000,
+            "payable_amount_idr": 99000,
+            "currency": "IDR",
+            "status": status,
+        })
+
+    db = _StrictExpiryFakeDB()
+    _seed_tenant(db)
+    inv_ok = "SUB-shabu-ajhi-STARTER-1-whok"
+    _seed_inv(db, inv_ok)
+    with patch("app.services.saas_billing_service._default_supabase_getter", return_value=db):
+        # 1. Invalid signature -> 401
+        r_sig = client.post(
+            "/api/v1/payments/xendit/callback",
+            json={"id": "evt_1", "external_id": inv_ok, "status": "PAID", "paid_amount": 99000, "currency": "IDR"},
+            headers={"x-callback-token": "wrong"},
+        )
+        assert r_sig.status_code == 401
+        assert db.activation_count == 0
+
+        # 2. PENDING -> no activation
+        r_pend = client.post(
+            "/api/v1/payments/xendit/callback",
+            json={"id": "evt_pend", "external_id": inv_ok, "status": "PENDING", "amount": 99000, "currency": "IDR"},
+            headers={"x-callback-token": secret},
+        )
+        assert r_pend.status_code == 200
+        assert db.activation_count == 0
+
+        # 3. Non-IDR -> rejected 400
+        r_cur = client.post(
+            "/api/v1/payments/xendit/callback",
+            json={"id": "evt_usd", "external_id": inv_ok, "status": "PAID", "paid_amount": 99000, "currency": "USD"},
+            headers={"x-callback-token": secret},
+        )
+        assert r_cur.status_code == 400
+        assert db.activation_count == 0
+
+        # 4. Underpayment -> rejected 400
+        r_under = client.post(
+            "/api/v1/payments/xendit/callback",
+            json={"id": "evt_under", "external_id": inv_ok, "status": "PAID", "paid_amount": 50000, "currency": "IDR"},
+            headers={"x-callback-token": secret},
+        )
+        assert r_under.status_code == 400
+        assert db.activation_count == 0
+
+        # 5. PAID IDR valid -> settle & activate
+        r_paid = client.post(
+            "/api/v1/payments/xendit/callback",
+            json={"id": "evt_paid_1", "external_id": inv_ok, "status": "PAID", "paid_amount": 99000, "currency": "IDR"},
+            headers={"x-callback-token": secret},
+        )
+        assert r_paid.status_code == 200
+        assert r_paid.json()["outcome"] == "SETTLED_AND_ACTIVATED"
+        assert db.activation_count == 1
+
+        # 6. Duplicate PAID webhook -> idempotent
+        r_dup = client.post(
+            "/api/v1/payments/xendit/callback",
+            json={"id": "evt_paid_1", "external_id": inv_ok, "status": "PAID", "paid_amount": 99000, "currency": "IDR"},
+            headers={"x-callback-token": secret},
+        )
+        assert r_dup.status_code == 200
+        assert r_dup.json()["is_duplicate"] is True
+        assert db.activation_count == 1
+
+        # 7. Out-of-order EXPIRED after SETTLED -> cannot downgrade
+        r_ooo = client.post(
+            "/api/v1/payments/xendit/callback",
+            json={"id": "evt_ooo_exp", "external_id": inv_ok, "status": "EXPIRED", "currency": "IDR"},
+            headers={"x-callback-token": secret},
+        )
+        assert r_ooo.status_code == 200
+        assert r_ooo.json()["ignored_out_of_order"] is True
+        assert db.tables["saas_billing_invoices"][0]["status"] == "SETTLED"
+
+        # 8. EXPIRED on pending invoice -> no activation
+        inv_exp = "SUB-shabu-ajhi-STARTER-1-whexp"
+        _seed_inv(db, inv_exp)
+        r_exp = client.post(
+            "/api/v1/payments/xendit/callback",
+            json={"id": "evt_exp_1", "external_id": inv_exp, "status": "EXPIRED", "currency": "IDR"},
+            headers={"x-callback-token": secret},
+        )
+        assert r_exp.status_code == 200
+        assert db.tables["saas_billing_invoices"][1]["status"] == "EXPIRED"
+        assert db.activation_count == 1
+
+        # 9. Late payment after EXPIRED -> no auto-grant
+        r_late = client.post(
+            "/api/v1/payments/xendit/callback",
+            json={"id": "evt_late_paid", "external_id": inv_exp, "status": "PAID", "paid_amount": 99000, "currency": "IDR"},
+            headers={"x-callback-token": secret},
+        )
+        assert r_late.status_code == 200
+        assert r_late.json()["outcome"] == "LATE_PAYMENT_EXPIRED_NO_AUTO_GRANT"
+        assert db.tables["saas_billing_invoices"][1]["status"] == "EXPIRED"
+        assert db.activation_count == 1
+
+        # 10. FAILED on pending invoice -> no activation
+        inv_fail = "SUB-shabu-ajhi-STARTER-1-whfail"
+        _seed_inv(db, inv_fail)
+        r_fail = client.post(
+            "/api/v1/payments/xendit/callback",
+            json={"id": "evt_fail_1", "external_id": inv_fail, "status": "FAILED", "currency": "IDR"},
+            headers={"x-callback-token": secret},
+        )
+        assert r_fail.status_code == 200
+        assert db.tables["saas_billing_invoices"][2]["status"] == "FAILED"
+        assert db.activation_count == 1

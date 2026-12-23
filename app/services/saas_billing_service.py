@@ -41,7 +41,7 @@ WIB_TZ = timezone(timedelta(hours=7))
 STAGE3_BILLING_HOLD_ERROR_CODE = "BILLING_STAGE3_HOLD"
 SAAS_BILLING_WEBHOOK_STAGE3_HOLD_CODE = "SAAS_BILLING_WEBHOOK_STAGE3_HOLD"
 SAAS_BILLING_LEGACY_WEBHOOK_RETIRED_CODE = "SAAS_BILLING_LEGACY_WEBHOOK_RETIRED"
-AI_TOPUP_DISABLED_WAVE1_ERROR_CODE = "AI_TOPUP_DISABLED_WAVE1"
+AI_QUOTA_TOPUP_DISABLED_WAVE1_ERROR_CODE = "AI_QUOTA_TOPUP_DISABLED_WAVE1"
 MIN_SAAS_INVOICE_DURATION_SECONDS = 86400
 STAGE3_BILLING_HOLD_MESSAGE = (
     "Transaksi dan aktivasi billing SaaS saat ini sedang ditahan (Stage 3 Billing Hold). "
@@ -1654,36 +1654,25 @@ async def create_saas_billing_invoice(
             logger.error("[SAAS_BILLING] Failed marking %s for %s: %s", target_status, generated_invoice_id, mark_err)
             return None
 
+    from app.services.saas_billing_xendit_adapter import (
+        build_single_invoice_payload,
+        create_saas_xendit_invoice,
+    )
+
     invoice_duration_seconds = get_saas_invoice_duration_seconds()
-    xendit_api_url = (os.environ.get("XENDIT_API_URL") or "https://api.xendit.co").rstrip("/")
-    basic_token = base64.b64encode(f"{xendit_key}:".encode("utf-8")).decode("ascii")
-    xendit_headers = {
-        "Authorization": f"Basic {basic_token}",
-        "Content-Type": "application/json",
-    }
-    # Single Payment Instrument Policy (Wave 1):
-    # - POST /v2/invoices ONLY (zero dual POST /qr_codes calls).
-    # - Do NOT restrict payment_methods or available_qr_codes so all active
-    #   Xendit channels (QRIS + Virtual Account incl. BRI VA) remain available.
-    # - Minimum invoice_duration >= 86400s (24 hours) for UKM/BRILink/VA payments.
-    xendit_payload: Dict[str, Any] = {
-        "external_id": xendit_external_id,
-        "amount": lifecycle["invoice_amount"],
-        "currency": "IDR",
-        "invoice_duration": invoice_duration_seconds,
-        "description": (
+    formatted_phone = _format_xendit_phone(merchant_phone or t_meta.get("whatsapp"))
+    effective_email = str(customer_email or t_meta.get("email") or "").strip() or None
+    xendit_payload = build_single_invoice_payload(
+        external_id=xendit_external_id,
+        amount=lifecycle["invoice_amount"],
+        invoice_duration_seconds=invoice_duration_seconds,
+        description=(
             f"{'Add-On' if target['purchase_type'] == 'ADDON' else 'Paket'} "
             f"{target['display_name']} ({target['duration_months']} bln) - {tenant.get('name') or clean_slug}"
         ),
-        "items": [
-            {
-                "name": target["display_name"],
-                "quantity": 1,
-                "price": lifecycle["invoice_amount"],
-                "category": "SAAS_ADDON" if target["purchase_type"] == "ADDON" else "SAAS_SUBSCRIPTION",
-            }
-        ],
-        "metadata": {
+        item_name=target["display_name"],
+        item_category="SAAS_ADDON" if target["purchase_type"] == "ADDON" else "SAAS_SUBSCRIPTION",
+        metadata={
             "billing_domain": "SAAS_BILLING",
             "payment_instrument": "XENDIT_INVOICE",
             "tenant_id": tenant["id"],
@@ -1699,41 +1688,45 @@ async def create_saas_billing_invoice(
             "invoice_amount": lifecycle["invoice_amount"],
             "commission_eligible": target["commission_eligible"],
         },
-    }
+        customer_name=merchant_name or tenant.get("name") or clean_slug,
+        formatted_phone=formatted_phone,
+        customer_email=effective_email,
+    )
 
-    formatted_phone = _format_xendit_phone(merchant_phone or t_meta.get("whatsapp"))
-    effective_email = str(customer_email or t_meta.get("email") or "").strip()
-    if formatted_phone:
-        customer_obj: Dict[str, Any] = {
-            "given_names": merchant_name or tenant.get("name") or clean_slug,
-            "mobile_number": formatted_phone,
-        }
-        if effective_email:
-            customer_obj["email"] = effective_email
-        xendit_payload["customer"] = customer_obj
-    if effective_email:
-        xendit_payload["payer_email"] = effective_email
-
-    # Single Instrument: Xendit Invoice (POST /v2/invoices) ONLY.
+    # Single Instrument via thin Xendit Invoice adapter boundary (zero dual POST /qr_codes calls).
     # qris_http_post parameter is retained solely for signature compatibility and is never invoked.
     _ = qris_http_post
     poster = http_post or _default_xendit_http_post
-    x_status: int = 0
-    x_data: Optional[Dict[str, Any]] = None
+    adapter_res = await create_saas_xendit_invoice(
+        api_key=xendit_key,
+        payload=xendit_payload,
+        expected_external_id=xendit_external_id,
+        reference_now=cur_now,
+        min_duration_seconds=invoice_duration_seconds,
+        http_post=poster,
+    )
 
-    try:
-        x_status, x_data = await poster(f"{xendit_api_url}/v2/invoices", xendit_headers, xendit_payload)
-    except Exception as fetch_err:
-        invoice_err_msg = (
+    if not adapter_res.ok:
+        err_code = adapter_res.error_code or "XENDIT_INVOICE_FAILED"
+        err_msg = (
             "Status penerbitan invoice di Xendit belum terkonfirmasi (timeout/jaringan). "
             "Gunakan retry dengan idempotency key yang sama atau jalur recovery."
+            if err_code == "XENDIT_INVOICE_UNREACHABLE"
+            else (adapter_res.error_message or "Gagal menerbitkan invoice Xendit.")
         )
-        # G2-06 & P1-B: CAS-protected PROVIDER_UNKNOWN; never downgrade concurrent SETTLED
+        extra_meta: Dict[str, Any] = {
+            "provider_outcome": adapter_res.provider_outcome or "AMBIGUOUS_PROVIDER_ERROR",
+            "payment_instrument": "XENDIT_INVOICE",
+        }
+        if adapter_res.http_status:
+            extra_meta["provider_http_status"] = adapter_res.http_status
+        if adapter_res.provider_invoice_id:
+            extra_meta["provider_invoice_id"] = adapter_res.provider_invoice_id
         concurrent_row = _mark_provider_outcome(
-            "PROVIDER_UNKNOWN",
-            "XENDIT_INVOICE_UNREACHABLE",
-            str(fetch_err),
-            {"provider_outcome": "AMBIGUOUS_NETWORK_OR_TIMEOUT", "payment_instrument": "XENDIT_INVOICE"},
+            adapter_res.local_status,
+            err_code,
+            adapter_res.error_message or err_msg,
+            extra_meta,
         )
         if concurrent_row and str(concurrent_row.get("status") or "").strip().upper() in ("SETTLED", "PENDING"):
             return _build_existing_invoice_response(
@@ -1746,138 +1739,26 @@ async def create_saas_billing_invoice(
             )
         return {
             "success": False,
-            "status_code": 502,
+            "status_code": 403 if adapter_res.http_status == 403 else 502,
             "fail_closed": True,
-            "status": "PROVIDER_UNKNOWN",
-            "recoverable": True,
+            "status": adapter_res.local_status,
+            "recoverable": not adapter_res.is_definitive_4xx,
             "invoice_id": generated_invoice_id,
-            "external_id": xendit_external_id,
-            "error": "XENDIT_INVOICE_UNREACHABLE",
-            "message": invoice_err_msg,
+            "external_id": adapter_res.external_id or xendit_external_id,
+            "error": err_code,
+            "message": err_msg,
             "attribution": attribution,
             "is_upgrade": lifecycle["is_upgrade"],
             "is_renewal": lifecycle["is_renewal"],
         }
 
-    if x_status < 200 or x_status >= 300 or not isinstance(x_data, dict):
-        invoice_err_code = str((x_data or {}).get("error_code") or (x_data or {}).get("error") or "XENDIT_INVOICE_FAILED")
-        invoice_err_msg = str((x_data or {}).get("message") or "Gagal menerbitkan invoice Xendit.")
-        invoice_is_definitive_4xx = (400 <= x_status < 500) and (x_status not in (408, 429))
-        invoice_call_status_code = 403 if x_status == 403 else 502
-        local_err_status = "PROVIDER_FAILED" if invoice_is_definitive_4xx else "PROVIDER_UNKNOWN"
-        concurrent_row = _mark_provider_outcome(
-            local_err_status,
-            invoice_err_code,
-            invoice_err_msg,
-            {
-                "provider_http_status": x_status,
-                "provider_outcome": "DEFINITIVE_4XX" if invoice_is_definitive_4xx else "AMBIGUOUS_PROVIDER_ERROR",
-                "payment_instrument": "XENDIT_INVOICE",
-            },
-        )
-        if concurrent_row and str(concurrent_row.get("status") or "").strip().upper() in ("SETTLED", "PENDING"):
-            return _build_existing_invoice_response(
-                concurrent_row,
-                target=target,
-                attribution=attribution,
-                is_upgrade=lifecycle["is_upgrade"],
-                is_renewal=lifecycle["is_renewal"],
-                idempotent_replay=False,
-            )
-        return {
-            "success": False,
-            "status_code": invoice_call_status_code,
-            "fail_closed": True,
-            "status": local_err_status,
-            "recoverable": not invoice_is_definitive_4xx,
-            "invoice_id": generated_invoice_id,
-            "external_id": xendit_external_id,
-            "error": invoice_err_code,
-            "message": invoice_err_msg,
-            "attribution": attribution,
-            "is_upgrade": lifecycle["is_upgrade"],
-            "is_renewal": lifecycle["is_renewal"],
-        }
-
-    inv_data_dict = x_data
-    provider_invoice_id = str(inv_data_dict.get("id") or "").strip()
-    external_id = str(inv_data_dict.get("external_id") or xendit_external_id).strip()
-    invoice_url = str(inv_data_dict.get("invoice_url") or inv_data_dict.get("web_pay_url") or "").strip() or None
-    qr_string = _extract_qr_string_from_xendit_response(inv_data_dict)
+    provider_invoice_id = str(adapter_res.provider_invoice_id or "").strip()
+    external_id = str(adapter_res.external_id or xendit_external_id).strip()
+    invoice_url = adapter_res.invoice_url
+    qr_string = adapter_res.qr_string
     resolved_reference_id = external_id
-    resolved_expires_at = str(inv_data_dict.get("expiry_date") or "").strip() or None
-
-    if not provider_invoice_id:
-        concurrent_row = _mark_provider_outcome(
-            "PROVIDER_UNKNOWN",
-            "XENDIT_INVALID_INVOICE_RESPONSE",
-            "Respons gateway Xendit tidak menyertakan provider invoice ID.",
-            {"provider_http_status": x_status, "provider_outcome": "AMBIGUOUS_2XX_MISSING_ID"},
-        )
-        if concurrent_row and str(concurrent_row.get("status") or "").strip().upper() in ("SETTLED", "PENDING"):
-            return _build_existing_invoice_response(
-                concurrent_row,
-                target=target,
-                attribution=attribution,
-                is_upgrade=lifecycle["is_upgrade"],
-                is_renewal=lifecycle["is_renewal"],
-                idempotent_replay=False,
-            )
-        return {
-            "success": False,
-            "status_code": 502,
-            "fail_closed": True,
-            "status": "PROVIDER_UNKNOWN",
-            "recoverable": True,
-            "invoice_id": generated_invoice_id,
-            "external_id": xendit_external_id,
-            "error": "XENDIT_INVALID_INVOICE_RESPONSE",
-            "message": "Respons gateway Xendit tidak menyertakan provider invoice ID.",
-            "attribution": attribution,
-            "is_upgrade": lifecycle["is_upgrade"],
-            "is_renewal": lifecycle["is_renewal"],
-        }
-
-    if not invoice_url and not qr_string:
-        concurrent_row = _mark_provider_outcome(
-            "PROVIDER_UNKNOWN",
-            "CHECKOUT_URL_UNAVAILABLE",
-            "Respons gateway Xendit tidak menyertakan invoice_url maupun qr_string.",
-            {
-                "provider_http_status": x_status,
-                "provider_invoice_id": provider_invoice_id,
-                "provider_outcome": "AMBIGUOUS_2XX_MISSING_CHECKOUT",
-            },
-        )
-        if concurrent_row and str(concurrent_row.get("status") or "").strip().upper() in ("SETTLED", "PENDING"):
-            return _build_existing_invoice_response(
-                concurrent_row,
-                target=target,
-                attribution=attribution,
-                is_upgrade=lifecycle["is_upgrade"],
-                is_renewal=lifecycle["is_renewal"],
-                idempotent_replay=False,
-            )
-        return {
-            "success": False,
-            "status_code": 502,
-            "fail_closed": True,
-            "status": "PROVIDER_UNKNOWN",
-            "recoverable": True,
-            "invoice_id": generated_invoice_id,
-            "external_id": external_id,
-            "error": "CHECKOUT_URL_UNAVAILABLE",
-            "message": "Respons gateway Xendit tidak menyertakan invoice_url maupun qr_string.",
-            "attribution": attribution,
-            "is_upgrade": lifecycle["is_upgrade"],
-            "is_renewal": lifecycle["is_renewal"],
-        }
-
-    qris_info = (
-        inv_data_dict.get("available_qr_codes")
-        if isinstance(inv_data_dict.get("available_qr_codes"), list)
-        else None
-    )
+    resolved_expires_at = adapter_res.expires_at
+    qris_info = adapter_res.qris_info
 
     try:
         upd_res = (
@@ -2058,24 +1939,22 @@ async def recover_pending_provider_invoice(
     if not xendit_key:
         return {"success": False, "status_code": 503, "outcome": "BILLING_SERVICE_UNAVAILABLE", "error": "BILLING_SERVICE_UNAVAILABLE"}
 
+    from app.services.saas_billing_xendit_adapter import (
+        lookup_saas_xendit_invoices_by_external_id,
+        validate_https_invoice_url,
+    )
+
     external_id = str(inv.get("xendit_external_id") or inv.get("invoice_id") or "").strip()
-    xendit_api_url = (os.environ.get("XENDIT_API_URL") or "https://api.xendit.co").rstrip("/")
-    basic_token = base64.b64encode(f"{xendit_key}:".encode("utf-8")).decode("ascii")
-    headers = {"Authorization": f"Basic {basic_token}"}
     getter = http_get or _default_xendit_http_get
-
-    try:
-        x_status, x_body = await getter(
-            f"{xendit_api_url}/v2/invoices?external_id={quote(external_id, safe='')}",
-            headers,
-        )
-    except Exception as err:
-        return {"success": False, "status_code": 502, "outcome": "PROVIDER_LOOKUP_UNREACHABLE", "error": str(err)}
-
-    if x_status < 200 or x_status >= 300:
-        return {"success": False, "status_code": 502, "outcome": "PROVIDER_LOOKUP_FAILED", "error": f"HTTP_{x_status}"}
-
-    records = x_body if isinstance(x_body, list) else ([x_body] if isinstance(x_body, dict) and x_body.get("id") else [])
+    x_status, records, lookup_err = await lookup_saas_xendit_invoices_by_external_id(
+        api_key=xendit_key,
+        external_id=external_id,
+        http_get=getter,
+    )
+    if lookup_err is not None:
+        if x_status == 0:
+            return {"success": False, "status_code": 502, "outcome": "PROVIDER_LOOKUP_UNREACHABLE", "error": lookup_err}
+        return {"success": False, "status_code": 502, "outcome": "PROVIDER_LOOKUP_FAILED", "error": lookup_err}
     if not records:
         try:
             upd = (
@@ -2120,7 +1999,27 @@ async def recover_pending_provider_invoice(
     prov = records[0]
     prov_id = str(prov.get("id") or "").strip()
     prov_status = str(prov.get("status") or "PENDING").strip().upper()
-    invoice_url = str(prov.get("invoice_url") or prov.get("web_pay_url") or "").strip() or None
+    raw_invoice_url = prov.get("invoice_url") if prov.get("invoice_url") is not None else prov.get("web_pay_url")
+    invoice_url: Optional[str] = None
+    if raw_invoice_url is not None and str(raw_invoice_url).strip():
+        try:
+            invoice_url = validate_https_invoice_url(raw_invoice_url)
+        except ValueError:
+            if prov_status not in SETTLED_WEBHOOK_STATUSES and prov_status not in ("EXPIRED", "FAILED", "VOID", "CANCELLED"):
+                return {
+                    "success": False,
+                    "status_code": 502,
+                    "outcome": "INVALID_INVOICE_URL",
+                    "error": "INVALID_INVOICE_URL",
+                }
+            invoice_url = None
+    elif prov_status not in SETTLED_WEBHOOK_STATUSES and prov_status not in ("EXPIRED", "FAILED", "VOID", "CANCELLED"):
+        return {
+            "success": False,
+            "status_code": 502,
+            "outcome": "INVALID_INVOICE_URL",
+            "error": "INVALID_INVOICE_URL",
+        }
     qr_string = _extract_qr_string_from_xendit_response(prov)
 
     if prov_status in SETTLED_WEBHOOK_STATUSES:

@@ -27,7 +27,7 @@ from app.services.billing_service import (
     billing_service,
 )
 from app.services.saas_billing_service import (
-    AI_TOPUP_DISABLED_WAVE1_ERROR_CODE,
+    AI_QUOTA_TOPUP_DISABLED_WAVE1_ERROR_CODE,
     SAAS_BILLING_LEGACY_WEBHOOK_RETIRED_CODE,
     STAGE3_BILLING_HOLD_ERROR_CODE,
     STAGE3_BILLING_HOLD_MESSAGE,
@@ -42,7 +42,8 @@ billing_router = APIRouter(prefix="/api/v1/billing", tags=["Billing & Prorata En
 
 class ProrationCalculateRequest(BaseModel):
     tenant_id: str = Field(..., description="ID atau slug tenant yang ingin upgrade")
-    new_tier: str = Field(..., description="Tier target baru e.g. PRO_SCALE, TEAM_SCALE, ENTERPRISE, ADS_PERFORMANCE")
+    new_tier: Optional[str] = Field(None, description="Tier target baru e.g. PRO_SCALE, TEAM_SCALE, ENTERPRISE, ADS_PERFORMANCE")
+    addon_sku: Optional[str] = Field(None, description="Opsional: SKU add-on (mis. SHOP-DYNAMIC-QRIS)")
     billing_cycle: Optional[str] = Field(None, description="Opsional: monthly, semiannual, annual")
     duration_months: Optional[int] = Field(None, description="Opsional: 1, 6, atau 12 bulan")
     days_remaining: Optional[int] = Field(None, description="Diabaikan server-side (SSOT DB only)")
@@ -87,7 +88,8 @@ def _map_proration_exception(err: Exception) -> HTTPException:
 def _preview_upgrade_via_saas_lifecycle(
     *,
     tenant_id_or_slug: str,
-    new_tier: str,
+    new_tier: Optional[str] = None,
+    addon_sku: Optional[str] = None,
     billing_cycle: Optional[str] = None,
     duration_months: Optional[int] = None,
 ) -> ProrationResult:
@@ -130,10 +132,16 @@ def _preview_upgrade_via_saas_lifecycle(
         target, lifecycle = calculate_saas_billing_lifecycle(
             tenant=tenant_row,
             plan_tier=new_tier,
+            addon_sku=addon_sku,
             billing_cycle=billing_cycle,
             duration_months=duration_months,
             unique_code=0,
         )
+    except PermissionError as perm_err:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail={"error": str(perm_err) or "ADDON_NOT_AVAILABLE", "message": "Add-on atau paket belum tersedia."},
+        ) from perm_err
     except ValueError as val_err:
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
@@ -145,7 +153,7 @@ def _preview_upgrade_via_saas_lifecycle(
     payable_amount = int(lifecycle["payable_amount_idr"])
     renewal_date_iso = str(lifecycle.get("renewal_date") or "") or None
     current_tier = str(lifecycle.get("current_tier") or "CHECKOUT_LITE")
-    new_tier_canonical = str(target.get("canonical_tier") or new_tier).strip().upper()
+    new_tier_canonical = str(target.get("canonical_tier") or target.get("target_sku") or new_tier or "").strip().upper()
     invoice_type = (
         "UPGRADE_PRORATION_PREVIEW"
         if billing_mode == "UPGRADE_PRORATION"
@@ -204,6 +212,7 @@ async def calculate_prorate_upgrade_endpoint(
         return _preview_upgrade_via_saas_lifecycle(
             tenant_id_or_slug=payload.tenant_id,
             new_tier=payload.new_tier,
+            addon_sku=payload.addon_sku,
             billing_cycle=payload.billing_cycle,
             duration_months=payload.duration_months,
         )
@@ -221,7 +230,8 @@ async def calculate_prorate_upgrade_endpoint(
 )
 async def get_prorate_upgrade_endpoint(
     tenant_id: str = Query(..., description="ID atau slug tenant yang ingin upgrade"),
-    new_tier: str = Query(..., description="Tier target baru"),
+    new_tier: Optional[str] = Query(None, description="Tier target baru"),
+    addon_sku: Optional[str] = Query(None, description="Opsional: SKU add-on"),
     billing_cycle: Optional[str] = Query(None, description="Opsional: monthly, semiannual, annual"),
     duration_months: Optional[int] = Query(None, description="Opsional: 1, 6, atau 12 bulan"),
     authenticated_tenant: str = Depends(verify_inter_service_tenant_boundary),
@@ -235,6 +245,7 @@ async def get_prorate_upgrade_endpoint(
         return _preview_upgrade_via_saas_lifecycle(
             tenant_id_or_slug=tenant_id,
             new_tier=new_tier,
+            addon_sku=addon_sku,
             billing_cycle=billing_cycle,
             duration_months=duration_months,
         )
@@ -305,29 +316,17 @@ async def topup_session_endpoint(
     authenticated_tenant: str = Depends(verify_inter_service_tenant_boundary),
     idempotency_key_header: Optional[str] = Header(default=None, alias="Idempotency-Key"),
 ):
-    """Wave 1: AI quota top-up is explicitly parked fail-closed BEFORE any DB or Xendit call."""
-    if is_stage3_billing_hold_active():
-        raise HTTPException(
-            status_code=status.HTTP_403_FORBIDDEN,
-            detail={
-                "success": False,
-                "fail_closed": True,
-                "billing_hold": True,
-                "stage3_hold": True,
-                "error": STAGE3_BILLING_HOLD_ERROR_CODE,
-                "message": STAGE3_BILLING_HOLD_MESSAGE,
-            },
-        )
-
-    # Wave 1 explicit fail-closed park: never touch saas_billing_invoices legacy columns or Xendit.
+    """Wave 1 hard gate: AI quota top-up is unconditionally disabled regardless of SAAS_BILLING_STAGE3_HOLD."""
+    # Hard fail-closed gate runs FIRST (before Stage 3 hold check, DB lookup, or Xendit call)
+    # so behavior is 100% identical whether SAAS_BILLING_STAGE3_HOLD is true or false.
     _ = (payload, authenticated_tenant, idempotency_key_header)
     raise HTTPException(
         status_code=status.HTTP_410_GONE,
         detail={
             "success": False,
             "fail_closed": True,
-            "error": AI_TOPUP_DISABLED_WAVE1_ERROR_CODE,
-            "error_code": AI_TOPUP_DISABLED_WAVE1_ERROR_CODE,
+            "error": AI_QUOTA_TOPUP_DISABLED_WAVE1_ERROR_CODE,
+            "error_code": AI_QUOTA_TOPUP_DISABLED_WAVE1_ERROR_CODE,
             "message": (
                 "Fitur top-up kuota sesi AI diparkir pada Wave 1. "
                 "Tidak ada invoice DB maupun tagihan Xendit yang dibuat."

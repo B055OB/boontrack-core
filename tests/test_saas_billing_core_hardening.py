@@ -249,7 +249,7 @@ def test_3_proration_fail_closed_on_db_unavailable_and_tenant_not_found():
 
 
 def test_4_topup_uuid_and_slug_boundary_enforcement(monkeypatch):
-    """Wave 1: AI quota top-up endpoint is parked fail-closed (410 AI_TOPUP_DISABLED_WAVE1)."""
+    """Wave 1: AI quota top-up endpoint is parked fail-closed (410 AI_QUOTA_TOPUP_DISABLED_WAVE1)."""
     monkeypatch.setenv("SAAS_BILLING_STAGE3_HOLD", "false")
     client = _build_test_app()
     tenant_uuid = str(uuid.uuid4())
@@ -267,7 +267,7 @@ def test_4_topup_uuid_and_slug_boundary_enforcement(monkeypatch):
          patch("app.services.whatsapp_service.get_supabase", return_value=db):
         r_ok = client.post("/api/v1/billing/topup-session", content=ok_raw, headers=h_ok)
     assert r_ok.status_code == 410
-    assert r_ok.json()["detail"]["error_code"] == "AI_TOPUP_DISABLED_WAVE1"
+    assert r_ok.json()["detail"]["error_code"] == "AI_QUOTA_TOPUP_DISABLED_WAVE1"
     assert len(db.saas_billing_invoices) == 0
     mock_xendit.create_invoice.assert_not_called()
 
@@ -295,7 +295,7 @@ def test_5_topup_durable_idempotency_across_instances_and_restart(monkeypatch):
             hdrs["Idempotency-Key"] = idemp_key
             resp = client.post("/api/v1/billing/topup-session", content=raw_body, headers=hdrs)
             assert resp.status_code == 410
-            assert resp.json()["detail"]["error_code"] == "AI_TOPUP_DISABLED_WAVE1"
+            assert resp.json()["detail"]["error_code"] == "AI_QUOTA_TOPUP_DISABLED_WAVE1"
     assert len(durable_db.saas_billing_invoices) == 0
     mock_xendit.create_invoice.assert_not_called()
 
@@ -306,13 +306,13 @@ async def test_6_stage3_hold_blocks_all_billing_mutations(monkeypatch):
     client = _build_test_app()
     tenant_uuid = str(uuid.uuid4())
 
-    # 1. /api/v1/billing/topup-session blocked 403
+    # 1. /api/v1/billing/topup-session hard-gated 410 independently of Stage 3 Hold
     topup_body = {"tenant_id": tenant_uuid, "package_id": "topup_100"}
     topup_raw = json.dumps(topup_body)
     h_topup = create_inter_service_signed_headers(tenant_uuid, body=topup_raw, request_id=f"req-{uuid.uuid4().hex}")
     r_topup = client.post("/api/v1/billing/topup-session", content=topup_raw, headers=h_topup)
-    assert r_topup.status_code == 403
-    assert r_topup.json()["detail"]["error"] == "BILLING_STAGE3_HOLD"
+    assert r_topup.status_code == 410
+    assert r_topup.json()["detail"]["error_code"] == "AI_QUOTA_TOPUP_DISABLED_WAVE1"
 
     # 2. /api/v1/billing/invoices/{id}/pay blocked 403
     pay_body = {"payment_ref": "REF1"}
@@ -456,7 +456,7 @@ def test_8_authoritative_billing_modes_trial_conversion_same_tier_renewal_and_up
 
 
 def test_9_topup_idempotency_fingerprint_conflict_and_stored_row_projection(monkeypatch):
-    """Wave 1: Parked top-up returns 410 AI_TOPUP_DISABLED_WAVE1 with 0 DB/Xendit activity."""
+    """Wave 1: Parked top-up returns 410 AI_QUOTA_TOPUP_DISABLED_WAVE1 with 0 DB/Xendit activity."""
     monkeypatch.setenv("SAAS_BILLING_STAGE3_HOLD", "false")
     client = _build_test_app()
     tenant_uuid = str(uuid.uuid4())
@@ -473,7 +473,7 @@ def test_9_topup_idempotency_fingerprint_conflict_and_stored_row_projection(monk
         h1["Idempotency-Key"] = f"fp-key-{uuid.uuid4().hex}"
         r1 = client.post("/api/v1/billing/topup-session", content=b1, headers=h1)
         assert r1.status_code == 410
-        assert r1.json()["detail"]["error_code"] == "AI_TOPUP_DISABLED_WAVE1"
+        assert r1.json()["detail"]["error_code"] == "AI_QUOTA_TOPUP_DISABLED_WAVE1"
     assert len(db.saas_billing_invoices) == 0
     mock_xendit.create_invoice.assert_not_called()
 
@@ -497,7 +497,7 @@ def test_10_topup_xendit_timeout_provider_unknown_and_external_id_reconciliation
         h1["Idempotency-Key"] = f"rec-key-{uuid.uuid4().hex}"
         r1 = client.post("/api/v1/billing/topup-session", content=body, headers=h1)
         assert r1.status_code == 410
-        assert r1.json()["detail"]["error_code"] == "AI_TOPUP_DISABLED_WAVE1"
+        assert r1.json()["detail"]["error_code"] == "AI_QUOTA_TOPUP_DISABLED_WAVE1"
     assert len(db.saas_billing_invoices) == 0
     mock_xendit.create_invoice.assert_not_called()
 
@@ -521,21 +521,29 @@ def test_11_topup_db_update_failure_after_xendit_and_pending_provider_retry_neve
         h1["Idempotency-Key"] = f"fail-upd-{uuid.uuid4().hex}"
         r1 = client.post("/api/v1/billing/topup-session", content=body, headers=h1)
         assert r1.status_code == 410
-        assert r1.json()["detail"]["error_code"] == "AI_TOPUP_DISABLED_WAVE1"
+        assert r1.json()["detail"]["error_code"] == "AI_QUOTA_TOPUP_DISABLED_WAVE1"
     assert len(db.saas_billing_invoices) == 0
     mock_xendit.create_invoice.assert_not_called()
 
 
 def test_12_postgres_live_concurrent_topup_idempotency_race_and_unique_constraint(monkeypatch):
     """
-    Live disposable PostgreSQL proof:
-    - Verifies uq_saas_billing_invoices_tenant_idempotency partial unique index exists in pg_indexes/pg_index.
-    - Runs 2 concurrent POST /api/v1/billing/topup-session requests against real PostgreSQL.
-    - Proves only 1 DB claim wins and xendit_service.create_invoice is called at most once.
+    Live disposable PostgreSQL proof (aligned for Wave 1):
+    - Verifies uq_saas_billing_invoices_tenant_idempotency partial unique index exists in PG15.
+    - Fires 2 concurrent POST /api/v1/billing/topup-session calls -> BOTH fail-closed 410
+      AI_QUOTA_TOPUP_DISABLED_WAVE1 with 0 DB rows and 0 Xendit calls.
+    - Preserves real PG15 concurrency idempotency coverage via 2 concurrent
+      create_saas_billing_invoice() calls using Production columns only -> exactly 1 DB row
+      and exactly 1 POST /v2/invoices call.
     """
+    import asyncio
     from concurrent.futures import ThreadPoolExecutor
+    import threading
+    import time
+    from psycopg2.extras import RealDictCursor
     from app.core.database import get_db_connection
     from app.core.security.test_isolation_guard import is_disposable_services_required
+    from app.services.saas_billing_service import create_saas_billing_invoice
 
     try:
         probe_conn = get_db_connection()
@@ -549,6 +557,7 @@ def test_12_postgres_live_concurrent_topup_idempotency_race_and_unique_constrain
     tenant_uuid = str(uuid.uuid4())
     tenant_slug = f"toko-pg-race-{uuid.uuid4().hex[:8]}"
     idemp_key = f"pg-race-key-{uuid.uuid4().hex}"
+    topup_idemp_key = f"pg-topup-park-{uuid.uuid4().hex}"
 
     # Verify Production partial unique index exists in PostgreSQL (not a table UNIQUE constraint)
     with probe_conn.cursor() as cur:
@@ -574,7 +583,7 @@ def test_12_postgres_live_concurrent_topup_idempotency_race_and_unique_constrain
         cur.execute(
             """
             INSERT INTO public.tenants (id, name, slug, tier, status, is_active)
-            VALUES (%s, %s, %s, 'SOLO', 'ACTIVE', true);
+            VALUES (%s, %s, %s, 'FREE_FOREVER', 'ACTIVE', true);
             """,
             (tenant_uuid, f"Store {tenant_slug}", tenant_slug),
         )
@@ -587,6 +596,7 @@ def test_12_postgres_live_concurrent_topup_idempotency_race_and_unique_constrain
             self._op = "select"
             self._payload: Any = None
             self._filters: Dict[str, Any] = {}
+            self._single = False
 
         def select(self, *_args):
             self._op = "select"
@@ -600,104 +610,100 @@ def test_12_postgres_live_concurrent_topup_idempotency_race_and_unique_constrain
             return self
 
         def maybe_single(self):
+            self._single = True
             return self
 
         def insert(self, payload: Dict[str, Any]):
             self._op = "insert"
-            self._payload = payload
+            self._payload = dict(payload)
             return self
 
         def update(self, payload: Dict[str, Any]):
             self._op = "update"
-            self._payload = payload
+            self._payload = dict(payload)
             return self
 
         def execute(self):
             conn = get_db_connection()
             try:
-                with conn.cursor() as cur:
-                    if self._table == "tenants" and self._op == "select":
-                        cur.execute(
-                            "SELECT id::text, name, slug, metadata FROM public.tenants WHERE id::text = %s LIMIT 1;",
-                            (str(self._filters["id"]),),
-                        )
-                        r = cur.fetchone()
-                        if not r:
-                            return MagicMock(data=None)
-                        return MagicMock(data={"id": r[0], "name": r[1], "slug": r[2], "metadata": r[3] or {}})
-
-                    if self._table == "saas_billing_invoices" and self._op == "select":
-                        cur.execute(
-                            """
-                            SELECT external_id, xendit_invoice_id, invoice_url, qr_string, status,
-                                   target_code, gross_amount, request_fingerprint, metadata
-                            FROM public.saas_billing_invoices
-                            WHERE tenant_id = %s AND idempotency_key = %s
-                            LIMIT 1;
-                            """,
-                            (str(self._filters["tenant_id"]), str(self._filters["idempotency_key"])),
-                        )
-                        r = cur.fetchone()
-                        if not r:
-                            return MagicMock(data=[])
-                        return MagicMock(data=[{
-                            "external_id": r[0],
-                            "xendit_invoice_id": r[1],
-                            "invoice_url": r[2],
-                            "qr_string": r[3],
-                            "status": r[4],
-                            "target_code": r[5],
-                            "gross_amount": r[6],
-                            "request_fingerprint": r[7],
-                            "metadata": r[8] or {},
-                        }])
+                with conn.cursor(cursor_factory=RealDictCursor) as cur:
+                    if self._op == "select":
+                        if self._table == "affiliate_referrals":
+                            # affiliate_referrals is not part of minimal PG15 SaaS billing fixture.
+                            return MagicMock(data=None if self._single else [])
+                        where_parts = []
+                        params = []
+                        for col, val in self._filters.items():
+                            where_parts.append(f"{col} = %s")
+                            params.append(val)
+                        where_sql = f"WHERE {' AND '.join(where_parts)}" if where_parts else ""
+                        if self._table == "tenants":
+                            cur.execute(
+                                f"SELECT id::text AS id, slug, name, tier, status, "
+                                f"tier AS subscription_tier, status AS subscription_status, "
+                                f"NULL::timestamptz AS subscription_ends_at, NULL::timestamptz AS trial_ends_at, "
+                                f"COALESCE(metadata, '{{}}'::jsonb) AS metadata "
+                                f"FROM public.tenants {where_sql} LIMIT 1;",
+                                tuple(params),
+                            )
+                        else:
+                            cur.execute(
+                                f"SELECT * FROM public.{self._table} {where_sql} LIMIT 1;",
+                                tuple(params),
+                            )
+                        row = cur.fetchone()
+                        if self._single:
+                            return MagicMock(data=dict(row) if row else None)
+                        return MagicMock(data=[dict(row)] if row else [])
 
                     if self._table == "saas_billing_invoices" and self._op == "insert":
+                        cols = [
+                            "invoice_id", "idempotency_key", "xendit_invoice_id", "xendit_external_id",
+                            "invoice_url", "tenant_id", "tenant_slug", "purchase_type", "target_sku",
+                            "duration_months", "gross_amount", "ssot_amount_idr", "proration_credit_idr",
+                            "unique_code", "invoice_amount", "payable_amount_idr", "currency", "status",
+                            "payment_rail", "qr_string", "referral_code", "affiliate_id",
+                            "attribution_locked", "attribution_source", "attribution_validation_status",
+                            "attribution_reason", "commission_eligible", "eligibility_reason",
+                            "metadata", "created_at", "updated_at",
+                        ]
+                        placeholders = ", ".join(["%s::jsonb" if c == "metadata" else "%s" for c in cols])
+                        vals = [
+                            json.dumps(self._payload.get(c) or {}) if c == "metadata" else self._payload.get(c)
+                            for c in cols
+                        ]
                         cur.execute(
-                            """
-                            INSERT INTO public.saas_billing_invoices
-                                (tenant_id, idempotency_key, request_fingerprint, external_id,
-                                 target_type, target_code, gross_amount, status, metadata)
-                            VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s::jsonb);
-                            """,
-                            (
-                                self._payload["tenant_id"],
-                                self._payload["idempotency_key"],
-                                self._payload.get("request_fingerprint"),
-                                self._payload.get("external_id"),
-                                self._payload.get("target_type"),
-                                self._payload.get("target_code"),
-                                self._payload.get("gross_amount", 0),
-                                self._payload.get("status", "PENDING_PROVIDER"),
-                                json.dumps(self._payload.get("metadata") or {}),
-                            ),
+                            f"INSERT INTO public.saas_billing_invoices ({', '.join(cols)}) "
+                            f"VALUES ({placeholders}) RETURNING *;",
+                            tuple(vals),
                         )
+                        row = cur.fetchone()
                         conn.commit()
-                        return MagicMock(data=[self._payload])
+                        return MagicMock(data=[dict(row)] if row else [self._payload])
 
                     if self._table == "saas_billing_invoices" and self._op == "update":
+                        set_parts = []
+                        params = []
+                        for col, val in self._payload.items():
+                            if col == "metadata":
+                                set_parts.append(f"{col} = %s::jsonb")
+                                params.append(json.dumps(val or {}))
+                            else:
+                                set_parts.append(f"{col} = %s")
+                                params.append(val)
+                        where_parts = []
+                        for col, val in self._filters.items():
+                            where_parts.append(f"{col} = %s")
+                            params.append(val)
                         cur.execute(
-                            """
-                            UPDATE public.saas_billing_invoices
-                            SET xendit_invoice_id = COALESCE(%s, xendit_invoice_id),
-                                invoice_url = COALESCE(%s, invoice_url),
-                                qr_string = COALESCE(%s, qr_string),
-                                status = %s,
-                                updated_at = NOW()
-                            WHERE tenant_id = %s AND idempotency_key = %s;
-                            """,
-                            (
-                                self._payload.get("xendit_invoice_id"),
-                                self._payload.get("invoice_url"),
-                                self._payload.get("qr_string"),
-                                self._payload.get("status", "PENDING"),
-                                str(self._filters["tenant_id"]),
-                                str(self._filters["idempotency_key"]),
-                            ),
+                            f"UPDATE public.saas_billing_invoices SET {', '.join(set_parts)} "
+                            f"WHERE {' AND '.join(where_parts)} RETURNING *;",
+                            tuple(params),
                         )
+                        rows = [dict(r) for r in cur.fetchall()]
                         conn.commit()
-                        return MagicMock(data=[self._payload])
-                return MagicMock(data=[])
+                        return MagicMock(data=rows)
+                return MagicMock(data=None if self._single else [])
             finally:
                 conn.close()
 
@@ -706,40 +712,84 @@ def test_12_postgres_live_concurrent_topup_idempotency_race_and_unique_constrain
             return _PgTableQuery(name)
 
     mock_xendit = MagicMock()
-    mock_xendit.create_invoice = AsyncMock(
-        return_value={"id": "xnd_pg_race_1", "invoice_url": "https://checkout.xendit.co/web/xnd_pg_race_1"}
-    )
-
-    body = json.dumps({"tenant_id": tenant_uuid, "package_id": "topup_100"})
+    mock_xendit.create_invoice = AsyncMock()
+    topup_body = json.dumps({"tenant_id": tenant_uuid, "package_id": "topup_100"})
     adapter = _PgSupabaseAdapter()
+    post_lock = threading.Lock()
+    post_calls = []
 
-    def _fire_request():
+    def _fire_topup():
         c = _build_test_app()
-        h = create_inter_service_signed_headers(tenant_uuid, body=body, request_id=f"req-{uuid.uuid4().hex}")
-        h["Idempotency-Key"] = idemp_key
-        return c.post("/api/v1/billing/topup-session", content=body, headers=h)
+        h = create_inter_service_signed_headers(tenant_uuid, body=topup_body, request_id=f"req-{uuid.uuid4().hex}")
+        h["Idempotency-Key"] = topup_idemp_key
+        return c.post("/api/v1/billing/topup-session", content=topup_body, headers=h)
+
+    async def _fake_invoice_post(url, _headers, payload):
+        time.sleep(0.05)
+        with post_lock:
+            post_calls.append((url, payload["external_id"]))
+        return 200, {
+            "id": f"xnd_pg_race_{len(post_calls)}",
+            "external_id": payload["external_id"],
+            "invoice_url": "https://checkout.xendit.co/web/xnd_pg_race_1",
+            "expiry_date": (datetime.now(timezone.utc) + timedelta(hours=24)).isoformat(),
+        }
+
+    async def _fake_lookup_transient(_url, _headers):
+        # Transient error ensures losing concurrent caller fails closed without marking PROVIDER_FAILED.
+        return 503, {"error_code": "TEMPORARY_UNAVAILABLE"}
+
+    def _fire_subscription():
+        return asyncio.run(
+            create_saas_billing_invoice(
+                tenant_id=tenant_uuid,
+                tenant_slug=tenant_slug,
+                plan_tier="STARTER",
+                idempotency_key=idemp_key,
+                xendit_api_key="xnd_dev_test_key",
+                supabase=adapter,
+                http_post=_fake_invoice_post,
+                http_get=_fake_lookup_transient,
+            )
+        )
 
     try:
+        # 1. Parked AI top-up: concurrent calls both return 410 with 0 DB writes and 0 Xendit calls.
         with patch("app.services.xendit_service.xendit_service", mock_xendit), \
              patch("app.services.whatsapp_service.get_supabase", return_value=adapter):
             with ThreadPoolExecutor(max_workers=2) as pool:
-                f1 = pool.submit(_fire_request)
-                f2 = pool.submit(_fire_request)
-                r1, r2 = f1.result(timeout=15), f2.result(timeout=15)
-
-        assert {r1.status_code, r2.status_code} == {410}
-        assert r1.json()["detail"]["error_code"] == "AI_TOPUP_DISABLED_WAVE1"
-        assert r2.json()["detail"]["error_code"] == "AI_TOPUP_DISABLED_WAVE1"
+                ft1 = pool.submit(_fire_topup)
+                ft2 = pool.submit(_fire_topup)
+                rt1, rt2 = ft1.result(timeout=15), ft2.result(timeout=15)
+        assert {rt1.status_code, rt2.status_code} == {410}
+        assert rt1.json()["detail"]["error_code"] == "AI_QUOTA_TOPUP_DISABLED_WAVE1"
+        assert rt2.json()["detail"]["error_code"] == "AI_QUOTA_TOPUP_DISABLED_WAVE1"
         mock_xendit.create_invoice.assert_not_called()
+
+        # 2. Real PG15 idempotency race on active create_saas_billing_invoice() path.
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            fs1 = pool.submit(_fire_subscription)
+            fs2 = pool.submit(_fire_subscription)
+            rs1, rs2 = fs1.result(timeout=15), fs2.result(timeout=15)
+
+        assert 200 in {rs1["status_code"], rs2["status_code"]}, (rs1, rs2)
+        assert {rs1["status_code"], rs2["status_code"]}.issubset({200, 409, 502}), (rs1, rs2)
+        assert len(post_calls) == 1
+        assert post_calls[0][0].endswith("/v2/invoices")
 
         check_conn = get_db_connection()
         try:
             with check_conn.cursor() as cur:
                 cur.execute(
                     "SELECT count(*) FROM public.saas_billing_invoices WHERE tenant_id = %s AND idempotency_key = %s;",
-                    (tenant_uuid, idemp_key),
+                    (tenant_uuid, topup_idemp_key),
                 )
                 assert cur.fetchone()[0] == 0
+                cur.execute(
+                    "SELECT count(*) FROM public.saas_billing_invoices WHERE tenant_id = %s AND idempotency_key = %s;",
+                    (tenant_uuid, idemp_key),
+                )
+                assert cur.fetchone()[0] == 1
         finally:
             check_conn.close()
     finally:
