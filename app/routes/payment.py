@@ -134,6 +134,7 @@ class CreateDynamicQRISRequest(BaseModel):
     customer_phone: Optional[str] = Field(None, description="Nomor WhatsApp customer")
     customer_name: Optional[str] = Field(None, description="Nama customer")
     product_name: Optional[str] = Field(None, description="Nama produk")
+    checkout_purpose: Optional[str] = Field(None, description="Tujuan checkout terotentikasi (HMAC-bound)")
     metadata: Optional[Dict[str, Any]] = Field(default_factory=dict, description="Metadata transaksi")
 
 
@@ -326,6 +327,17 @@ async def create_dynamic_qris_endpoint(
             detail="STATIC_QRIS_EXCLUDED: Static QRIS is excluded. Only DYNAMIC_QRIS is permitted.",
         )
 
+    # Zero Trust: reject browser/client attempts to choose credential profile or provider account
+    for override_key in ("credential_profile_id", "expected_provider_account_id", "provider_account_id"):
+        if override_key in raw_meta:
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail={
+                    "error_code": "CLIENT_ACCOUNT_OVERRIDE_FORBIDDEN",
+                    "message": f"Client-supplied '{override_key}' is strictly prohibited.",
+                },
+            )
+
     # Basic amount validation
     if payload.amount <= 0:
         raise HTTPException(
@@ -416,6 +428,145 @@ async def create_dynamic_qris_endpoint(
             status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
             detail="DIRECT_TENANT_RAIL_DISABLED: Manual transfer and static QRIS checkout are disabled.",
         )
+
+    # 5b. Fail-closed first-party Xendit Dynamic QRIS allowlist gate
+    # Enforced AFTER internal HMAC verification + DB tenant/profile resolution,
+    # and STRICTLY BEFORE initiate_or_reconcile_intent() and any Xendit API call.
+    from app.core.security.xendit_first_party_allowlist import (
+        ERROR_CODE_NOT_AUTHORIZED,
+        XenditFirstPartyAllowlistError,
+        should_enforce_first_party_xendit_allowlist,
+        validate_first_party_xendit_dynamic_qris_request,
+    )
+
+    body_purpose_top = payload.checkout_purpose
+    meta_purpose_present = "checkout_purpose" in raw_meta
+    body_purpose_meta = raw_meta.get("checkout_purpose") if meta_purpose_present else None
+    auth_purpose_raw = getattr(auth_ctx, "checkout_purpose", None)
+    auth_purpose = auth_purpose_raw if type(auth_purpose_raw) is str else None
+    norm_req_headers = {str(k).strip().lower(): str(v) for k, v in req_headers.items()}
+    hdr_purpose_present = "x-checkout-purpose" in norm_req_headers
+    hdr_purpose = norm_req_headers.get("x-checkout-purpose") if hdr_purpose_present else None
+
+    if body_purpose_top is not None and meta_purpose_present and body_purpose_top != body_purpose_meta:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail={
+                "error_code": ERROR_CODE_NOT_AUTHORIZED,
+                "reason": "CHECKOUT_PURPOSE_MISMATCH",
+                "message": "Conflicting checkout_purpose values between payload and metadata.",
+            },
+        )
+    signed_body_purpose = body_purpose_top if body_purpose_top is not None else body_purpose_meta
+    if auth_purpose is not None and signed_body_purpose is not None and auth_purpose != signed_body_purpose:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail={
+                "error_code": ERROR_CODE_NOT_AUTHORIZED,
+                "reason": "CHECKOUT_PURPOSE_MISMATCH",
+                "message": "checkout_purpose conflicts with authenticated request context.",
+            },
+        )
+    resolved_checkout_purpose = auth_purpose if auth_purpose is not None else signed_body_purpose
+    if hdr_purpose_present:
+        if resolved_checkout_purpose is None:
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail={
+                    "error_code": ERROR_CODE_NOT_AUTHORIZED,
+                    "reason": "UNAUTHENTICATED_CHECKOUT_PURPOSE_HEADER",
+                    "message": "Unsigned X-Checkout-Purpose header cannot authorize checkout without HMAC-bound purpose.",
+                },
+            )
+        if hdr_purpose != resolved_checkout_purpose:
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail={
+                    "error_code": ERROR_CODE_NOT_AUTHORIZED,
+                    "reason": "CHECKOUT_PURPOSE_MISMATCH",
+                    "message": "X-Checkout-Purpose header conflicts with authenticated checkout_purpose.",
+                },
+            )
+
+    checkout_purpose_supplied = (
+        auth_purpose is not None
+        or body_purpose_top is not None
+        or meta_purpose_present
+        or hdr_purpose_present
+    )
+    adapter_provider = getattr(adapter, "provider", None)
+    adapter_env = getattr(adapter, "env", None)
+    adapter_is_sandbox = getattr(adapter, "is_sandbox", None)
+    adapter_profile = getattr(adapter, "credential_profile", None)
+    if type(adapter_provider) is not str:
+        adapter_provider = None
+    if adapter_profile is not None and not hasattr(adapter_profile, "profile_status"):
+        adapter_profile = None
+    if adapter_profile is not None and type(getattr(adapter_profile, "profile_status", None)) is not str:
+        adapter_profile = None
+
+    if should_enforce_first_party_xendit_allowlist(
+        provider=adapter_provider,
+        adapter_env=adapter_env,
+        adapter_is_sandbox=adapter_is_sandbox,
+        credential_profile=adapter_profile,
+        checkout_purpose_supplied=checkout_purpose_supplied,
+    ):
+        resolved_auth_tenant_id = getattr(auth_ctx, "canonical_tenant_id", None)
+        ctx_tenant_id = (
+            tenant_ctx.get("tenant_id")
+            if isinstance(tenant_ctx, dict)
+            else getattr(tenant_ctx, "tenant_id", None)
+        )
+        if (
+            type(resolved_auth_tenant_id) is str
+            and type(ctx_tenant_id) is str
+            and ctx_tenant_id.strip()
+            and ctx_tenant_id.strip().lower() != resolved_auth_tenant_id.strip().lower()
+        ):
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail={
+                    "error_code": ERROR_CODE_NOT_AUTHORIZED,
+                    "reason": "TENANT_CONTEXT_MISMATCH",
+                    "message": "Resolved tenant context does not match authenticated canonical_tenant_id.",
+                },
+            )
+        meta_tenant_claim = raw_meta.get("canonical_tenant_id")
+        if (
+            "canonical_tenant_id" in raw_meta
+            and type(resolved_auth_tenant_id) is str
+            and (type(meta_tenant_claim) is not str or meta_tenant_claim.strip().lower() != resolved_auth_tenant_id.strip().lower())
+        ):
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail={
+                    "error_code": "CLIENT_ACCOUNT_OVERRIDE_FORBIDDEN",
+                    "message": "Client-supplied metadata.canonical_tenant_id conflicts with authoritative tenant.",
+                },
+            )
+        effective_channel = inbound_channel or (
+            getattr(adapter, "channel", "DYNAMIC_QRIS")
+            if type(getattr(adapter, "channel", None)) is str
+            else "DYNAMIC_QRIS"
+        )
+        try:
+            validate_first_party_xendit_dynamic_qris_request(
+                checkout_purpose=resolved_checkout_purpose,
+                resolved_canonical_tenant_id=resolved_auth_tenant_id,
+                credential_profile=adapter_profile,
+                provider=(adapter_provider or "XENDIT"),
+                channel=effective_channel,
+            )
+        except XenditFirstPartyAllowlistError as allow_err:
+            raise HTTPException(
+                status_code=allow_err.http_status,
+                detail={
+                    "error_code": allow_err.error_code,
+                    "reason": allow_err.reason,
+                    "message": allow_err.message,
+                },
+            )
 
     # 6. Terminal 2 Cross-Account Integration (PaymentIntentLifecycleService) (DEF-03 / DP-02)
     try:
