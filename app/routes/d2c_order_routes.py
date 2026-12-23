@@ -38,6 +38,11 @@ class CheckoutRequest(BaseModel):
     is_digital: bool = True
     delivery_asset_url: Optional[str] = None
     correlation_id: Optional[str] = Field(None, description="Trace or correlation identifier")
+    checkout_purpose: Optional[str] = Field(
+        None,
+        description="First-party Xendit Dynamic QRIS checkout purpose (HMAC-bound via raw_body).",
+    )
+    metadata: Optional[Dict[str, Any]] = None
 
 
 # Payload ringkas untuk modal keranjang etalase cepat
@@ -48,6 +53,192 @@ class QuickQrisRequest(BaseModel):
     customer_phone: str
     total_amount: int
     correlation_id: Optional[str] = None
+    checkout_purpose: Optional[str] = Field(
+        None,
+        description="First-party Xendit Dynamic QRIS checkout purpose (HMAC-bound via raw_body).",
+    )
+    metadata: Optional[Dict[str, Any]] = None
+
+
+_CLIENT_OVERRIDE_KEYS = (
+    "credential_profile_id",
+    "expected_provider_account_id",
+    "provider_account_id",
+)
+
+
+def _reject_client_account_overrides(raw_meta: Dict[str, Any]) -> None:
+    for override_key in _CLIENT_OVERRIDE_KEYS:
+        if override_key in raw_meta:
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail={
+                    "error_code": "CLIENT_ACCOUNT_OVERRIDE_FORBIDDEN",
+                    "message": f"Client-supplied '{override_key}' is strictly prohibited.",
+                },
+            )
+
+
+async def _enforce_d2c_xendit_first_party_perimeter(
+    *,
+    request: Optional[Request],
+    tenant_ctx: Any,
+    target_tenant: str,
+    order_id: str,
+    derived_amount: int,
+    sku_id: str,
+    body_purpose_top: Optional[str],
+    raw_meta: Dict[str, Any],
+    adapter: Any = None,
+) -> Optional[str]:
+    """Fail-closed perimeter for mounted D2C endpoints targeting Xendit Dynamic QRIS.
+
+    Non-Xendit providers return None immediately without altering their flow.
+    """
+    from app.core.security.payment_auth_guard import (
+        HDR_KEY_ID,
+        HDR_NONCE,
+        HDR_SIGNATURE,
+        HDR_TIMESTAMP,
+        PaymentAuthorizationError,
+        verify_stage2_payment_initiation_request,
+    )
+    from app.core.security.xendit_first_party_allowlist import (
+        ERROR_CODE_NOT_AUTHORIZED,
+        XenditFirstPartyAllowlistError,
+        build_payment_auth_error_detail,
+        resolve_and_verify_checkout_purpose,
+        validate_first_party_xendit_dynamic_qris_request,
+    )
+
+    if request is None:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail={
+                "error_code": ERROR_CODE_NOT_AUTHORIZED,
+                "reason": "MISSING_AUTHENTICATED_REQUEST_CONTEXT",
+                "message": "Authenticated internal HMAC request context is required for Xendit Dynamic QRIS.",
+            },
+        )
+
+    req_headers = dict(request.headers)
+    norm_headers = {str(k).strip().lower(): str(v).strip() for k, v in req_headers.items()}
+    has_hmac_headers = any(
+        norm_headers.get(h)
+        for h in (HDR_KEY_ID, HDR_TIMESTAMP, HDR_NONCE, HDR_SIGNATURE)
+    )
+    if not has_hmac_headers:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail={
+                "error_code": ERROR_CODE_NOT_AUTHORIZED,
+                "reason": "MISSING_INTERNAL_HMAC_CONTRACT",
+                "message": "Verified internal HMAC contract is required for Xendit Dynamic QRIS.",
+            },
+        )
+
+    raw_body = await request.body()
+    try:
+        auth_ctx = verify_stage2_payment_initiation_request(
+            headers=req_headers,
+            http_method=request.method,
+            canonical_path=request.url.path,
+            order_id=order_id,
+            tenant_id_or_slug=target_tenant,
+            derived_amount=derived_amount,
+            sku_id=sku_id,
+            raw_body=raw_body,
+            db_connection_factory=get_db_connection,
+        )
+    except PaymentAuthorizationError as auth_err:
+        status_code, detail = build_payment_auth_error_detail(auth_err)
+        raise HTTPException(status_code=status_code, detail=detail)
+
+    if auth_ctx is None:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail={
+                "error_code": ERROR_CODE_NOT_AUTHORIZED,
+                "reason": "MISSING_INTERNAL_HMAC_CONTRACT",
+                "message": "Verified internal HMAC context is required for Xendit Dynamic QRIS.",
+            },
+        )
+
+    resolved_auth_tenant_id = getattr(auth_ctx, "canonical_tenant_id", None)
+    ctx_tenant_id = (
+        tenant_ctx.get("tenant_id")
+        if isinstance(tenant_ctx, dict)
+        else getattr(tenant_ctx, "tenant_id", None)
+    )
+    if (
+        type(resolved_auth_tenant_id) is str
+        and type(ctx_tenant_id) is str
+        and ctx_tenant_id.strip()
+        and ctx_tenant_id.strip().lower() != resolved_auth_tenant_id.strip().lower()
+    ):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail={
+                "error_code": ERROR_CODE_NOT_AUTHORIZED,
+                "reason": "TENANT_CONTEXT_MISMATCH",
+                "message": "Resolved tenant context does not match authenticated canonical_tenant_id.",
+            },
+        )
+
+    meta_tenant_claim = raw_meta.get("canonical_tenant_id")
+    if (
+        "canonical_tenant_id" in raw_meta
+        and type(resolved_auth_tenant_id) is str
+        and (
+            type(meta_tenant_claim) is not str
+            or meta_tenant_claim.strip().lower() != resolved_auth_tenant_id.strip().lower()
+        )
+    ):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail={
+                "error_code": "CLIENT_ACCOUNT_OVERRIDE_FORBIDDEN",
+                "message": "Client-supplied metadata.canonical_tenant_id conflicts with authoritative tenant.",
+            },
+        )
+
+    try:
+        resolved_checkout_purpose, _ = resolve_and_verify_checkout_purpose(
+            body_purpose_top=body_purpose_top,
+            raw_meta=raw_meta,
+            auth_ctx=auth_ctx,
+            req_headers=req_headers,
+        )
+    except XenditFirstPartyAllowlistError as allow_err:
+        status_code, detail = build_payment_auth_error_detail(allow_err)
+        raise HTTPException(status_code=status_code, detail=detail)
+
+    adapter_provider = getattr(adapter, "provider", None) if adapter is not None else None
+    if type(adapter_provider) is not str:
+        adapter_provider = None
+    adapter_profile = getattr(adapter, "credential_profile", None) if adapter is not None else None
+    if adapter_profile is not None and (
+        not hasattr(adapter_profile, "profile_status")
+        or type(getattr(adapter_profile, "profile_status", None)) is not str
+    ):
+        adapter_profile = None
+
+    raw_channel = getattr(adapter, "channel", "DYNAMIC_QRIS") if adapter is not None else "DYNAMIC_QRIS"
+    effective_channel = raw_channel if type(raw_channel) is str and raw_channel.strip() else "DYNAMIC_QRIS"
+
+    try:
+        validate_first_party_xendit_dynamic_qris_request(
+            checkout_purpose=resolved_checkout_purpose,
+            resolved_canonical_tenant_id=resolved_auth_tenant_id,
+            credential_profile=adapter_profile,
+            provider=(adapter_provider or "XENDIT"),
+            channel=effective_channel,
+        )
+    except XenditFirstPartyAllowlistError as allow_err:
+        status_code, detail = build_payment_auth_error_detail(allow_err)
+        raise HTTPException(status_code=status_code, detail=detail)
+
+    return resolved_checkout_purpose
 
 
 @d2c_router.post("/api/v1/orders/qris-checkout", summary="Quick QRIS Creation from Storefront Cart")
@@ -56,18 +247,24 @@ class QuickQrisRequest(BaseModel):
 @d2c_router.post("/api/v1/order/qris-checkout", summary="Order QRIS Creation Alias 2")
 async def quick_qris_checkout_endpoint(
     payload: QuickQrisRequest,
+    request: Request = None,
     x_correlation_id: Optional[str] = Header(None, alias="x-correlation-id"),
     x_request_id: Optional[str] = Header(None, alias="x-request-id"),
 ):
     """
     Endpoint yang dipanggil saat buyer memilih Dynamic QRIS di storefront.
-    Xendit is dispatched only through PaymentAdapterFactory's tenant-bound credential profile.
+    Xendit is dispatched only through PaymentAdapterFactory's tenant-bound credential profile
+    and the fail-closed first-party Xendit Dynamic QRIS allowlist gate.
     Direct Tenant Rail and unsupported providers fail closed.
     """
+    from app.services.payment.base import PaymentAuthorizationError, PaymentConfigurationError
+    from app.core.security.xendit_first_party_allowlist import build_payment_auth_error_detail
     try:
+        raw_meta = payload.metadata if isinstance(payload.metadata, dict) else {}
+        _reject_client_account_overrides(raw_meta)
+
         resolved_corr_id = payload.correlation_id or x_correlation_id or x_request_id
         from app.services.tenant_context_resolver import tenant_context_resolver
-        from app.services.payment.base import PaymentConfigurationError
         from app.services.payment.factory import PaymentAdapterFactory
         from app.services.payment.manual_adapter import ManualTransferAdapter
         from uuid import uuid4
@@ -81,6 +278,12 @@ async def quick_qris_checkout_endpoint(
 
         try:
             adapter = PaymentAdapterFactory.resolve(tenant_ctx)
+        except PaymentAuthorizationError as auth_err:
+            status_code, detail = build_payment_auth_error_detail(auth_err)
+            raise HTTPException(
+                status_code=status_code,
+                detail=detail,
+            )
         except PaymentConfigurationError as cfg_err:
             raise HTTPException(
                 status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
@@ -93,13 +296,36 @@ async def quick_qris_checkout_endpoint(
                 detail="DIRECT_TENANT_RAIL_DISABLED: Manual transfer and static QRIS checkout are disabled.",
             )
 
+        generated_order_id = (
+            str(
+                (request.headers.get("x-order-id") if request is not None else None)
+                or raw_meta.get("order_id")
+                or ""
+            ).strip()
+            or f"INV-{payload.merchant_slug.upper()[:6]}-{uuid4().hex[:8].upper()}"
+        )
+        adapter_provider = getattr(adapter, "provider", None)
+        is_non_xendit = type(adapter_provider) is str and adapter_provider.strip().upper() != "XENDIT"
+        if not is_non_xendit:
+            await _enforce_d2c_xendit_first_party_perimeter(
+                request=request,
+                tenant_ctx=tenant_ctx,
+                target_tenant=payload.merchant_slug,
+                order_id=generated_order_id,
+                derived_amount=payload.total_amount,
+                sku_id=str(raw_meta.get("sku") or raw_meta.get("sku_id") or payload.product_name or "PROD_DEFAULT"),
+                body_purpose_top=payload.checkout_purpose,
+                raw_meta=raw_meta,
+                adapter=adapter,
+            )
+
         if not callable(getattr(adapter, "create_dynamic_qris", None)):
             raise HTTPException(
                 status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
                 detail="UNSUPPORTED_PAYMENT_ADAPTER: Storefront QRIS requires the Xendit Dynamic QRIS adapter.",
             )
         qris_data = await adapter.create_dynamic_qris(
-            external_id=f"INV-{payload.merchant_slug.upper()[:6]}-{uuid4().hex[:8].upper()}",
+            external_id=generated_order_id,
             amount=payload.total_amount,
             tenant_id=payload.merchant_slug,
             customer_phone=payload.customer_phone,
@@ -125,6 +351,9 @@ async def quick_qris_checkout_endpoint(
             "expires_at": qris_data.get("expires_at"),
             "correlation_id": resolved_corr_id,
         }
+    except PaymentAuthorizationError as auth_err:
+        status_code, detail = build_payment_auth_error_detail(auth_err)
+        raise HTTPException(status_code=status_code, detail=detail)
     except HTTPException:
         raise
     except Exception as e:
@@ -137,12 +366,77 @@ async def quick_qris_checkout_endpoint(
 @d2c_router.post("/api/v1/checkout", summary="Direct Checkout Alias")
 async def submit_checkout_endpoint(
     payload: CheckoutRequest,
+    request: Request = None,
     x_correlation_id: Optional[str] = Header(None, alias="x-correlation-id"),
     x_request_id: Optional[str] = Header(None, alias="x-request-id"),
 ):
-    from app.services.payment.base import PaymentConfigurationError
+    from app.services.payment.base import PaymentAuthorizationError, PaymentConfigurationError
+    from app.core.security.xendit_first_party_allowlist import build_payment_auth_error_detail
     try:
+        raw_meta = payload.metadata if isinstance(payload.metadata, dict) else {}
+        _reject_client_account_overrides(raw_meta)
+
         resolved_corr_id = payload.correlation_id or x_correlation_id or x_request_id
+        from app.services.tenant_context_resolver import tenant_context_resolver
+        from app.services.payment.factory import PaymentAdapterFactory
+        import os
+
+        tenant_ctx = await tenant_context_resolver.resolve_context(payload.merchant_slug)
+        if not tenant_ctx:
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                detail="MERCHANT_QRIS_NOT_CONFIGURED",
+            )
+
+        tenant_meta = getattr(tenant_ctx, "metadata", None)
+        tenant_meta = tenant_meta if isinstance(tenant_meta, dict) else {}
+        pay_cfg = tenant_meta.get("payment_config") if isinstance(tenant_meta.get("payment_config"), dict) else {}
+        configured_provider = str(
+            pay_cfg.get("active_provider")
+            or tenant_meta.get("active_provider")
+            or pay_cfg.get("provider")
+            or pay_cfg.get("gateway")
+            or os.getenv("PAYMENT_GATEWAY_PROVIDER")
+            or ""
+        ).strip().upper()
+        is_non_xendit = configured_provider in ("MIDTRANS", "DUITKU")
+
+        verified_purpose: Optional[str] = None
+        if not is_non_xendit:
+            try:
+                adapter = PaymentAdapterFactory.resolve(tenant_ctx)
+            except PaymentAuthorizationError as auth_err:
+                status_code, detail = build_payment_auth_error_detail(auth_err)
+                raise HTTPException(status_code=status_code, detail=detail)
+            except PaymentConfigurationError as cfg_err:
+                raise HTTPException(
+                    status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                    detail=str(cfg_err),
+                )
+
+            order_ref = str(
+                (request.headers.get("x-order-id") if request is not None else None)
+                or raw_meta.get("order_id")
+                or payload.correlation_id
+                or ""
+            ).strip()
+            first_sku = (
+                str(payload.items[0].product_id)
+                if payload.items
+                else str(raw_meta.get("sku") or raw_meta.get("sku_id") or "PROD_DEFAULT")
+            )
+            verified_purpose = await _enforce_d2c_xendit_first_party_perimeter(
+                request=request,
+                tenant_ctx=tenant_ctx,
+                target_tenant=payload.merchant_slug,
+                order_id=order_ref,
+                derived_amount=payload.total_amount,
+                sku_id=first_sku,
+                body_purpose_top=payload.checkout_purpose,
+                raw_meta=raw_meta,
+                adapter=adapter,
+            )
+
         result = await create_d2c_order_and_dispatch_qris(
             merchant_slug=payload.merchant_slug,
             customer_name=payload.customer_name,
@@ -152,8 +446,12 @@ async def submit_checkout_endpoint(
             is_digital=payload.is_digital,
             delivery_asset_url=payload.delivery_asset_url,
             correlation_id=resolved_corr_id,
+            checkout_purpose=verified_purpose,
         )
         return result
+    except PaymentAuthorizationError as auth_err:
+        status_code, detail = build_payment_auth_error_detail(auth_err)
+        raise HTTPException(status_code=status_code, detail=detail)
     except PaymentConfigurationError as cfg_err:
         raise HTTPException(
             status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,

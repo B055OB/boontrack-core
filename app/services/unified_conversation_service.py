@@ -865,6 +865,36 @@ class UnifiedConversationEngine:
 
             # 2. XENDIT QRIS FLOW: In-Chat QRIS Image via Xendit API (Rp 149.000 Pas / Exact Amount)
             if p_provider == "xendit" or clean_slug == "onlineboost":
+                from app.core.security.xendit_first_party_allowlist import (
+                    ERROR_CODE_NOT_AUTHORIZED,
+                    XenditFirstPartyAllowlistError,
+                    enforce_direct_xendit_qris_allowlist,
+                )
+                try:
+                    enforce_direct_xendit_qris_allowlist(
+                        checkout_purpose=None,
+                        resolved_canonical_tenant_id=(tenant_obj.get("id") or tenant_meta.get("tenant_id")),
+                        credential_profile=None,
+                        caller="unified_conversation_service",
+                    )
+                except XenditFirstPartyAllowlistError as allow_err:
+                    fail_msg = "Mohon maaf Kak, gerbang pembayaran QRIS otomatis saat ini belum diotorisasi."
+                    return {
+                        "success": False,
+                        "error_code": ERROR_CODE_NOT_AUTHORIZED,
+                        "reason": allow_err.reason,
+                        "reply": fail_msg,
+                        "reply_text": fail_msg,
+                        "media_url": None,
+                        "qr_code_url": None,
+                        "tenant_slug": clean_slug,
+                        "business_category": business_category,
+                        "quick_actions": welcome_buttons,
+                        "action": ERROR_CODE_NOT_AUTHORIZED,
+                        "type": "TEXT",
+                        "unassigned_triggered": False,
+                    }
+
                 import uuid
                 from app.services.xendit_service import xendit_service
 

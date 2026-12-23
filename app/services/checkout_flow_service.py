@@ -81,6 +81,7 @@ async def create_d2c_order_and_dispatch_qris(
     provider_override: Optional[str] = None,
     credential_mapper: Optional[Any] = None,
     order_id: Optional[str] = None,
+    checkout_purpose: Optional[str] = None,
 ) -> Dict[str, Any]:
     """
     1. Membuat record pesanan di Supabase & PostgreSQL dengan trace/correlation_id.
@@ -260,6 +261,14 @@ async def create_d2c_order_and_dispatch_qris(
                 provider_override=provider_override,
                 credential_mapper=mapper,
             )
+        except PaymentAuthorizationError as auth_err:
+            from app.core.security.xendit_first_party_allowlist import build_payment_auth_error_detail
+
+            status_code, detail = build_payment_auth_error_detail(auth_err)
+            raise HTTPException(
+                status_code=status_code,
+                detail=detail,
+            )
         except PaymentConfigurationError as cfg_err:
             raise HTTPException(
                 status_code=422,
@@ -375,11 +384,43 @@ async def create_d2c_order_and_dispatch_qris(
             expires_at = (datetime.now(timezone.utc) + timedelta(minutes=15)).isoformat()
         else:
             # All Shop Xendit checkouts use the same instance-bound Native PG adapter.
-            xendit_adapter = PaymentAdapterFactory.resolve(
-                tenant_ctx,
-                provider_override="XENDIT",
-                credential_mapper=mapper,
+            try:
+                xendit_adapter = PaymentAdapterFactory.resolve(
+                    tenant_ctx,
+                    provider_override="XENDIT",
+                    credential_mapper=mapper,
+                )
+            except PaymentAuthorizationError as auth_err:
+                from app.core.security.xendit_first_party_allowlist import build_payment_auth_error_detail
+
+                status_code, detail = build_payment_auth_error_detail(auth_err)
+                raise HTTPException(
+                    status_code=status_code,
+                    detail=detail,
+                )
+            from app.core.security.xendit_first_party_allowlist import (
+                ENV_DEPLOYMENT_ENV,
+                ENV_XENDIT_FIRST_PARTY_ALLOWLIST_JSON,
+                XenditFirstPartyAllowlistError,
+                build_payment_auth_error_detail,
+                validate_first_party_xendit_dynamic_qris_request,
             )
+            if (
+                checkout_purpose is not None
+                or ENV_XENDIT_FIRST_PARTY_ALLOWLIST_JSON in os.environ
+                or ENV_DEPLOYMENT_ENV in os.environ
+            ):
+                try:
+                    validate_first_party_xendit_dynamic_qris_request(
+                        checkout_purpose=checkout_purpose,
+                        resolved_canonical_tenant_id=canonical_tenant_uuid,
+                        credential_profile=checkout_profile or getattr(xendit_adapter, "credential_profile", None),
+                        provider="XENDIT",
+                        channel="DYNAMIC_QRIS",
+                    )
+                except XenditFirstPartyAllowlistError as allow_err:
+                    status_code, detail = build_payment_auth_error_detail(allow_err)
+                    raise HTTPException(status_code=status_code, detail=detail)
             if not callable(getattr(xendit_adapter, "create_dynamic_qris", None)):
                 raise HTTPException(
                     status_code=422,

@@ -180,6 +180,30 @@ async def handle_official_support_vip_upsell(
 
     # Branch A: Konfirmasi Bayar & Penerbitan Dynamic QRIS BCA Langsung di Chat
     if is_qris_confirmation:
+        from app.core.security.xendit_first_party_allowlist import (
+            ERROR_CODE_NOT_AUTHORIZED,
+            XenditFirstPartyAllowlistError,
+            enforce_direct_xendit_qris_allowlist,
+        )
+        try:
+            enforce_direct_xendit_qris_allowlist(
+                checkout_purpose=None,
+                resolved_canonical_tenant_id=(tenant.get("id") if isinstance(tenant, dict) else None),
+                credential_profile=None,
+                caller="official_support_router.handle_terima_beres",
+            )
+        except XenditFirstPartyAllowlistError as allow_err:
+            return {
+                "status": "not_authorized",
+                "error_code": ERROR_CODE_NOT_AUTHORIZED,
+                "reason": allow_err.reason,
+                "is_vip": is_vip,
+                "tenant_slug": tenant_slug,
+                "reply_text": "Mohon maaf Kak, gerbang pembayaran QRIS otomatis saat ini belum diotorisasi.",
+                "media_url": None,
+                "action": ERROR_CODE_NOT_AUTHORIZED,
+            }
+
         external_id = f"SETUP-{tenant_slug}-{int(datetime.now(timezone.utc).timestamp())}"
         qris_data: Dict[str, Any] = {}
         try:
