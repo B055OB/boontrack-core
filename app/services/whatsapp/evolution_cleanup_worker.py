@@ -30,6 +30,112 @@ logger = logging.getLogger("EVOLUTION_CLEANUP_WORKER")
 
 _cleanup_worker_task: Optional[asyncio.Task] = None
 
+_SCHEMA_MISSING_COOLDOWN_SECONDS = 3600
+_LIFECYCLE_COLUMNS = (
+    "qr_expires_at",
+    "connected_at",
+    "cleanup_lease_until",
+    "cleanup_lease_owner",
+)
+_schema_missing_warned: bool = False
+_schema_missing_backoff_until: Optional[datetime] = None
+_rpc_missing_warned: bool = False
+_rpc_missing_backoff_until: Optional[datetime] = None
+
+
+def reset_cleanup_worker_schema_cache() -> None:
+    """Resets module-level schema/RPC degradation flags (intended for tests)."""
+    global _schema_missing_warned, _schema_missing_backoff_until
+    global _rpc_missing_warned, _rpc_missing_backoff_until
+    _schema_missing_warned = False
+    _schema_missing_backoff_until = None
+    _rpc_missing_warned = False
+    _rpc_missing_backoff_until = None
+
+
+def _extract_error_text_and_code(exc: Exception) -> tuple[str, str]:
+    code = str(getattr(exc, "code", "") or getattr(exc, "pgcode", "") or "").strip().lower()
+    parts = [
+        str(exc),
+        str(getattr(exc, "message", "") or ""),
+        str(getattr(exc, "details", "") or ""),
+        str(getattr(exc, "hint", "") or ""),
+    ]
+    return " ".join(parts).lower(), code
+
+
+def _is_missing_rpc_error(exc: Exception) -> bool:
+    text, code = _extract_error_text_and_code(exc)
+    status_code = getattr(exc, "status_code", None)
+    if status_code is None:
+        resp = getattr(exc, "response", None)
+        status_code = getattr(resp, "status_code", None)
+    if code in ("pgrst202", "42883"):
+        return True
+    if status_code == 404 and (
+        "fn_claim_expired_pending_qr_connections" in text
+        or "fn_finalize_expired_pending_qr_cleanup" in text
+        or "/rpc/" in text
+    ):
+        return True
+    return (
+        "pgrst202" in text
+        or "42883" in text
+        or "could not find the function" in text
+        or (
+            "fn_claim_expired_pending_qr_connections" in text
+            and ("404" in text or "not found" in text)
+        )
+        or (
+            "fn_finalize_expired_pending_qr_cleanup" in text
+            and ("404" in text or "not found" in text)
+        )
+    )
+
+
+def _is_missing_lifecycle_column_error(exc: Exception) -> bool:
+    text, code = _extract_error_text_and_code(exc)
+    has_lifecycle_col = any(col in text for col in _LIFECYCLE_COLUMNS)
+    if code in ("42703", "pgrst204") and (has_lifecycle_col or "whatsapp_connections" in text):
+        return True
+    return (
+        ("42703" in text or "pgrst204" in text or "does not exist" in text or "could not find the" in text)
+        and has_lifecycle_col
+    )
+
+
+def _degraded_schema_missing_result(
+    err: Exception,
+    *,
+    is_background_default: bool,
+    now: datetime,
+) -> Dict[str, Any]:
+    global _schema_missing_warned, _schema_missing_backoff_until
+    if is_background_default:
+        _schema_missing_backoff_until = now + timedelta(seconds=_SCHEMA_MISSING_COOLDOWN_SECONDS)
+        if not _schema_missing_warned:
+            _schema_missing_warned = True
+            logger.warning(
+                "[EVO CLEANUP] Degraded cleanly: whatsapp_connections lifecycle columns "
+                "not yet present in database schema (skipping cleanup retries for %ss, 0 rows deleted): %s",
+                _SCHEMA_MISSING_COOLDOWN_SECONDS,
+                err,
+            )
+    else:
+        logger.warning(
+            "[EVO CLEANUP] Degraded cleanly: whatsapp_connections lifecycle columns "
+            "not yet present in database schema (0 rows deleted): %s",
+            err,
+        )
+    return {
+        "claimed": 0,
+        "cleaned": 0,
+        "aborted_cas": 0,
+        "errors": 0,
+        "mode": "DEGRADED_SCHEMA_MISSING",
+        "skipped_reason": "WHATSAPP_CONNECTIONS_LIFECYCLE_COLUMNS_MISSING",
+    }
+
 
 def _parse_iso_dt(value: Any) -> Optional[datetime]:
     if not value:
@@ -55,10 +161,23 @@ async def run_pending_qr_cleanup_cycle(
     post_cas_barrier: Any = None,
 ) -> Dict[str, Any]:
     """Executes one idempotent lease-locked Compare-and-Set cleanup cycle for expired PENDING_QR rows."""
+    global _schema_missing_warned, _schema_missing_backoff_until
+    global _rpc_missing_warned, _rpc_missing_backoff_until
     now = now_dt or datetime.now(timezone.utc)
     owner = lease_owner or f"worker:{socket.gethostname()}:{uuid.uuid4().hex[:8]}"
     lease_until = (now + timedelta(seconds=max(15, min(lease_seconds, 900)))).isoformat()
     now_iso = now.isoformat()
+
+    is_background_default = supabase_client is None
+    if is_background_default and _schema_missing_backoff_until is not None and now < _schema_missing_backoff_until:
+        return {
+            "claimed": 0,
+            "cleaned": 0,
+            "aborted_cas": 0,
+            "errors": 0,
+            "mode": "DEGRADED_SCHEMA_MISSING",
+            "skipped_reason": "WHATSAPP_CONNECTIONS_LIFECYCLE_COLUMNS_MISSING",
+        }
 
     sb = supabase_client
     if sb is None:
@@ -97,20 +216,37 @@ async def run_pending_qr_cleanup_cycle(
     # Phase 1: Candidate discovery & Lease Claim (ONLY expired PENDING_QR with connected_at IS NULL)
     claimed_rows: List[Dict[str, Any]] = []
     used_rpc = False
-    try:
-        rpc_res = sb.rpc(
-            "fn_claim_expired_pending_qr_connections",
-            {
-                "p_lease_owner": owner,
-                "p_lease_seconds": lease_seconds,
-                "p_batch_size": batch_size,
-            },
-        ).execute()
-        if rpc_res is not None and isinstance(getattr(rpc_res, "data", None), list):
-            claimed_rows = list(rpc_res.data)
-            used_rpc = True
-    except Exception:
-        used_rpc = False
+    skip_rpc = is_background_default and _rpc_missing_backoff_until is not None and now < _rpc_missing_backoff_until
+    if not skip_rpc:
+        try:
+            rpc_res = sb.rpc(
+                "fn_claim_expired_pending_qr_connections",
+                {
+                    "p_lease_owner": owner,
+                    "p_lease_seconds": lease_seconds,
+                    "p_batch_size": batch_size,
+                },
+            ).execute()
+            if rpc_res is not None and isinstance(getattr(rpc_res, "data", None), list):
+                claimed_rows = list(rpc_res.data)
+                used_rpc = True
+                if is_background_default:
+                    _rpc_missing_warned = False
+                    _rpc_missing_backoff_until = None
+                    _schema_missing_warned = False
+                    _schema_missing_backoff_until = None
+        except Exception as rpc_err:
+            used_rpc = False
+            if is_background_default and _is_missing_rpc_error(rpc_err):
+                _rpc_missing_backoff_until = now + timedelta(seconds=_SCHEMA_MISSING_COOLDOWN_SECONDS)
+                if not _rpc_missing_warned:
+                    _rpc_missing_warned = True
+                    logger.warning(
+                        "[EVO CLEANUP] RPC fn_claim_expired_pending_qr_connections missing; "
+                        "backing off RPC probe for %ss and checking table fallback: %s",
+                        _SCHEMA_MISSING_COOLDOWN_SECONDS,
+                        rpc_err,
+                    )
 
     if not used_rpc:
         try:
@@ -129,7 +265,16 @@ async def run_pending_qr_cleanup_cycle(
                 .execute()
             )
             candidates = list(getattr(cand_res, "data", None) or [])
+            if is_background_default:
+                _schema_missing_warned = False
+                _schema_missing_backoff_until = None
         except Exception as query_err:
+            if _is_missing_lifecycle_column_error(query_err):
+                return _degraded_schema_missing_result(
+                    query_err,
+                    is_background_default=is_background_default,
+                    now=now,
+                )
             logger.error(f"[EVO CLEANUP] Failed querying expired PENDING_QR candidates: {query_err}")
             return {"claimed": 0, "cleaned": 0, "aborted_cas": 0, "errors": 1}
 
@@ -162,6 +307,12 @@ async def run_pending_qr_cleanup_cycle(
                 if claimed_data:
                     claimed_rows.extend(claimed_data)
             except Exception as claim_err:
+                if _is_missing_lifecycle_column_error(claim_err):
+                    return _degraded_schema_missing_result(
+                        claim_err,
+                        is_background_default=is_background_default,
+                        now=now,
+                    )
                 logger.warning(f"[EVO CLEANUP] Lease claim skipped for row {row_id}: {claim_err}")
 
     cleaned = 0
@@ -205,6 +356,12 @@ async def run_pending_qr_cleanup_cycle(
                     aborted_cas += 1
                     continue
         except Exception as recheck_err:
+            if _is_missing_lifecycle_column_error(recheck_err):
+                return _degraded_schema_missing_result(
+                    recheck_err,
+                    is_background_default=is_background_default,
+                    now=now,
+                )
             logger.warning(f"[EVO CLEANUP] Fresh re-check failed for '{instance_name}': {recheck_err}")
             errors += 1
             continue
@@ -283,6 +440,12 @@ async def run_pending_qr_cleanup_cycle(
                 fence_data = list(getattr(fence_res, "data", None) or [])
                 fenced = len(fence_data) == 1
             except Exception as fence_err:
+                if _is_missing_lifecycle_column_error(fence_err):
+                    return _degraded_schema_missing_result(
+                        fence_err,
+                        is_background_default=is_background_default,
+                        now=now,
+                    )
                 logger.warning(f"[EVO CLEANUP B04] Pre-delete CAS fence failed for '{instance_name}': {fence_err}")
                 fenced = False
 

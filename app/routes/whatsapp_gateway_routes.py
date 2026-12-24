@@ -1771,6 +1771,7 @@ async def handle_store_activation_request(
        - status = 'active'
        - is_active = True
        - metadata.wa_verification_status = 'verified'
+       - metadata.wa_verified = True
        - metadata.is_verified = True
        - metadata.phone = sender_phone
        - metadata.whatsapp_number = sender_phone
@@ -1822,6 +1823,7 @@ async def handle_store_activation_request(
         tenant_slug = matched_tenant.get("slug")
         meta = matched_tenant.get("metadata") or {}
         meta["wa_verification_status"] = "verified"
+        meta["wa_verified"] = True
         meta["is_verified"] = True
         meta["phone"] = clean_phone
         meta["whatsapp_number"] = clean_phone
