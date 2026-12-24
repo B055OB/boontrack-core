@@ -11,11 +11,12 @@ Endpoints:
 import json
 import asyncio
 import logging
-from typing import Optional
+from typing import Any, Dict, Optional
 from aiohttp import web
-from fastapi import APIRouter, HTTPException, status, Body, BackgroundTasks, Request
+from fastapi import APIRouter, HTTPException, status, Body, BackgroundTasks, Depends, Request
 from pydantic import BaseModel, Field
 
+from app.core.jwt_secret import verify_jwt_token_strict
 from app.schemas.tenant_prospect_schema import (
     TenantOnboardIntakeRequest,
     TenantOnboardIntakeResponse,
@@ -37,6 +38,93 @@ tenant_intake_router = APIRouter(tags=["Tenant Onboarding Intake & Superadmin Le
 
 class UpdateLeadStatusRequest(BaseModel):
     status: str = Field(..., min_length=2, max_length=50, description="Status baru prospect")
+
+
+def _extract_bearer_token(request: Any) -> Optional[str]:
+    """Extract raw Bearer token strictly from the Authorization header."""
+    headers = getattr(request, "headers", {}) or {}
+    auth_header = headers.get("Authorization") or headers.get("authorization")
+    if not auth_header or not isinstance(auth_header, str):
+        return None
+    clean = auth_header.strip()
+    if not clean.lower().startswith("bearer "):
+        return None
+    token = clean[7:].strip()
+    return token or None
+
+
+def require_superadmin(request: Request) -> Dict[str, Any]:
+    """Server-authoritative SUPERADMIN JWT guard (strict realm separation; never trusts user_metadata)."""
+    token = _extract_bearer_token(request)
+    if not token:
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail={
+                "error": "AUTHENTICATION_REQUIRED",
+                "message": "Token Bearer SUPERADMIN diperlukan.",
+            },
+            headers={"WWW-Authenticate": "Bearer"},
+        )
+
+    verified_claims: Optional[Dict[str, Any]] = None
+    resolved_realm: Optional[str] = None
+
+    try:
+        verified_claims = verify_jwt_token_strict(token, realm="core")
+        resolved_realm = "core"
+    except Exception:
+        verified_claims = None
+
+    if verified_claims is None:
+        try:
+            verified_claims = verify_jwt_token_strict(token, realm="supabase")
+            resolved_realm = "supabase"
+        except Exception:
+            verified_claims = None
+
+    if verified_claims is None or resolved_realm is None:
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail={
+                "error": "INVALID_OR_EXPIRED_TOKEN",
+                "message": "Token autentikasi tidak valid atau telah kedaluwarsa.",
+            },
+            headers={"WWW-Authenticate": "Bearer"},
+        )
+
+    subject = verified_claims.get("sub") or verified_claims.get("user_id")
+    if not subject or not str(subject).strip():
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail={
+                "error": "MISSING_TOKEN_SUBJECT",
+                "message": "Klaim identitas subjek tidak ditemukan pada token.",
+            },
+            headers={"WWW-Authenticate": "Bearer"},
+        )
+
+    # Server-set role only: Core top-level claim OR Supabase app_metadata.role (never user_metadata.role).
+    if resolved_realm == "core":
+        role = str(verified_claims.get("role") or "").strip().upper()
+    else:
+        app_meta = verified_claims.get("app_metadata")
+        role = str((app_meta if isinstance(app_meta, dict) else {}).get("role") or "").strip().upper()
+
+    if role != "SUPERADMIN":
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail={
+                "error": "FORBIDDEN_SUPERADMIN_REQUIRED",
+                "message": "Akses ditolak: endpoint ini hanya untuk SUPERADMIN.",
+            },
+        )
+
+    return {
+        "subject": str(subject).strip(),
+        "role": role,
+        "realm": resolved_realm,
+        "claims": verified_claims,
+    }
 
 
 @tenant_intake_router.post(
@@ -101,6 +189,7 @@ async def submit_tenant_onboard_endpoint(
     response_model=SuperadminLeadsResponse,
     status_code=status.HTTP_200_OK,
     summary="Get All Onboarding Leads for Superadmin",
+    dependencies=[Depends(require_superadmin)],
 )
 async def get_superadmin_leads_endpoint(
     limit: int = 100,
@@ -126,6 +215,7 @@ async def get_superadmin_leads_endpoint(
 @tenant_intake_router.patch(
     "/api/v1/superadmin/leads/{lead_id}/status",
     summary="Update Lead Status by Superadmin",
+    dependencies=[Depends(require_superadmin)],
 )
 async def update_lead_status_endpoint(
     lead_id: str,
@@ -221,6 +311,11 @@ async def aiohttp_submit_tenant_onboard(request: web.Request) -> web.Response:
 
 async def aiohttp_get_superadmin_leads(request: web.Request) -> web.Response:
     try:
+        require_superadmin(request)  # type: ignore[arg-type]
+    except HTTPException as auth_exc:
+        return _aiohttp_cors_json_response({"detail": auth_exc.detail}, status_code=auth_exc.status_code)
+
+    try:
         limit = int(request.query.get("limit", 100))
         offset = int(request.query.get("offset", 0))
         leads_raw = prospect_service.list_prospects(limit=limit, offset=offset)
@@ -238,6 +333,11 @@ async def aiohttp_get_superadmin_leads(request: web.Request) -> web.Response:
 
 
 async def aiohttp_update_lead_status(request: web.Request) -> web.Response:
+    try:
+        require_superadmin(request)  # type: ignore[arg-type]
+    except HTTPException as auth_exc:
+        return _aiohttp_cors_json_response({"detail": auth_exc.detail}, status_code=auth_exc.status_code)
+
     try:
         lead_id = request.match_info.get("lead_id")
         data = await request.json()
