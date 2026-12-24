@@ -684,6 +684,30 @@ jobs:
         run: |
           python scripts/init_test_postgres_schema.py
 
+      - name: Apply Stage 2 Migration 038 Idempotently (2x) & Run Stage 2 Suites (PG 15)
+        run: |
+          set -euo pipefail
+          python - <<'PY'
+          import os, psycopg2
+          from pathlib import Path
+          conn = psycopg2.connect(os.environ["DATABASE_URL"], connect_timeout=5)
+          conn.autocommit = True
+          cur = conn.cursor()
+          cur.execute("SHOW server_version;")
+          ver = cur.fetchone()[0]
+          print(f"[PG15] server_version={ver}")
+          sql = Path("migrations/038_saas_billing_stage2_accounting_and_rls.sql").read_text(encoding="utf-8")
+          for attempt in (1, 2):
+              cur.execute(sql)
+              print(f"[PG15] Applied migrations/038_saas_billing_stage2_accounting_and_rls.sql (pass {attempt}/2) OK")
+          cur.close()
+          conn.close()
+          PY
+          python -m pytest \
+            tests/test_saas_billing_stage2_accounting_and_rls.py \
+            tests/test_superadmin_leads_auth.py \
+            -v -ra --tb=short 2>&1 | tee /tmp/stage2_pg15_test_results.log
+
       - name: Run Unit Tests for Security Gates, R2 Storage, HMAC Secret, Multi-Tenant RLS, Worker Isolation, Inter-Service Contract & Meta Webhook Authentication
         run: |
           set -o pipefail
@@ -998,3 +1022,194 @@ jobs:
             docs/audit/ci_catalog_rls_report.md
             /tmp/bundle_generation.log
           retention-days: 30
+
+  stage2-postgres17-audit:
+    name: Stage 2 SaaS Billing Accounting, RLS & Regression (PostgreSQL 17.6)
+    runs-on: ubuntu-latest
+
+    services:
+      postgres:
+        image: postgres:17.6
+        env:
+          POSTGRES_USER: test_user
+          POSTGRES_PASSWORD: test_password
+          POSTGRES_DB: test_boontrack
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd pg_isready
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 5
+      redis:
+        image: redis:7-alpine
+        ports:
+          - 6379:6379
+        options: >-
+          --health-cmd "redis-cli ping"
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 5
+
+    env:
+      APP_ENV: test
+      ENV: test
+      ENVIRONMENT: test
+      BOONTRACK_ENV: test
+      TEST_STRICT_DB_GUARD: "1"
+      TEST_REQUIRE_DISPOSABLE_SERVICES: "1"
+      ENABLE_LOCAL_REDIS: "true"
+      POSTGRES_HOST: 127.0.0.1
+      POSTGRES_PORT: 5432
+      POSTGRES_DB: test_boontrack
+      POSTGRES_USER: test_user
+      POSTGRES_PASSWORD: test_password
+      DATABASE_URL: postgresql://test_user:test_password@127.0.0.1:5432/test_boontrack
+      REDIS_HOST: 127.0.0.1
+      REDIS_PORT: 6379
+      REDIS_URL: redis://127.0.0.1:6379/0
+      TEST_REDIS_URL: redis://127.0.0.1:6379/15
+      XENDIT_SECRET_KEY: test_ci_xendit_secret_key_mock_12345
+      XENDIT_CALLBACK_TOKEN: test_ci_xendit_callback_token_mock_12345
+      XENDIT_API_URL: http://127.0.0.1:58083
+      XENDIT_ENV: sandbox
+      SUPABASE_URL: http://127.0.0.1:54321
+      NEXT_PUBLIC_SUPABASE_URL: http://127.0.0.1:54321
+      EXPECTED_SUPABASE_URL: http://127.0.0.1:54321
+      SUPABASE_KEY: test_ci_supabase_anon_key_mock_999
+      SUPABASE_ANON_KEY: test_ci_supabase_anon_key_mock_999
+      SUPABASE_SERVICE_ROLE_KEY: test_ci_supabase_service_role_key_mock_999
+      STAGING_DATABASE_URL: ""
+      SUPABASE_DB_URL: ""
+      REVOKED_STAGING_DB_PASSWORD: ""
+      BOONTRACK_HMAC_SECRET: test_ci_secure_hmac_secret_for_pipeline_999
+      PAYMENT_PROVENANCE_SIGNING_PRIVATE_KEYRING_JSON: '{"test-prov-key-v1": {"private_key_hex": "cf790e7c3e3b9ba5150c34d049a537897ef9602426232b1e440d4b05fb74dbd4", "status": "ACTIVE"}}'
+      PAYMENT_INTERNAL_HMAC_KEYRING_JSON: '{"p3d-test-hmac-v1": {"key_id": "p3d-test-hmac-v1", "secret": "p3d_test_ephemeral_internal_hmac_secret_key_64chars_0123456789abcdef", "status": "ACTIVE", "bound_principal": "service:core:payment_outbox_dispatcher"}}'
+      CI: "true"
+
+    steps:
+      - name: Checkout Code at Exact Commit SHA
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: "pip"
+
+      - name: Install Dependencies
+        run: |
+          python -m pip install --upgrade pip
+          if [ -f requirements.txt ]; then pip install --prefer-binary -r requirements.txt; fi
+          pip install --no-deps aiogram==2.25.2
+          pip install pytest pytest-asyncio pytest-cov
+
+      - name: Verify Tested Commit SHA Provenance (PG 17.6)
+        run: |
+          set -euo pipefail
+          echo "Event Name:                      ${{ github.event_name }}"
+          echo "GITHUB_SHA:                      ${{ github.sha }}"
+          echo "PR Head SHA (Authorized Commit): ${{ github.event.pull_request.head.sha }}"
+          echo "Actual Tested Commit (git HEAD): $(git rev-parse HEAD)"
+          echo "PR_HEAD_SHA=${{ github.event.pull_request.head.sha }}" >> "$GITHUB_ENV"
+
+      - name: Enforce Kernel Network Egress Isolation (PG 17.6)
+        run: |
+          set -euo pipefail
+          PG_CONTAINER=$(docker ps --filter "ancestor=postgres:17.6" -q | head -n 1)
+          REDIS_CONTAINER=$(docker ps --filter "ancestor=redis:7-alpine" -q | head -n 1)
+          if [ -z "$PG_CONTAINER" ] || [ -z "$REDIS_CONTAINER" ]; then
+            PG_CONTAINER=$(docker ps --format '{{.ID}} {{.Image}}' | grep -i postgres | awk '{print $1}' | head -n 1)
+            REDIS_CONTAINER=$(docker ps --format '{{.ID}} {{.Image}}' | grep -i redis | awk '{print $1}' | head -n 1)
+          fi
+          if [ -z "$PG_CONTAINER" ] || [ -z "$REDIS_CONTAINER" ]; then
+            echo "❌ FAIL-CLOSED: PostgreSQL 17.6 or Redis container not detected." >&2
+            exit 1
+          fi
+          PG_IP=$(docker inspect "$PG_CONTAINER" --format '{{range .NetworkSettings.Networks}}{{.IPAddress}}{{"\n"}}{{end}}' | grep -v '^$' | head -n 1)
+          REDIS_IP=$(docker inspect "$REDIS_CONTAINER" --format '{{range .NetworkSettings.Networks}}{{.IPAddress}}{{"\n"}}{{end}}' | grep -v '^$' | head -n 1)
+          echo "TEST_ALLOWED_PG_CIDRS=${PG_IP}/32" >> "$GITHUB_ENV"
+          echo "PG_IP=${PG_IP}" >> "$GITHUB_ENV"
+          echo "REDIS_IP=${REDIS_IP}" >> "$GITHUB_ENV"
+
+          BLOCKED_HOSTS=(
+            "mpluzajlzpregmjwpjqr.supabase.co"
+            "db.mpluzajlzpregmjwpjqr.supabase.co"
+            "xkhqirhurnjqglmajghn.supabase.co"
+            "db.xkhqirhurnjqglmajghn.supabase.co"
+            "aws-0-ap-southeast-1.pooler.supabase.com"
+            "aws-1-ap-southeast-1.pooler.supabase.com"
+            "api.xendit.co"
+          )
+          for host in "${BLOCKED_HOSTS[@]}"; do
+            sudo sed -i "/[[:space:]]${host}$/d" /etc/hosts
+            echo "192.0.2.1 $host" | sudo tee -a /etc/hosts >/dev/null
+            echo "2001:db8::1 $host" | sudo tee -a /etc/hosts >/dev/null
+          done
+          sudo iptables -F OUTPUT
+          sudo ip6tables -F OUTPUT
+          sudo iptables -A OUTPUT -d 192.0.2.0/24 -j REJECT --reject-with icmp-port-unreachable
+          sudo ip6tables -A OUTPUT -d 2001:db8::/32 -j REJECT --reject-with icmp6-port-unreachable
+          sudo iptables -A OUTPUT -d "${PG_IP}/32" -p tcp --dport 5432 -j ACCEPT
+          sudo iptables -A OUTPUT -d "${REDIS_IP}/32" -p tcp --dport 6379 -j ACCEPT
+          sudo iptables -A OUTPUT ! -o lo ! -d 127.0.0.0/8 -p tcp -m multiport --dports 5432,5433,6543,6379,6380 -j REJECT --reject-with tcp-reset
+          sudo ip6tables -A OUTPUT ! -o lo ! -d ::1/128 -p tcp -m multiport --dports 5432,5433,6543,6379,6380 -j REJECT --reject-with tcp-reset
+
+      - name: Initialize Schema & Apply Stage 2 Migration 038 Twice (PG 17.6)
+        run: |
+          set -euo pipefail
+          test ! -f .env
+          python scripts/init_test_postgres_schema.py
+          python - <<'PY'
+          import os, psycopg2
+          from pathlib import Path
+          from app.core.security.test_isolation_guard import (
+              validate_isolated_test_environment,
+              verify_connected_postgres_is_disposable,
+          )
+          validate_isolated_test_environment()
+          conn = psycopg2.connect(os.environ["DATABASE_URL"], connect_timeout=5)
+          verify_connected_postgres_is_disposable(conn)
+          conn.autocommit = True
+          cur = conn.cursor()
+          cur.execute("SHOW server_version;")
+          ver = cur.fetchone()[0]
+          print(f"[PG17.6] server_version={ver}")
+          assert ver.startswith("17.6"), f"Expected PostgreSQL 17.6, got {ver}"
+          sql = Path("migrations/038_saas_billing_stage2_accounting_and_rls.sql").read_text(encoding="utf-8")
+          for attempt in (1, 2):
+              cur.execute(sql)
+              print(f"[PG17.6] Applied migrations/038_saas_billing_stage2_accounting_and_rls.sql (pass {attempt}/2) OK")
+          cur.close()
+          conn.close()
+          PY
+
+      - name: Run Stage 2 Accounting, RLS, Superadmin Auth, Allowlist & Billing Regression (PG 17.6)
+        run: |
+          set -o pipefail
+          echo "=== PG 17.6 Stage 2 Suite (HEAD=$(git rev-parse HEAD) PR_HEAD=${PR_HEAD_SHA:-none}) ===" | tee /tmp/stage2_pg17_test_results.log
+          python -m pytest \
+            tests/test_saas_billing_stage2_accounting_and_rls.py \
+            tests/test_superadmin_leads_auth.py \
+            tests/test_xendit_first_party_allowlist.py \
+            tests/test_wave1_saas_billing_direct_qris.py \
+            tests/test_saas_billing_core_hardening.py \
+            tests/test_billing_proration.py \
+            tests/test_saas_billing_core_gate2.py \
+            -v -ra --tb=short 2>&1 | tee -a /tmp/stage2_pg17_test_results.log
+
+      - name: Execute PostgreSQL Catalog RLS Audit Gate (PG 17.6)
+        run: |
+          set -o pipefail
+          python scripts/enable_rls_security.py --verify
+          python scripts/audit_production_catalog_rls.py --ci-only
+
+      - name: Upload Stage 2 PG 17.6 Test Log
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: stage2-pg17-audit-logs-${{ github.sha }}
+          path: /tmp/stage2_pg17_test_results.log
+          retention-days: 7

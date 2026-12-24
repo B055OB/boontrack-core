@@ -103,6 +103,9 @@ def init_test_schema():
       IF NOT EXISTS (SELECT FROM pg_roles WHERE rolname = 'boontrack_test_app_user') THEN
         CREATE ROLE boontrack_test_app_user WITH LOGIN PASSWORD 'TestAppUserPassword!123' NOSUPERUSER NOBYPASSRLS NOCREATEDB NOCREATEROLE;
       END IF;
+      IF NOT EXISTS (SELECT FROM pg_roles WHERE rolname = 'boontrack_inbox_runtime') THEN
+        CREATE ROLE boontrack_inbox_runtime NOSUPERUSER NOBYPASSRLS NOCREATEDB NOCREATEROLE NOLOGIN;
+      END IF;
       GRANT authenticated TO boontrack_test_app_user;
     END
     $$;
@@ -136,7 +139,54 @@ def init_test_schema():
     EXCEPTION WHEN duplicate_object THEN NULL;
     END $tenant_tier$;
     CREATE SCHEMA IF NOT EXISTS auth;
-    CREATE TABLE IF NOT EXISTS auth.users (id UUID PRIMARY KEY);
+    CREATE TABLE IF NOT EXISTS auth.users (
+      id UUID PRIMARY KEY,
+      email TEXT
+    );
+    CREATE OR REPLACE FUNCTION auth.uid()
+    RETURNS UUID
+    LANGUAGE sql
+    STABLE
+    AS $$
+      SELECT NULLIF(current_setting('request.jwt.claim.sub', true), '')::uuid;
+    $$;
+    CREATE OR REPLACE FUNCTION auth.role()
+    RETURNS TEXT
+    LANGUAGE sql
+    STABLE
+    AS $$
+      SELECT COALESCE(
+        NULLIF(current_setting('request.jwt.claim.role', true), ''),
+        current_user::text
+      );
+    $$;
+    CREATE OR REPLACE FUNCTION auth.jwt()
+    RETURNS JSONB
+    LANGUAGE sql
+    STABLE
+    AS $$
+      SELECT COALESCE(
+        NULLIF(current_setting('request.jwt.claims', true), '')::jsonb,
+        '{}'::jsonb
+      );
+    $$;
+    GRANT USAGE ON SCHEMA auth TO anon, authenticated, service_role;
+    GRANT EXECUTE ON FUNCTION auth.uid() TO anon, authenticated, service_role;
+    GRANT EXECUTE ON FUNCTION auth.role() TO anon, authenticated, service_role;
+    GRANT EXECUTE ON FUNCTION auth.jwt() TO anon, authenticated, service_role;
+
+    DO $sub_enums$ BEGIN
+      CREATE TYPE public.subscription_status AS ENUM (
+        'TRIAL', 'ACTIVE', 'GRACE_PERIOD', 'EXPIRED', 'PAID', 'GRANTED', 'PENDING_PAYMENT'
+      );
+    EXCEPTION WHEN duplicate_object THEN NULL;
+    END $sub_enums$;
+    DO $sub_tiers$ BEGIN
+      CREATE TYPE public.subscription_tier AS ENUM (
+        'STARTER', 'PRO_SCALE', 'ENTERPRISE', 'CHECKOUT_LITE', 'ADS_PERFORMANCE', 'SOLO', 'TEAM_SCALE'
+      );
+    EXCEPTION WHEN duplicate_object THEN NULL;
+    END $sub_tiers$;
     CREATE TABLE IF NOT EXISTS public.contacts (id UUID PRIMARY KEY);
     ALTER TABLE public.contacts ENABLE ROW LEVEL SECURITY;
     ALTER TABLE public.contacts NO FORCE ROW LEVEL SECURITY;
@@ -1264,6 +1314,172 @@ def init_test_schema():
         OR tenant_slug = public.current_app_tenant_slug()
         OR NULLIF(current_setting('app.current_tenant_id', true), '') IS NULL
       );
+
+    -- Table: saas_billing_webhook_events (Stage 2 RPC parity)
+    CREATE TABLE IF NOT EXISTS public.saas_billing_webhook_events (
+      id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+      provider_event_id TEXT NOT NULL UNIQUE,
+      invoice_id TEXT NOT NULL,
+      tenant_id UUID,
+      event_status TEXT NOT NULL,
+      event_timestamp TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+      outcome TEXT NOT NULL,
+      payload_digest TEXT NOT NULL DEFAULT '',
+      created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+    );
+    ALTER TABLE public.saas_billing_webhook_events ENABLE ROW LEVEL SECURITY;
+    ALTER TABLE public.saas_billing_webhook_events FORCE ROW LEVEL SECURITY;
+    DROP POLICY IF EXISTS service_role_all_saas_billing_webhook_events ON public.saas_billing_webhook_events;
+    CREATE POLICY service_role_all_saas_billing_webhook_events ON public.saas_billing_webhook_events
+      AS PERMISSIVE FOR ALL TO service_role
+      USING (
+        tenant_id = public.current_app_tenant_uuid()
+        OR NULLIF(current_setting('app.current_tenant_id', true), '') IS NULL
+      )
+      WITH CHECK (
+        tenant_id = public.current_app_tenant_uuid()
+        OR NULLIF(current_setting('app.current_tenant_id', true), '') IS NULL
+      );
+
+    -- Table: shop_subscriptions (Production parity: UUID tenant_id + exact fn_settle columns)
+    CREATE TABLE IF NOT EXISTS public.shop_subscriptions (
+      id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+      tenant_id UUID NOT NULL REFERENCES public.tenants(id) ON DELETE CASCADE,
+      tenant_slug VARCHAR(128),
+      tier public.subscription_tier NOT NULL DEFAULT 'STARTER'::public.subscription_tier,
+      plan_tier VARCHAR(64),
+      duration_months INTEGER NOT NULL DEFAULT 1,
+      starts_at TIMESTAMPTZ NOT NULL DEFAULT (now() AT TIME ZONE 'Asia/Jakarta'),
+      current_period_starts_at TIMESTAMPTZ NOT NULL DEFAULT (now() AT TIME ZONE 'Asia/Jakarta'),
+      current_period_ends_at TIMESTAMPTZ NOT NULL DEFAULT (now() + INTERVAL '30 days'),
+      expires_at TIMESTAMPTZ NOT NULL DEFAULT (now() + INTERVAL '30 days'),
+      status public.subscription_status NOT NULL DEFAULT 'TRIAL'::public.subscription_status,
+      invoice_id TEXT,
+      xendit_invoice_id VARCHAR(255),
+      xendit_external_id VARCHAR(255),
+      amount NUMERIC DEFAULT 0,
+      amount_paid NUMERIC DEFAULT 0,
+      referral_code TEXT,
+      affiliate_id UUID,
+      settlement_event_id TEXT,
+      settled_at TIMESTAMPTZ,
+      proration_credit_idr BIGINT DEFAULT 0,
+      payable_amount_idr BIGINT DEFAULT 0,
+      commission_eligible BOOLEAN DEFAULT FALSE,
+      eligibility_reason TEXT,
+      metadata JSONB NOT NULL DEFAULT '{}'::jsonb,
+      grant_type TEXT,
+      created_at TIMESTAMPTZ NOT NULL DEFAULT (now() AT TIME ZONE 'Asia/Jakarta'),
+      updated_at TIMESTAMPTZ NOT NULL DEFAULT (now() AT TIME ZONE 'Asia/Jakarta')
+    );
+    ALTER TABLE public.shop_subscriptions ENABLE ROW LEVEL SECURITY;
+    ALTER TABLE public.shop_subscriptions FORCE ROW LEVEL SECURITY;
+    DROP POLICY IF EXISTS tenant_isolation_shop_subscriptions ON public.shop_subscriptions;
+    CREATE POLICY tenant_isolation_shop_subscriptions ON public.shop_subscriptions
+      AS PERMISSIVE FOR SELECT TO authenticated
+      USING (tenant_id = public.current_app_tenant_uuid());
+    DROP POLICY IF EXISTS service_role_all_shop_subscriptions ON public.shop_subscriptions;
+    CREATE POLICY service_role_all_shop_subscriptions ON public.shop_subscriptions
+      AS PERMISSIVE FOR ALL TO service_role
+      USING (
+        tenant_id = public.current_app_tenant_uuid()
+        OR NULLIF(current_setting('app.current_tenant_id', true), '') IS NULL
+      )
+      WITH CHECK (
+        tenant_id = public.current_app_tenant_uuid()
+        OR NULLIF(current_setting('app.current_tenant_id', true), '') IS NULL
+      );
+
+    -- Table: tenant_addons (Production parity: VARCHAR tenant_id = lower(tenant.slug))
+    CREATE TABLE IF NOT EXISTS public.tenant_addons (
+      id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+      tenant_id VARCHAR(100) NOT NULL,
+      addon_key VARCHAR(128) NOT NULL,
+      is_active BOOLEAN NOT NULL DEFAULT FALSE,
+      status VARCHAR(32) NOT NULL DEFAULT 'ACTIVE',
+      expires_at TIMESTAMPTZ,
+      created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+      updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+      CONSTRAINT uq_tenant_addons_tenant_key UNIQUE (tenant_id, addon_key)
+    );
+    ALTER TABLE public.tenant_addons ENABLE ROW LEVEL SECURITY;
+    ALTER TABLE public.tenant_addons FORCE ROW LEVEL SECURITY;
+    DROP POLICY IF EXISTS tenant_isolation_tenant_addons ON public.tenant_addons;
+    CREATE POLICY tenant_isolation_tenant_addons ON public.tenant_addons
+      AS PERMISSIVE FOR ALL TO authenticated
+      USING (
+        tenant_id = public.current_app_tenant_slug()
+        OR tenant_id = public.try_cast_uuid(current_setting('app.current_tenant_id', true))::text
+      )
+      WITH CHECK (
+        tenant_id = public.current_app_tenant_slug()
+        OR tenant_id = public.try_cast_uuid(current_setting('app.current_tenant_id', true))::text
+      );
+    DROP POLICY IF EXISTS service_role_all_tenant_addons ON public.tenant_addons;
+    CREATE POLICY service_role_all_tenant_addons ON public.tenant_addons
+      AS PERMISSIVE FOR ALL TO service_role
+      USING (
+        tenant_id = public.current_app_tenant_slug()
+        OR tenant_id = public.try_cast_uuid(current_setting('app.current_tenant_id', true))::text
+        OR NULLIF(current_setting('app.current_tenant_id', true), '') IS NULL
+      )
+      WITH CHECK (
+        tenant_id = public.current_app_tenant_slug()
+        OR tenant_id = public.try_cast_uuid(current_setting('app.current_tenant_id', true))::text
+        OR NULLIF(current_setting('app.current_tenant_id', true), '') IS NULL
+      );
+
+    -- Table: tenant_entitlements (Production parity with fn_settle_saas_billing_webhook)
+    CREATE TABLE IF NOT EXISTS public.tenant_entitlements (
+      tenant_id UUID PRIMARY KEY REFERENCES public.tenants(id) ON DELETE CASCADE,
+      status TEXT NOT NULL DEFAULT 'ACTIVE',
+      starts_at TIMESTAMPTZ,
+      expires_at TIMESTAMPTZ,
+      tier_expires_at TIMESTAMPTZ,
+      tier TEXT NOT NULL DEFAULT 'STARTER',
+      credits_remaining INT NOT NULL DEFAULT 0,
+      is_unlimited BOOLEAN NOT NULL DEFAULT FALSE,
+      features JSONB NOT NULL DEFAULT '{}'::jsonb,
+      feature_expiries JSONB NOT NULL DEFAULT '{}'::jsonb,
+      metadata JSONB NOT NULL DEFAULT '{}'::jsonb,
+      created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+      updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+    );
+    ALTER TABLE public.tenant_entitlements ENABLE ROW LEVEL SECURITY;
+    ALTER TABLE public.tenant_entitlements FORCE ROW LEVEL SECURITY;
+    DROP POLICY IF EXISTS tenant_isolation_tenant_entitlements ON public.tenant_entitlements;
+    CREATE POLICY tenant_isolation_tenant_entitlements ON public.tenant_entitlements
+      AS PERMISSIVE FOR ALL TO authenticated
+      USING (tenant_id = public.current_app_tenant_uuid())
+      WITH CHECK (tenant_id = public.current_app_tenant_uuid());
+    DROP POLICY IF EXISTS service_role_all_tenant_entitlements ON public.tenant_entitlements;
+    CREATE POLICY service_role_all_tenant_entitlements ON public.tenant_entitlements
+      AS PERMISSIVE FOR ALL TO service_role
+      USING (
+        tenant_id = public.current_app_tenant_uuid()
+        OR NULLIF(current_setting('app.current_tenant_id', true), '') IS NULL
+      )
+      WITH CHECK (
+        tenant_id = public.current_app_tenant_uuid()
+        OR NULLIF(current_setting('app.current_tenant_id', true), '') IS NULL
+      );
+
+    -- Schema & Table: control_plane.tenant_prospects (Migration 014 parity; hardened by Migration 038)
+    CREATE SCHEMA IF NOT EXISTS control_plane;
+    CREATE TABLE IF NOT EXISTS control_plane.tenant_prospects (
+      id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+      brand_name VARCHAR(150) NOT NULL,
+      industry VARCHAR(50) NOT NULL,
+      pic_name VARCHAR(100) NOT NULL,
+      whatsapp VARCHAR(50) NOT NULL,
+      pain_points TEXT NOT NULL,
+      desired_outcome TEXT NOT NULL,
+      channels_config JSONB NOT NULL DEFAULT '{}'::jsonb,
+      hardware_config JSONB NOT NULL DEFAULT '{}'::jsonb,
+      feature_flags JSONB NOT NULL DEFAULT '{}'::jsonb,
+      status VARCHAR(50) NOT NULL DEFAULT 'PROSPECT_PILOT_REQUESTED',
+      created_at TIMESTAMPTZ DEFAULT NOW()
+    );
 
     -- 5. GRANTS FOR ROLE SECURITY
     GRANT USAGE ON SCHEMA public TO authenticated, anon, service_role, boontrack_test_app_user;

@@ -6,8 +6,10 @@ Unit and integration tests for tenant onboarding intake flow:
 - PATCH /api/v1/superadmin/leads/{id}/status
 """
 
+from datetime import datetime, timedelta, timezone
 import pytest
 from starlette.testclient import TestClient
+from app.core.jwt_secret import encode_jwt_token_strict
 from app.main import app
 from app.services.lead_capi_service import sanitize_e164_phone, hash_sha256
 from app.schemas.tenant_prospect_schema import TenantOnboardIntakeRequest, ChannelsInput, HardwareInput
@@ -108,8 +110,17 @@ def test_tenant_onboard_intake_e2e_and_superadmin_leads():
     assert prospect["feature_flags"]["peripheral.escpos_printer"] is True
     lead_id = prospect["id"]
 
-    # 2. GET Superadmin Leads
-    leads_res = client.get("/api/v1/superadmin/leads")
+    # 2. GET Superadmin Leads (requires server-verified SUPERADMIN JWT)
+    superadmin_token = encode_jwt_token_strict(
+        {
+            "sub": "superadmin-test-user",
+            "role": "SUPERADMIN",
+            "exp": int((datetime.now(timezone.utc) + timedelta(minutes=10)).timestamp()),
+        },
+        realm="core",
+    )
+    auth_headers = {"Authorization": f"Bearer {superadmin_token}"}
+    leads_res = client.get("/api/v1/superadmin/leads", headers=auth_headers)
     assert leads_res.status_code == 200
     leads_data = leads_res.json()
     assert leads_data["status"] == "success"
@@ -124,6 +135,7 @@ def test_tenant_onboard_intake_e2e_and_superadmin_leads():
     patch_res = client.patch(
         f"/api/v1/superadmin/leads/{lead_id}/status",
         json={"status": "FOLLOWED_UP"},
+        headers=auth_headers,
     )
     assert patch_res.status_code == 200
     patch_data = patch_res.json()
