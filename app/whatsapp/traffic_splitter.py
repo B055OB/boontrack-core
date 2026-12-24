@@ -1423,6 +1423,7 @@ class PlatformWebhookRouter:
         tenant_slug = matched_tenant.get("slug")
         meta = matched_tenant.get("metadata") or {}
         meta["wa_verification_status"] = "verified"
+        meta["wa_verified"] = True
         meta["is_verified"] = True
         meta["phone"] = clean_phone
         meta["whatsapp_number"] = clean_phone

@@ -251,8 +251,10 @@ class OnboardingService:
             raise TenantSlugAlreadyExistsError(f"Tenant with slug '{tenant_slug}' already exists")
 
         # Resolve tier (Strict ARCHITECTURE.md: Free Trial & Promo default to PRO_SCALE / Ads Performance)
-        tier_str = payload.tier.upper().replace("-", "_").replace(" ", "_")
-        if tier_str in ("ADS_PERFORMANCE", "PROSCALE", "PRO_SCALE", "TRIAL", "FREE_TRIAL"):
+        tier_str = payload.tier.strip().upper().replace("-", "_").replace(" ", "_")
+        if tier_str == "FREE_FOREVER":
+            tier_enum = TenantTier.FREE
+        elif tier_str in ("ADS_PERFORMANCE", "PROSCALE", "PRO_SCALE", "TRIAL", "FREE_TRIAL"):
             tier_enum = TenantTier.PRO_SCALE
         elif tier_str in ("TEAM_SCALE", "ENTERPRISE", "CUSTOM_ENTERPRISE"):
             tier_enum = TenantTier.ENTERPRISE
@@ -403,6 +405,7 @@ class OnboardingService:
                 "wa_verification_token": wa_verification_token,
                 "activation_code": activation_code,
                 "wa_verification_status": "pending",
+                "wa_verified": False,
                 "is_verified": False,
                 "is_bot_active": True,
                 "bot_paused": False,
@@ -519,6 +522,7 @@ class OnboardingService:
                         "wa_verification_token": wa_verification_token,
                         "activation_code": activation_code,
                         "wa_verification_status": "pending",
+                        "wa_verified": False,
                         "is_verified": False,
                         "products": [],
                         "product": None,
