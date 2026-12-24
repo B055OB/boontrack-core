@@ -1065,6 +1065,10 @@ jobs:
       POSTGRES_USER: test_user
       POSTGRES_PASSWORD: test_password
       DATABASE_URL: postgresql://test_user:test_password@127.0.0.1:5432/test_boontrack
+      TEST_DATABASE_URL: postgresql://test_user:test_password@127.0.0.1:5432/test_boontrack
+      STAGE1_TEST_DISPOSABLE_PG_DSN: postgresql://test_user:test_password@127.0.0.1:5432/bt_stage1_disposable_test_stage1
+      STAGE3_STEP0_DISPOSABLE_PG_DSN: postgresql://test_user:test_password@127.0.0.1:5432/bt_stage1_disposable_test_step0
+      STAGE3_STEP1_DISPOSABLE_PG_DSN: postgresql://test_user:test_password@127.0.0.1:5432/bt_stage1_disposable_test_step1
       REDIS_HOST: 127.0.0.1
       REDIS_PORT: 6379
       REDIS_URL: redis://127.0.0.1:6379/0

@@ -148,7 +148,7 @@ def _call_settle(
         """
         SELECT public.fn_settle_saas_billing_webhook(
             %s, %s, %s, %s, %s, %s, %s, %s, %s::uuid, %s
-        );
+        ) AS res;
         """,
         (
             event_id,
@@ -163,7 +163,8 @@ def _call_settle(
             tenant_slug,
         ),
     )
-    return cur.fetchone()[0]
+    row = cur.fetchone()
+    return row["res"]
 
 
 def test_01_migration_038_idempotency_constraints_and_execute_grants(pg_conn):
@@ -586,7 +587,7 @@ def test_07_rls_shop_subscriptions_and_tenant_user_memberships(pg_conn):
 
         cur.execute(
             """
-            SELECT policyname, pg_get_expr(polqual, polrelid) AS qual
+            SELECT pol.polname AS policyname, pg_get_expr(pol.polqual, pol.polrelid) AS qual
             FROM pg_policy pol
             JOIN pg_class c ON c.oid = pol.polrelid
             JOIN pg_namespace n ON n.oid = c.relnamespace
