@@ -57,6 +57,15 @@ class ProrationResult(BaseModel):
     billing_mode: str = "UPGRADE_PRORATION"
     status: str = "pending"
     summary_message: str
+    gross_amount: int = 0
+    ssot_amount_idr: int = 0
+    proration_credit_idr: int = 0
+    unique_code: int = 0
+    invoice_amount: int = 0
+    payable_amount_idr: int = 0
+    duration_months: int = 1
+    is_upgrade: bool = False
+    is_renewal: bool = False
 
 
 class BillingService:

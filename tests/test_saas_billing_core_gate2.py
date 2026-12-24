@@ -466,6 +466,7 @@ async def test_pending_provider_reserved_before_xendit_and_recovered_without_dup
             "id": "xnd_inv_stuck_001",
             "external_id": payload["external_id"],
             "invoice_url": "https://checkout.xendit.co/web/stuck001",
+            "expiry_date": (datetime.now(timezone.utc) + timedelta(hours=24)).isoformat(),
             "available_qr_codes": [{"qr_code_type": "QRIS", "qr_string": "000201010212STUCK001"}],
         }
 
@@ -722,6 +723,7 @@ def test_core_subscription_create_requires_signed_inter_service_auth_and_enforce
             "id": "xnd_inv_ok_001",
             "external_id": payload["external_id"],
             "invoice_url": "https://checkout.xendit.co/web/ok001",
+            "expiry_date": (datetime.now(timezone.utc) + timedelta(hours=24)).isoformat(),
             "available_qr_codes": [{"qr_code_type": "QRIS", "qr_string": "000201010212OK001"}],
         }
 
@@ -758,6 +760,7 @@ async def test_g2_05_idempotency_key_reuses_pending_and_settled_invoice_without_
             "id": f"xnd_inv_idem_{idx}",
             "external_id": payload["external_id"],
             "invoice_url": f"https://checkout.xendit.co/web/idem{idx}",
+            "expiry_date": (datetime.now(timezone.utc) + timedelta(hours=24)).isoformat(),
             "available_qr_codes": [{"qr_code_type": "QRIS", "qr_string": f"000201010212IDEM{idx}"}],
         }
 
@@ -947,6 +950,7 @@ def test_g2_01_and_g2_05_route_locks_unique_code_zero_and_enforces_idempotency(m
             "id": f"xnd_inv_route_{len(xendit_posts)}",
             "external_id": payload["external_id"],
             "invoice_url": "https://checkout.xendit.co/web/route001",
+            "expiry_date": (datetime.now(timezone.utc) + timedelta(hours=24)).isoformat(),
             "available_qr_codes": [{"qr_code_type": "QRIS", "qr_string": "000201ROUTE001"}],
         }
 
@@ -1010,6 +1014,7 @@ async def test_p1_b_fast_webhook_settled_before_create_update_cannot_downgrade_t
             "id": "xnd_inv_fast_race_001",
             "external_id": payload["external_id"],
             "invoice_url": "https://checkout.xendit.co/web/fastrace001",
+            "expiry_date": (datetime.now(timezone.utc) + timedelta(hours=24)).isoformat(),
             "available_qr_codes": [{"qr_code_type": "QRIS", "qr_string": "000201RACE001"}],
         }
 
@@ -1101,6 +1106,7 @@ async def test_g2_05a_idempotency_key_reused_with_different_target_or_duration_r
             "id": f"xnd_inv_fp_{len(xendit_posts)}",
             "external_id": payload["external_id"],
             "invoice_url": "https://checkout.xendit.co/web/fp001",
+            "expiry_date": (datetime.now(timezone.utc) + timedelta(hours=24)).isoformat(),
             "available_qr_codes": [{"qr_code_type": "QRIS", "qr_string": "000201FP001"}],
         }
 
