@@ -154,6 +154,34 @@ async def test_finding1_onboarding_initializes_wa_verified_false():
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("raw_tier", ["FREE_FOREVER", "free_forever", "  free-forever  "])
+async def test_finding2_onboarding_maps_free_forever_to_free_tier(raw_tier):
+    svc = OnboardingService(in_memory_mode=True)
+    fake_sb = _FakeSupabase({"tenants": [], "plan_entitlements": []})
+    slug = f"toko-ff-{raw_tier.strip().lower().replace('-', '_')}"
+
+    req = TenantOnboardRequest(
+        name="Toko Free Forever",
+        slug=slug,
+        tier=raw_tier,
+        admin_email="ff@example.com",
+        admin_phone="628111111222",
+    )
+
+    try:
+        with patch("app.services.onboarding_service.get_supabase", return_value=fake_sb):
+            result = await svc.onboard_tenant(req)
+
+        assert result["tenant"]["tier"] == "FREE"
+        upsert_calls = [p for t, op, p in fake_sb.calls if t == "tenants" and op == "upsert"]
+        assert len(upsert_calls) == 1
+        assert upsert_calls[0]["tier"] == "FREE"
+        assert upsert_calls[0]["metadata"]["is_trial"] is False
+    finally:
+        svc.clear_state()
+
+
+@pytest.mark.asyncio
 async def test_finding1_gateway_activation_sets_wa_verified_true():
     tenant_row = {
         "id": "t-gw-001",
