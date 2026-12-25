@@ -22,7 +22,7 @@ import secrets
 import logging
 from typing import Dict, Any, Optional
 import httpx
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 
 from app.services.whatsapp_service import normalize_phone_number, get_supabase
 from app.services.whatsapp import cloud_api
@@ -61,6 +61,293 @@ ALL_ONLINEBOOST_FULFILLMENT_SKUS = (
     | ONLINEBOOST_SKU_PROFILES["HISTORICAL_249K"]["skus"]
 )
 PAID_SETTLEMENT_STATES = {"PAID", "SETTLED", "LUNAS", "COMPLETED"}
+ONLINEBOOST_FULFILLMENT_EVENT_TYPE = "ONLINEBOOST_TELEGRAM_FULFILLMENT"
+ONLINEBOOST_FULFILLMENT_MAX_RETRIES = 5
+ONLINEBOOST_CANONICAL_TENANT_ID = "e12acd29-6c18-487b-ade7-5422878c1c36"
+
+
+def build_fulfillment_outbox_idempotency_key(order_id: str) -> str:
+    return f"ONLINEBOOST_FULFILL:{str(order_id).strip()}"
+
+
+def enqueue_onlineboost_fulfillment_outbox(
+    order_id: str,
+    *,
+    amount: Any,
+    sku_id: str = "",
+    tenant_id: str = "onlineboost",
+    canonical_tenant_id: str = ONLINEBOOST_CANONICAL_TENANT_ID,
+    last_error: str = "",
+    retry_count: int = 0,
+    delay_seconds: int = 60,
+) -> Dict[str, Any]:
+    """Durably enqueue or refresh an OnlineBoost Telegram fulfillment retry record
+    in Core-owned `public.payment_outbox_events`.
+
+    Fail-closed: raises RuntimeError if durable persistence fails so callers never
+    silently acknowledge HTTP 200 SUCCESS without a persisted recovery record.
+    """
+    clean_order_id = str(order_id or "").strip()
+    if not clean_order_id:
+        raise RuntimeError("DURABLE_FULFILLMENT_OUTBOX_FAILED:missing_order_id")
+
+    idemp_key = build_fulfillment_outbox_idempotency_key(clean_order_id)
+    now_utc = datetime.now(timezone.utc)
+    next_retry_at = now_utc + timedelta(seconds=max(0, int(delay_seconds)))
+    payload = {
+        "order_id": clean_order_id,
+        "verified_amount": amount,
+        "sku_id": str(sku_id or "").strip().upper(),
+        "tenant_slug": str(tenant_id or "onlineboost").strip().lower(),
+    }
+
+    from app.core.database import get_db_connection
+
+    conn = get_db_connection()
+    try:
+        with conn.cursor() as cur:
+            cur.execute(
+                """
+                INSERT INTO public.payment_outbox_events (
+                    aggregate_id, event_type, payload, canonical_tenant_id,
+                    order_id, provider, idempotency_key,
+                    status, delivery_status, attempt_count, retry_count,
+                    last_error, next_attempt_at, next_retry_at, updated_at
+                )
+                VALUES (
+                    %s, %s, %s::jsonb, %s,
+                    %s, 'XENDIT', %s,
+                    'PENDING', 'PENDING', %s, %s,
+                    %s, %s, %s, %s
+                )
+                ON CONFLICT (idempotency_key) DO UPDATE SET
+                    status = CASE
+                        WHEN public.payment_outbox_events.status = 'FULFILLED' THEN 'FULFILLED'
+                        ELSE 'PENDING'
+                    END,
+                    delivery_status = CASE
+                        WHEN public.payment_outbox_events.delivery_status = 'DELIVERED' THEN 'DELIVERED'
+                        ELSE 'PENDING'
+                    END,
+                    last_error = CASE
+                        WHEN public.payment_outbox_events.status = 'FULFILLED' THEN public.payment_outbox_events.last_error
+                        ELSE EXCLUDED.last_error
+                    END,
+                    next_attempt_at = CASE
+                        WHEN public.payment_outbox_events.status = 'FULFILLED' THEN public.payment_outbox_events.next_attempt_at
+                        ELSE EXCLUDED.next_attempt_at
+                    END,
+                    next_retry_at = CASE
+                        WHEN public.payment_outbox_events.status = 'FULFILLED' THEN public.payment_outbox_events.next_retry_at
+                        ELSE EXCLUDED.next_retry_at
+                    END,
+                    updated_at = EXCLUDED.updated_at
+                RETURNING id, idempotency_key, status, delivery_status, retry_count;
+                """,
+                (
+                    clean_order_id,
+                    ONLINEBOOST_FULFILLMENT_EVENT_TYPE,
+                    json.dumps(payload),
+                    canonical_tenant_id,
+                    clean_order_id,
+                    idemp_key,
+                    max(1, int(retry_count)),
+                    max(0, int(retry_count)),
+                    str(last_error or "")[:1000] or None,
+                    next_retry_at,
+                    next_retry_at,
+                    now_utc,
+                ),
+            )
+            row = cur.fetchone()
+            conn.commit()
+        if not row:
+            raise RuntimeError("empty RETURNING row from payment_outbox_events upsert")
+        if isinstance(row, dict):
+            return {
+                "id": str(row.get("id")),
+                "idempotency_key": row.get("idempotency_key") or idemp_key,
+                "status": row.get("status") or "PENDING",
+                "delivery_status": row.get("delivery_status") or "PENDING",
+                "retry_count": int(row.get("retry_count") or 0),
+                "next_retry_at": next_retry_at.isoformat(),
+            }
+        return {
+            "id": str(row[0]),
+            "idempotency_key": row[1],
+            "status": row[2],
+            "delivery_status": row[3],
+            "retry_count": int(row[4] or 0),
+            "next_retry_at": next_retry_at.isoformat(),
+        }
+    except Exception as err:
+        try:
+            conn.rollback()
+        except Exception:
+            pass
+        raise RuntimeError(f"DURABLE_FULFILLMENT_OUTBOX_FAILED:{clean_order_id}:{err}") from err
+    finally:
+        try:
+            conn.close()
+        except Exception:
+            pass
+
+
+def mark_onlineboost_fulfillment_outbox_fulfilled(order_id: str) -> None:
+    """Mark an existing durable fulfillment outbox row as FULFILLED/DELIVERED (idempotent)."""
+    clean_order_id = str(order_id or "").strip()
+    if not clean_order_id:
+        return
+    idemp_key = build_fulfillment_outbox_idempotency_key(clean_order_id)
+    try:
+        from app.core.database import get_db_connection
+
+        conn = get_db_connection()
+        try:
+            with conn.cursor() as cur:
+                cur.execute(
+                    """
+                    UPDATE public.payment_outbox_events
+                    SET status = 'FULFILLED',
+                        delivery_status = 'DELIVERED',
+                        delivered_at = COALESCE(delivered_at, NOW()),
+                        last_error = NULL,
+                        updated_at = NOW()
+                    WHERE idempotency_key = %s;
+                    """,
+                    (idemp_key,),
+                )
+                conn.commit()
+        finally:
+            try:
+                conn.close()
+            except Exception:
+                pass
+    except Exception as upd_err:
+        logger.debug("[CTWA FULFILLMENT] Outbox mark FULFILLED note for %s: %s", clean_order_id, upd_err)
+
+
+async def process_pending_onlineboost_fulfillments(
+    limit: int = 20,
+    now_utc: Optional[datetime] = None,
+) -> Dict[str, Any]:
+    """Deterministic retry worker for due ONLINEBOOST_TELEGRAM_FULFILLMENT outbox rows."""
+    effective_now = now_utc or datetime.now(timezone.utc)
+    summary = {"processed": 0, "fulfilled": 0, "idempotent": 0, "retried": 0, "dead_lettered": 0}
+
+    from app.core.database import get_db_connection
+    from psycopg2.extras import RealDictCursor
+
+    conn = get_db_connection()
+    due_rows: List[Dict[str, Any]] = []
+    try:
+        with conn.cursor(cursor_factory=RealDictCursor) as cur:
+            cur.execute(
+                """
+                SELECT id, idempotency_key, order_id, payload, retry_count, attempt_count, status, delivery_status
+                FROM public.payment_outbox_events
+                WHERE event_type = %s
+                  AND status IN ('PENDING', 'FAILED')
+                  AND delivery_status IN ('PENDING', 'FAILED')
+                  AND next_retry_at <= %s
+                ORDER BY next_retry_at ASC
+                LIMIT %s
+                FOR UPDATE SKIP LOCKED;
+                """,
+                (ONLINEBOOST_FULFILLMENT_EVENT_TYPE, effective_now, max(1, int(limit))),
+            )
+            due_rows = [dict(r) for r in (cur.fetchall() or [])]
+        conn.commit()
+    finally:
+        try:
+            conn.close()
+        except Exception:
+            pass
+
+    for row in due_rows:
+        summary["processed"] += 1
+        row_id = row.get("id")
+        order_id = str(row.get("order_id") or "").strip()
+        payload = _parse_metadata_dict(row.get("payload"))
+        verified_amount = payload.get("verified_amount")
+        cur_retry = int(row.get("retry_count") or 0)
+        cur_attempt = int(row.get("attempt_count") or 0)
+
+        try:
+            res = await fulfill_onlineboost_ctwa_order(
+                order_id=order_id,
+                amount=verified_amount,
+            )
+        except Exception as exec_err:
+            res = {"status": "ERROR", "error": str(exec_err)}
+
+        res_status = str((res or {}).get("status") or "").upper()
+        conn_upd = get_db_connection()
+        try:
+            with conn_upd.cursor() as cur_upd:
+                if res_status == "SUCCESS":
+                    cur_upd.execute(
+                        """
+                        UPDATE public.payment_outbox_events
+                        SET status = 'FULFILLED',
+                            delivery_status = 'DELIVERED',
+                            attempt_count = %s,
+                            delivered_at = COALESCE(delivered_at, %s),
+                            last_error = NULL,
+                            updated_at = %s
+                        WHERE id = %s;
+                        """,
+                        (cur_attempt + 1, effective_now, effective_now, row_id),
+                    )
+                    if (res or {}).get("idempotency_hit"):
+                        summary["idempotent"] += 1
+                    else:
+                        summary["fulfilled"] += 1
+                else:
+                    next_retry = cur_retry + 1
+                    err_text = str((res or {}).get("error") or res_status or "UNKNOWN_FULFILLMENT_ERROR")[:1000]
+                    if next_retry >= ONLINEBOOST_FULFILLMENT_MAX_RETRIES:
+                        cur_upd.execute(
+                            """
+                            UPDATE public.payment_outbox_events
+                            SET status = 'DEAD_LETTER',
+                                delivery_status = 'DEAD_LETTER',
+                                retry_count = %s,
+                                attempt_count = %s,
+                                last_error = %s,
+                                updated_at = %s
+                            WHERE id = %s;
+                            """,
+                            (next_retry, cur_attempt + 1, err_text, effective_now, row_id),
+                        )
+                        summary["dead_lettered"] += 1
+                    else:
+                        backoff_s = min(60 * (2 ** (next_retry - 1)), 3600)
+                        next_at = effective_now + timedelta(seconds=backoff_s)
+                        cur_upd.execute(
+                            """
+                            UPDATE public.payment_outbox_events
+                            SET status = 'PENDING',
+                                delivery_status = 'FAILED',
+                                retry_count = %s,
+                                attempt_count = %s,
+                                last_error = %s,
+                                next_attempt_at = %s,
+                                next_retry_at = %s,
+                                updated_at = %s
+                            WHERE id = %s;
+                            """,
+                            (next_retry, cur_attempt + 1, err_text, next_at, next_at, effective_now, row_id),
+                        )
+                        summary["retried"] += 1
+            conn_upd.commit()
+        finally:
+            try:
+                conn_upd.close()
+            except Exception:
+                pass
+
+    return summary
 
 
 def _parse_metadata_dict(raw_meta: Any) -> Dict[str, Any]:
@@ -551,23 +838,45 @@ async def fulfill_onlineboost_ctwa_order(
             )
         except Exception as tg_err:
             logger.error(f"[CTWA FULFILLMENT] Failed generating Telegram invite for {order_id}: {tg_err}")
-            current_meta = order_record.get("metadata") or {}
-            if isinstance(current_meta, str):
-                try:
-                    current_meta = json.loads(current_meta)
-                except Exception:
-                    current_meta = {}
-            if not isinstance(current_meta, dict):
-                current_meta = {}
+            current_meta = _parse_metadata_dict(order_record.get("metadata"))
             current_meta["fulfillment_status"] = "TELEGRAM_INVITE_PENDING_RETRY"
             current_meta["fulfillment_error"] = str(tg_err)
+            meta_sku = str(current_meta.get("sku_id") or current_meta.get("sku") or CANONICAL_ONLINEBOOST_SKU).strip().upper()
+
+            # P1: Durable outbox persistence is MANDATORY — never swallow failure!
+            try:
+                outbox_record = enqueue_onlineboost_fulfillment_outbox(
+                    order_id=order_id,
+                    amount=resolved_amount,
+                    sku_id=meta_sku,
+                    tenant_id=tenant_id,
+                    canonical_tenant_id=str(order_record.get("tenant_id") or ONLINEBOOST_CANONICAL_TENANT_ID),
+                    last_error=str(tg_err),
+                    retry_count=0,
+                    delay_seconds=60,
+                )
+            except Exception as outbox_err:
+                logger.critical(
+                    "[CTWA FULFILLMENT CRITICAL] Durable outbox enqueue failed for order %s: %s",
+                    order_id,
+                    outbox_err,
+                )
+                return {
+                    "status": "OUTBOX_PERSISTENCE_FAILED",
+                    "error_code": "OUTBOX_PERSISTENCE_FAILED",
+                    "durable_recovery_persisted": False,
+                    "order_id": order_id,
+                    "error": f"Telegram invite failed ({tg_err}) and durable outbox persistence failed ({outbox_err}).",
+                }
+
             if sb and order_id:
                 try:
                     sb.table("orders").update({"metadata": current_meta, "status": "PAID", "payment_status": "PAID"}).eq("id", order_id).execute()
-                except Exception:
-                    pass
+                except Exception as sb_meta_err:
+                    logger.warning("[CTWA FULFILLMENT] Supabase pending-retry metadata update note: %s", sb_meta_err)
+
             pending_msg = (
-                f"Selamat Kak {resolved_name}! Pembayaran sebesar Rp{amt_formatted} untuk Kelas Inkubasi CTWA Batch 1 telah BERHASIL diverifikasi ✅\n\n"
+                f"Selamat Kak {resolved_name}! Pembayaran sebesar Rp{amt_formatted} untuk {product_label} telah BERHASIL diverifikasi ✅\n\n"
                 f"Tautan akses eksklusif Supergroup Praktikum Kakak sedang dalam antrean penerbitan sistem dan akan segera dikirimkan ke chat ini begitu siap.\n\n"
                 f"Sampai jumpa di ruang praktikum!"
             )
@@ -583,6 +892,9 @@ async def fulfill_onlineboost_ctwa_order(
             return {
                 "status": "PENDING_TELEGRAM_LINK",
                 "order_id": order_id,
+                "durable_recovery_persisted": True,
+                "outbox_idempotency_key": outbox_record.get("idempotency_key"),
+                "outbox_status": outbox_record.get("status"),
                 "error": str(tg_err),
             }
 
@@ -708,6 +1020,7 @@ async def fulfill_onlineboost_ctwa_order(
 
     if order_id:
         _ISSUED_TELEGRAM_LINKS_CACHE[f"{order_id}_DELIVERED"] = single_use_link
+        mark_onlineboost_fulfillment_outbox_fulfilled(order_id)
 
     return {
         "status": "SUCCESS",

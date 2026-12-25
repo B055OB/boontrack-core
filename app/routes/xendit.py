@@ -834,18 +834,22 @@ async def process_xendit_webhook_core(
     # Normal Settlement (status == "PERSISTED")
     xendit_service.mark_settled(external_id)
 
-    # P1-03: Durable & idempotent OnlineBoost fulfillment wired directly into the active
-    # Xendit webhook settlement path (ONLY after authoritative PERSISTED commit; replays
-    # hitting ALREADY_PROCESSED never mint a second invite link).
+    # P1-03 & P1 Durable Recovery: Fulfillment wired directly into active Xendit settlement
+    # path (ONLY after authoritative PERSISTED commit; replays hitting ALREADY_PROCESSED never
+    # mint a second invite link). Fail-closed HTTP 503 if durable outbox persistence fails.
     fulfillment_res = None
     committed_sku = str(commit_res.get("sku_id") or "").strip().upper()
-    from app.services.ctwa_fulfillment_service import ALL_ONLINEBOOST_FULFILLMENT_SKUS
+    from app.services.ctwa_fulfillment_service import (
+        ALL_ONLINEBOOST_FULFILLMENT_SKUS,
+        enqueue_onlineboost_fulfillment_outbox,
+    )
     if committed_sku in ALL_ONLINEBOOST_FULFILLMENT_SKUS or str(external_id).startswith("ORD-OB-"):
+        verified_amt = commit_res.get("verified_amount", parsed_amount)
         try:
             from app.services.onlineboost_hybrid_router import onlineboost_hybrid_router
             fulfillment_res = await onlineboost_hybrid_router.fulfill_paid_order(
                 order_id=str(external_id),
-                amount=commit_res.get("verified_amount", parsed_amount),
+                amount=verified_amt,
             )
             logger.info(
                 "[Xendit OnlineBoost Fulfillment] order=%s sku=%s status=%s",
@@ -860,9 +864,50 @@ async def process_xendit_webhook_core(
                 _ob_ful_err,
                 exc_info=True,
             )
-            fulfillment_res = {
-                "status": "FULFILLMENT_PENDING_RETRY",
-                "error_code": "FULFILLMENT_DISPATCH_ERROR",
+            try:
+                outbox_rec = enqueue_onlineboost_fulfillment_outbox(
+                    order_id=str(external_id),
+                    amount=verified_amt,
+                    sku_id=committed_sku,
+                    last_error=str(_ob_ful_err),
+                    retry_count=0,
+                    delay_seconds=60,
+                )
+                fulfillment_res = {
+                    "status": "FULFILLMENT_PENDING_RETRY",
+                    "error_code": "FULFILLMENT_DISPATCH_ERROR",
+                    "durable_recovery_persisted": True,
+                    "outbox_idempotency_key": outbox_rec.get("idempotency_key"),
+                }
+            except Exception as _ob_outbox_err:
+                logger.critical(
+                    "[Xendit OnlineBoost Outbox Fail-Closed] order=%s err=%s",
+                    external_id,
+                    _ob_outbox_err,
+                )
+                return {
+                    "http_status": 503,
+                    "response": {
+                        "status": "FAILED",
+                        "error": "OUTBOX_PERSISTENCE_FAILED",
+                        "error_code": "OUTBOX_PERSISTENCE_FAILED",
+                        "durable_recovery_persisted": False,
+                        "detail": "Settlement committed, but fulfillment and durable retry outbox both failed.",
+                        "external_id": external_id,
+                    },
+                }
+
+        if (fulfillment_res or {}).get("status") == "OUTBOX_PERSISTENCE_FAILED":
+            return {
+                "http_status": 503,
+                "response": {
+                    "status": "FAILED",
+                    "error": "OUTBOX_PERSISTENCE_FAILED",
+                    "error_code": "OUTBOX_PERSISTENCE_FAILED",
+                    "durable_recovery_persisted": False,
+                    "detail": (fulfillment_res or {}).get("error") or "Durable fulfillment outbox persistence failed.",
+                    "external_id": external_id,
+                },
             }
 
     resp_payload: Dict[str, Any] = {
@@ -875,6 +920,8 @@ async def process_xendit_webhook_core(
         resp_payload["fulfillment"] = {
             "status": fulfillment_res.get("status"),
             "error_code": fulfillment_res.get("error_code"),
+            "durable_recovery_persisted": fulfillment_res.get("durable_recovery_persisted"),
+            "outbox_idempotency_key": fulfillment_res.get("outbox_idempotency_key"),
             "idempotency_hit": bool(fulfillment_res.get("idempotency_hit", False)),
         }
 

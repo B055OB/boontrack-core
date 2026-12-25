@@ -530,13 +530,15 @@ async def test_07_onlineboost_nfm_reply_creates_299k_order_and_qris():
         assert x_kw["tenant_id"] == "onlineboost"
         assert x_kw["amount"] == res["total_amount"]
         assert x_kw["metadata"]["sku_id"] == "OB-BATCH1-299K"
-        fake_conn.commit.assert_called_once()
+        # Order-first 2-phase commit: 1) initial PENDING insert, 2) attach QRIS metadata
+        assert fake_conn.commit.call_count == 2
         mock_img.assert_awaited_once()
         mock_capi.assert_awaited_once()
 
-        # Invalid EMVCo QR string fails closed (no static QRIS fallback)
+        # Invalid EMVCo QR string fails closed & marks persisted PENDING order FAILED (no static QRIS fallback)
         onlineboost_hybrid_router.reset_all_state()
         mock_xendit.return_value = {"qr_string": "INVALID_QR"}
+        fake_cursor.execute.reset_mock()
         res_fail = await onlineboost_hybrid_router.process_inbound(
             phone="6281200002223",
             incoming_text="",
@@ -549,6 +551,11 @@ async def test_07_onlineboost_nfm_reply_creates_299k_order_and_qris():
         assert res_fail["success"] is False
         assert res_fail["action"] == "GATEKEEPER_FAILED"
         assert res_fail["order_id"] is None
+        executed_sqls = [str(c.args[0]) for c in fake_cursor.execute.call_args_list]
+        assert any("INSERT INTO orders" in s for s in executed_sqls)
+        assert any("UPDATE orders" in s for s in executed_sqls)
+        upd_call = next(c for c in fake_cursor.execute.call_args_list if "UPDATE orders" in str(c.args[0]))
+        assert upd_call.args[1][0] == "FAILED"
 
 
 # =============================================================================
@@ -862,8 +869,7 @@ def test_11_zero_legacy_249k_on_active_onlineboost_path_and_academy_service_pres
 
 @pytest.mark.asyncio
 async def test_cto_01_02_order_persistence_failure_sends_zero_qris_and_no_success():
-    """CTO #1 & #2: Both Supabase & PG fail (even when Xendit returns valid QRIS) -> 0 QRIS sent, not success."""
-    fake_qr = "00020101021254062985005802ID5909BoonTrack6304FAIL"
+    """CTO #1/#2 & P2 Order-First: Initial DB failure aborts BEFORE calling Xendit (0 orphan QRIS, 0 WA send)."""
     raw_msg = {
         "id": "wamid.NFM_DBFAIL",
         "type": "interactive",
@@ -880,15 +886,7 @@ async def test_cto_01_02_order_persistence_failure_sends_zero_qris_and_no_succes
     with patch.dict(os.environ, _make_valid_allowlist_env(), clear=False), patch(
         "app.services.xendit_service.xendit_service.create_dynamic_qris",
         new_callable=AsyncMock,
-        return_value={
-            "qr_id": "qr_ob_dbfail",
-            "qr_string": fake_qr,
-            "invoice_url": "https://checkout.xendit.co/web/ob_dbfail",
-        },
-    ), patch(
-        "app.services.onlineboost_hybrid_router.generate_qris_png_bytes",
-        return_value=b"\x89PNGFAKE",
-    ), patch(
+    ) as mock_xendit, patch(
         "app.services.onlineboost_hybrid_router.get_supabase",
         return_value=failing_sb,
     ), patch(
@@ -919,8 +917,60 @@ async def test_cto_01_02_order_persistence_failure_sends_zero_qris_and_no_succes
         assert res["action"] != "GATEKEEPER_QRIS_ISSUED"
         assert res["order_id"] is None
         assert res["qris_payload"] == ""
+        mock_xendit.assert_not_called()
         mock_img.assert_not_called()
         mock_txt.assert_not_called()
+        mock_capi.assert_not_called()
+
+    # Case 2: Initial PENDING order persists, Xendit succeeds, metadata attach update fails -> 0 QRIS sent, not success
+    fake_conn = MagicMock()
+    fake_cur = MagicMock()
+    fake_conn.cursor.return_value.__enter__.return_value = fake_cur
+    call_idx = {"n": 0}
+
+    def _conn_seq():
+        call_idx["n"] += 1
+        if call_idx["n"] == 1:
+            return fake_conn
+        raise RuntimeError("postgres lost during metadata update")
+
+    with patch.dict(os.environ, _make_valid_allowlist_env(), clear=False), patch(
+        "app.services.xendit_service.xendit_service.create_dynamic_qris",
+        new_callable=AsyncMock,
+        return_value={
+            "qr_id": "qr_ob_upd_fail",
+            "qr_string": "00020101021254062985005802ID5909BoonTrack6304FAIL",
+            "invoice_url": "https://checkout.xendit.co/web/ob_upd_fail",
+        },
+    ), patch(
+        "app.services.onlineboost_hybrid_router.generate_qris_png_bytes",
+        return_value=b"\x89PNGFAKE",
+    ), patch(
+        "app.services.onlineboost_hybrid_router.get_supabase",
+        return_value=None,
+    ), patch(
+        "app.core.database.get_db_connection",
+        side_effect=_conn_seq,
+    ), patch(
+        "app.services.whatsapp.cloud_api.send_whatsapp_image",
+        new_callable=AsyncMock,
+    ) as mock_img, patch(
+        "app.modules.tracking.capi_dispatcher.capi_dispatcher.dispatch_initiate_checkout",
+        new_callable=AsyncMock,
+    ) as mock_capi:
+        res_upd = await onlineboost_hybrid_router.process_inbound(
+            phone="6281200002222",
+            incoming_text="",
+            raw_msg=raw_msg,
+            phone_number_id=ONLINEBOOST_PHONE_NUMBER_ID,
+            checkout_purpose="ONLINEBOOST_FRONT_PAGE_BATCH1",
+            resolved_canonical_tenant_id=DUMMY_OB_UUID,
+            credential_profile=_make_valid_credential_profile(),
+        )
+        assert res_upd["success"] is False
+        assert res_upd["action"] == "ORDER_PERSISTENCE_FAILED"
+        assert res_upd["order_id"] is None
+        mock_img.assert_not_called()
         mock_capi.assert_not_called()
 
 
@@ -1223,3 +1273,287 @@ async def test_p2_03_historical_249k_replay_preserves_label_and_capi_product_id(
         assert res["status"] == "SUCCESS"
         assert "Kelas Inkubasi CTWA Batch 1" in res["confirmation_message"]
         assert mock_capi.call_args.kwargs["product_ids"] == ["kelas-inkubasi-ctwa-batch-1-scale"]
+
+
+# =============================================================================
+# FINAL AUDIT ACCEPTANCE TESTS (P1 Outbox Recovery & P2 Positive Tenant Check)
+# =============================================================================
+
+@pytest.mark.asyncio
+async def test_p1_durable_fulfillment_outbox_retry_and_idempotency():
+    """P1: Telegram outage enqueues durable outbox row; retry worker fulfills once; replay emits 0 extra invites."""
+    order_id = "ORD-OB-OUTBOX-001"
+    idemp_key = ctwa_fulfillment_service.build_fulfillment_outbox_idempotency_key(order_id)
+    outbox_store: dict[str, dict] = {}
+    stored_order = {
+        "id": order_id,
+        "tenant_id": "e12acd29-6c18-487b-ade7-5422878c1c36",
+        "tenant_slug": "onlineboost",
+        "product_id": ONLINEBOOST_BATCH1_SLUG,
+        "gross_amount": 298555,
+        "customer_name": "Dewi",
+        "customer_phone": "6281200008888",
+        "status": "PAID",
+        "payment_status": "PAID",
+        "metadata": {"sku_id": ONLINEBOOST_BATCH1_SKU},
+    }
+
+    class _FakeOutboxCursor:
+        def __init__(self):
+            self._rows = []
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+        def execute(self, sql, params=None):
+            s = " ".join(str(sql).split())
+            if "INSERT INTO public.payment_outbox_events" in s:
+                row = {
+                    "id": "outbox-row-1",
+                    "idempotency_key": params[5],
+                    "order_id": params[4],
+                    "payload": params[2],
+                    "status": "PENDING",
+                    "delivery_status": "PENDING",
+                    "retry_count": params[7],
+                    "attempt_count": params[6],
+                    "last_error": params[8],
+                }
+                existing = outbox_store.get(row["idempotency_key"])
+                if existing and existing["status"] == "FULFILLED":
+                    self._rows = [dict(existing)]
+                else:
+                    outbox_store[row["idempotency_key"]] = row
+                    self._rows = [dict(row)]
+            elif "FROM public.payment_outbox_events" in s:
+                self._rows = [
+                    dict(r)
+                    for r in outbox_store.values()
+                    if r["status"] in ("PENDING", "FAILED")
+                    and r["delivery_status"] in ("PENDING", "FAILED")
+                ]
+            elif "SET status = 'FULFILLED'" in s:
+                key_or_id = params[-1]
+                for r in outbox_store.values():
+                    if r["idempotency_key"] == key_or_id or r["id"] == key_or_id:
+                        r["status"] = "FULFILLED"
+                        r["delivery_status"] = "DELIVERED"
+                        r["last_error"] = None
+                self._rows = []
+            elif "SET status = 'PENDING'" in s:
+                row_id = params[-1]
+                for r in outbox_store.values():
+                    if r["id"] == row_id:
+                        r["retry_count"] = params[0]
+                        r["delivery_status"] = "FAILED"
+                        r["last_error"] = params[2]
+                self._rows = []
+
+        def fetchone(self):
+            return self._rows[0] if self._rows else None
+
+        def fetchall(self):
+            return list(self._rows)
+
+    class _FakeOutboxConn:
+        def cursor(self, **kwargs):
+            return _FakeOutboxCursor()
+
+        def commit(self):
+            pass
+
+        def rollback(self):
+            pass
+
+        def close(self):
+            pass
+
+    fake_sb = MagicMock()
+    fake_sb.table.return_value.select.return_value.eq.return_value.limit.return_value.execute.return_value = MagicMock(
+        data=[stored_order]
+    )
+    ok_resp = MagicMock()
+    ok_resp.status_code = 200
+    ok_resp.json.return_value = {
+        "ok": True,
+        "result": {"invite_link": "https://t.me/+retry_recovered_link", "member_limit": 1},
+    }
+
+    with patch.dict(
+        os.environ,
+        {"TELEGRAM_ONLINEBOOST_BOT_TOKEN": "123456:dummy_ob_bot_token"},
+        clear=False,
+    ), patch(
+        "app.services.ctwa_fulfillment_service.get_supabase",
+        return_value=fake_sb,
+    ), patch(
+        "app.core.database.get_db_connection",
+        side_effect=lambda: _FakeOutboxConn(),
+    ), patch(
+        "app.services.whatsapp.cloud_api.send_whatsapp_text",
+        new_callable=AsyncMock,
+    ), patch(
+        "app.modules.tracking.capi_dispatcher.capi_dispatcher.dispatch_purchase",
+        new_callable=AsyncMock,
+    ), patch(
+        "httpx.AsyncClient.post",
+        new_callable=AsyncMock,
+        side_effect=[RuntimeError("telegram 502 outage"), ok_resp],
+    ) as mock_tg:
+        # 1. Initial call during Telegram outage MUST durably enqueue outbox row (not swallow!)
+        r1 = await ctwa_fulfillment_service.fulfill_onlineboost_ctwa_order(
+            order_id=order_id,
+            amount=298555,
+        )
+        assert r1["status"] == "PENDING_TELEGRAM_LINK"
+        assert r1["durable_recovery_persisted"] is True
+        assert r1["outbox_idempotency_key"] == idemp_key
+        assert idemp_key in outbox_store
+        assert outbox_store[idemp_key]["status"] == "PENDING"
+        assert "Telegram Bot API failed to generate verified invite link" in (outbox_store[idemp_key]["last_error"] or "")
+
+        # 2. Retry worker executes when Telegram recovers -> mints invite once & marks FULFILLED
+        w1 = await ctwa_fulfillment_service.process_pending_onlineboost_fulfillments()
+        assert w1["processed"] == 1
+        assert w1["fulfilled"] == 1
+        assert outbox_store[idemp_key]["status"] == "FULFILLED"
+        assert outbox_store[idemp_key]["delivery_status"] == "DELIVERED"
+        assert mock_tg.await_count == 2  # 1 failed attempt + 1 succeeded attempt
+
+        # 3. Running retry worker again & replaying fulfillment produce ZERO additional Telegram invites
+        w2 = await ctwa_fulfillment_service.process_pending_onlineboost_fulfillments()
+        assert w2["processed"] == 0
+        r_replay = await ctwa_fulfillment_service.fulfill_onlineboost_ctwa_order(
+            order_id=order_id,
+            amount=298555,
+        )
+        assert r_replay["status"] == "SUCCESS"
+        assert r_replay["idempotency_hit"] is True
+        assert mock_tg.await_count == 2
+
+    # 4. If BOTH Telegram AND durable outbox persistence fail, active webhook MUST return 503 (never 200 SUCCESS)
+    from types import SimpleNamespace
+    from app.routes import xendit as xendit_route
+
+    payload = {
+        "id": "evt_ob_outbox_fail",
+        "external_id": "ORD-OB-OUTBOX-FAIL",
+        "status": "PAID",
+        "currency": "IDR",
+        "amount": 298555,
+    }
+    persisted_order = {
+        "order_id": "ORD-OB-OUTBOX-FAIL",
+        "canonical_tenant_id": DUMMY_OB_UUID,
+        "tenant_slug": "onlineboost",
+        "gross_amount": 298555,
+        "sku_id": "OB-BATCH1-299K",
+        "tenant_metadata": {},
+        "order_metadata": {"sku_id": "OB-BATCH1-299K"},
+    }
+    fake_cred = SimpleNamespace(
+        canonical_tenant_id=DUMMY_OB_UUID,
+        credential_profile_id=DUMMY_OB_PROFILE_ID,
+        expected_provider_account_id=DUMMY_OB_ACCOUNT_ID,
+        matched_secret_version_id="v1",
+    )
+    fake_cap = SimpleNamespace(order_id="ORD-OB-OUTBOX-FAIL", verified_amount=298555)
+    with patch.object(
+        xendit_route, "_lookup_persisted_order_sync", return_value=persisted_order
+    ), patch.object(
+        xendit_route.CredentialProfileMapper,
+        "resolve_and_verify_callback_secret",
+        return_value=fake_cred,
+    ), patch.object(
+        xendit_route.TrustedSettlementVerificationBoundary,
+        "verify_pg_webhook_and_issue_capability",
+        return_value=fake_cap,
+    ), patch.object(
+        xendit_route, "_get_provenance_signer_and_verifier", return_value=(MagicMock(), MagicMock())
+    ), patch.object(
+        xendit_route,
+        "commit_verified_settlement_transaction",
+        return_value={"status": "PERSISTED", "sku_id": "OB-BATCH1-299K", "verified_amount": 298555},
+    ), patch.object(
+        xendit_route.xendit_service, "mark_settled"
+    ), patch(
+        "app.services.onlineboost_hybrid_router.onlineboost_hybrid_router.fulfill_paid_order",
+        new_callable=AsyncMock,
+        return_value={
+            "status": "OUTBOX_PERSISTENCE_FAILED",
+            "error_code": "OUTBOX_PERSISTENCE_FAILED",
+            "durable_recovery_persisted": False,
+        },
+    ):
+        wh_res = await xendit_route.process_xendit_webhook_core(
+            payload, {"x-callback-token": "tok"}, raw_body=json.dumps(payload)
+        )
+        assert wh_res["http_status"] == 503
+        assert wh_res["response"]["error_code"] == "OUTBOX_PERSISTENCE_FAILED"
+        assert wh_res["response"]["durable_recovery_persisted"] is False
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("hist_tenant_id", "hist_tenant_slug", "should_pass_tenant_gate"),
+    [
+        ("", "", False),
+        ("99999999-9999-9999-9999-999999999999", "", False),
+        ("", "other-tenant", False),
+        ("99999999-9999-9999-9999-999999999999", "onlineboost", False),
+        ("e12acd29-6c18-487b-ade7-5422878c1c36", "other-tenant", False),
+        ("e12acd29-6c18-487b-ade7-5422878c1c36", "onlineboost", True),
+        ("", "onlineboost", True),
+        ("e12acd29-6c18-487b-ade7-5422878c1c36", "", True),
+    ],
+)
+async def test_p2_legacy_249k_rejects_empty_or_wrong_tenant_positively(
+    hist_tenant_id, hist_tenant_slug, should_pass_tenant_gate
+):
+    """P2: Legacy OB-BATCH1-249K requires POSITIVE OnlineBoost tenant_id/tenant_slug with zero conflicts."""
+    import httpx
+    from fastapi import FastAPI
+    from app.core.security.payment_auth_guard import PaymentAuthorizationError
+    from app.routes import payment as payment_route
+
+    app = FastAPI()
+    app.include_router(payment_route.payment_router)
+
+    fake_conn = MagicMock()
+    fake_cur = MagicMock()
+    fake_cur.fetchone.return_value = (
+        "ORD-HIST-TENANT-TEST",
+        hist_tenant_id,
+        hist_tenant_slug,
+        "kelas-inkubasi-ctwa-batch-1-scale",
+        248900,
+        {"sku_id": "OB-BATCH1-249K"},
+    )
+    fake_conn.cursor.return_value.__enter__.return_value = fake_cur
+
+    with patch.object(payment_route, "get_db_connection", return_value=fake_conn), patch(
+        "app.core.security.payment_auth_guard.verify_stage2_payment_initiation_request",
+        side_effect=PaymentAuthorizationError(message="Reached HMAC gate", error_code="HMAC_GATE_REACHED"),
+    ) as mock_hmac:
+        transport = httpx.ASGITransport(app=app)
+        async with httpx.AsyncClient(transport=transport, base_url="http://testserver") as client:
+            resp = await client.post(
+                "/api/v1/payments/qris/create",
+                headers={"Idempotency-Key": "ik-legacy-tenant-check"},
+                json={
+                    "tenant_slug": "onlineboost",
+                    "external_id": "ORD-HIST-TENANT-TEST",
+                    "amount": 249000,
+                    "product_name": "OB-BATCH1-249K",
+                },
+            )
+        if should_pass_tenant_gate:
+            assert mock_hmac.call_count == 1
+            assert resp.json()["detail"]["error_code"] == "HMAC_GATE_REACHED"
+        else:
+            assert resp.status_code == 403
+            assert resp.json()["detail"]["error_code"] == "LEGACY_SKU_RETIRED"
+            assert mock_hmac.call_count == 0

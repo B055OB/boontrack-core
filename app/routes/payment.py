@@ -503,7 +503,8 @@ async def create_dynamic_qris_endpoint(
         sku = "OB-BATCH1-299K"
     elif "OB-BATCH1-249K" in sku_upper:
         # P2-02: Legacy SKU OB-BATCH1-249K is strictly retired for new orders.
-        # Allow ONLY when an existing historical OB-BATCH1-249K order is verified in DB.
+        # Require POSITIVE identity validation of canonical OnlineBoost tenant_id or tenant_slug.
+        CANONICAL_ONLINEBOOST_TENANT_ID = "e12acd29-6c18-487b-ade7-5422878c1c36"
         is_verified_historical = False
         try:
             conn_hist = get_db_connection()
@@ -511,7 +512,7 @@ async def create_dynamic_qris_endpoint(
                 with conn_hist.cursor() as cur_hist:
                     cur_hist.execute(
                         """
-                        SELECT id, tenant_slug, product_id, gross_amount, metadata
+                        SELECT id, tenant_id, tenant_slug, product_id, gross_amount, metadata
                         FROM public.orders
                         WHERE id = %s
                         LIMIT 1;
@@ -521,26 +522,42 @@ async def create_dynamic_qris_endpoint(
                     hist_row = cur_hist.fetchone()
                 if hist_row:
                     if isinstance(hist_row, dict):
+                        h_tenant_id = str(hist_row.get("tenant_id") or "").strip().lower()
                         h_slug = str(hist_row.get("tenant_slug") or "").strip().lower()
                         h_prod = str(hist_row.get("product_id") or "").strip().lower()
                         h_amt = hist_row.get("gross_amount")
                         h_meta = hist_row.get("metadata") or {}
                     else:
-                        h_slug = str(hist_row[1] or "").strip().lower()
-                        h_prod = str(hist_row[2] or "").strip().lower()
-                        h_amt = hist_row[3]
-                        h_meta = hist_row[4] or {}
+                        h_tenant_id = str(hist_row[1] or "").strip().lower()
+                        h_slug = str(hist_row[2] or "").strip().lower()
+                        h_prod = str(hist_row[3] or "").strip().lower()
+                        h_amt = hist_row[4]
+                        h_meta = hist_row[5] or {}
                     if isinstance(h_meta, str):
                         try:
                             h_meta = json.loads(h_meta)
                         except Exception:
                             h_meta = {}
-                    h_sku = str((h_meta if isinstance(h_meta, dict) else {}).get("sku_id") or (h_meta if isinstance(h_meta, dict) else {}).get("sku") or "").strip().upper()
+                    h_sku = str(
+                        (h_meta if isinstance(h_meta, dict) else {}).get("sku_id")
+                        or (h_meta if isinstance(h_meta, dict) else {}).get("sku")
+                        or ""
+                    ).strip().upper()
                     try:
                         h_amt_int = int(round(float(h_amt)))
                     except (TypeError, ValueError):
                         h_amt_int = 0
-                    tenant_ok = (not h_slug) or (h_slug == str(target_tenant).strip().lower())
+                    # Strict positive check: at least one canonical identifier matches OnlineBoost,
+                    # and neither identifier (when populated) may contradict OnlineBoost.
+                    has_positive_id = (
+                        h_tenant_id == CANONICAL_ONLINEBOOST_TENANT_ID
+                        or h_slug == "onlineboost"
+                    )
+                    no_id_conflict = (
+                        (not h_tenant_id or h_tenant_id == CANONICAL_ONLINEBOOST_TENANT_ID)
+                        and (not h_slug or h_slug == "onlineboost")
+                    )
+                    tenant_ok = bool(has_positive_id and no_id_conflict)
                     sku_ok = (h_sku == "OB-BATCH1-249K") or (h_prod == "kelas-inkubasi-ctwa-batch-1-scale")
                     amt_ok = 248000 <= h_amt_int <= 249000
                     is_verified_historical = bool(tenant_ok and sku_ok and amt_ok)

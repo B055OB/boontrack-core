@@ -625,44 +625,6 @@ class OnlineBoostHybridRouter:
         now = datetime.now(timezone.utc)
         now_iso = now.isoformat()
 
-        xendit_qr_res: Dict[str, Any] = {}
-        try:
-            xendit_qr_res = await xendit_service.create_dynamic_qris(
-                external_id=order_id,
-                amount=total_amount,
-                tenant_id=ONLINEBOOST_TENANT_SLUG,
-                customer_phone=clean_phone,
-                metadata={
-                    "product_name": ONLINEBOOST_BATCH1_NAME,
-                    "product_slug": ONLINEBOOST_BATCH1_SLUG,
-                    "sku_id": ONLINEBOOST_BATCH1_SKU,
-                    "customer_name": clean_name,
-                    "ctwa_clid": ctwa_clid,
-                },
-            )
-        except Exception as x_err:
-            logger.warning("[ONLINEBOOST_ROUTER] Xendit create_dynamic_qris error: %s", x_err)
-            xendit_qr_res = {}
-
-        qris_payload = str((xendit_qr_res or {}).get("qr_string") or "").strip()
-        if not qris_payload or not qris_payload.startswith("000201"):
-            session["current_state"] = "STATE_QRIS_FAILED"
-            return {
-                "status": "QRIS_GENERATION_FAILED",
-                "error": "Failed to acquire authoritative dynamic QRIS from payment gateway",
-                "order_id": None,
-                "total_amount": total_amount,
-                "qris_payload": "",
-                "caption": (
-                    f"Mohon maaf Kak {clean_name}, gerbang pembayaran resmi sedang mengalami kendala. "
-                    f"Silakan coba kembali atau kunjungi {ONLINEBOOST_LANDING_PAGE_URL}."
-                ),
-            }
-
-        invoice_url = str((xendit_qr_res or {}).get("invoice_url") or "").strip()
-        alternate_url = invoice_url or ONLINEBOOST_LANDING_PAGE_URL
-        qr_png_bytes = generate_qris_png_bytes(qris_payload)
-
         from app.services.referral_attribution_service import get_attribution_snapshot_for_order
 
         attr_snapshot = get_attribution_snapshot_for_order(session)
@@ -676,18 +638,16 @@ class OnlineBoostHybridRouter:
             "product_slug": ONLINEBOOST_BATCH1_SLUG,
             "sku_id": ONLINEBOOST_BATCH1_SKU,
             "sku": ONLINEBOOST_BATCH1_SKU,
-            "qris_payload": qris_payload,
-            "qr_id": (xendit_qr_res or {}).get("qr_id"),
-            "invoice_url": invoice_url,
-            "alternate_checkout_url": alternate_url,
             "payment_provider": "XENDIT",
+            "payment_stage": "INITIATING",
             "ctwa_clid": ctwa_clid,
         }
         if attr_snapshot:
             order_metadata.update(attr_snapshot)
 
-        # P1-01: Persist canonical PENDING order to authoritative DB (Supabase / PostgreSQL)
-        # STRICTLY BEFORE sending QRIS image/link, updating session state, or firing CAPI.
+        # P2 (Order-First): Persist canonical PENDING order to authoritative DB
+        # STRICTLY BEFORE calling xendit_service.create_dynamic_qris() so DB failures
+        # never leave orphaned payment objects in Xendit.
         persisted_supabase = False
         persisted_pg = False
 
@@ -713,7 +673,7 @@ class OnlineBoostHybridRouter:
                 if sb_res is not None:
                     persisted_supabase = True
             except Exception as sb_err:
-                logger.warning("[ONLINEBOOST_ROUTER] Supabase order insert error: %s", sb_err)
+                logger.warning("[ONLINEBOOST_ROUTER] Supabase initial order insert error: %s", sb_err)
 
         try:
             from app.core.database import get_db_connection
@@ -755,25 +715,144 @@ class OnlineBoostHybridRouter:
                 except Exception:
                     pass
         except Exception as pg_err:
-            logger.warning("[ONLINEBOOST_ROUTER] Postgres order insert error: %s", pg_err)
+            logger.warning("[ONLINEBOOST_ROUTER] Postgres initial order insert error: %s", pg_err)
 
         if not (persisted_supabase or persisted_pg):
             logger.error(
                 "[ONLINEBOOST_ROUTER CRITICAL] Failed to persist canonical PENDING order %s "
-                "to both Supabase and PostgreSQL. Aborting QRIS dispatch (fail-closed).",
+                "to both Supabase and PostgreSQL. Aborting BEFORE Xendit call (0 orphan payment).",
                 order_id,
             )
             session["current_state"] = "STATE_ORDER_PERSISTENCE_FAILED"
             return {
                 "status": "ORDER_PERSISTENCE_FAILED",
                 "error_code": "ORDER_PERSISTENCE_FAILED",
-                "error": "Failed to persist canonical PENDING order before dispatching QRIS.",
+                "error": "Failed to persist canonical PENDING order before calling payment provider.",
                 "order_id": None,
                 "total_amount": total_amount,
                 "qris_payload": "",
                 "caption": (
                     f"Mohon maaf Kak {clean_name}, pencatatan pesanan sedang mengalami kendala sementara "
                     "sehingga kode QRIS belum kami terbitkan. Silakan coba kembali beberapa saat lagi."
+                ),
+            }
+
+        def _update_persisted_order(new_status: str, new_meta: Dict[str, Any]) -> bool:
+            upd_sb = False
+            upd_pg = False
+            if sb and persisted_supabase:
+                try:
+                    sb.table("orders").update(
+                        {
+                            "status": new_status,
+                            "metadata": new_meta,
+                            "updated_at": datetime.now(timezone.utc).isoformat(),
+                        }
+                    ).eq("id", order_id).execute()
+                    upd_sb = True
+                except Exception as sb_upd_err:
+                    logger.warning("[ONLINEBOOST_ROUTER] Supabase order update error: %s", sb_upd_err)
+            if persisted_pg:
+                try:
+                    from app.core.database import get_db_connection as _get_conn
+
+                    conn_u = _get_conn()
+                    try:
+                        with conn_u.cursor() as cur_u:
+                            cur_u.execute(
+                                """
+                                UPDATE orders
+                                SET status = %s,
+                                    metadata = %s,
+                                    updated_at = NOW()
+                                WHERE id = %s;
+                                """,
+                                (new_status, json.dumps(new_meta), order_id),
+                            )
+                            conn_u.commit()
+                            upd_pg = True
+                    finally:
+                        try:
+                            conn_u.close()
+                        except Exception:
+                            pass
+                except Exception as pg_upd_err:
+                    logger.warning("[ONLINEBOOST_ROUTER] Postgres order update error: %s", pg_upd_err)
+            return upd_sb or upd_pg
+
+        # Phase 2: Invoke Xendit Dynamic QRIS ONLY after canonical PENDING order exists in DB.
+        xendit_qr_res: Dict[str, Any] = {}
+        xendit_err_msg = ""
+        try:
+            xendit_qr_res = await xendit_service.create_dynamic_qris(
+                external_id=order_id,
+                amount=total_amount,
+                tenant_id=ONLINEBOOST_TENANT_SLUG,
+                customer_phone=clean_phone,
+                metadata={
+                    "product_name": ONLINEBOOST_BATCH1_NAME,
+                    "product_slug": ONLINEBOOST_BATCH1_SLUG,
+                    "sku_id": ONLINEBOOST_BATCH1_SKU,
+                    "customer_name": clean_name,
+                    "ctwa_clid": ctwa_clid,
+                },
+            )
+        except Exception as x_err:
+            xendit_err_msg = str(x_err)
+            logger.warning("[ONLINEBOOST_ROUTER] Xendit create_dynamic_qris error: %s", x_err)
+            xendit_qr_res = {}
+
+        qris_payload = str((xendit_qr_res or {}).get("qr_string") or "").strip()
+        if not qris_payload or not qris_payload.startswith("000201"):
+            failed_meta = {
+                **order_metadata,
+                "payment_stage": "QRIS_GENERATION_FAILED",
+                "payment_error": xendit_err_msg or "Invalid or empty EMVCo QR payload from Xendit",
+            }
+            _update_persisted_order("FAILED", failed_meta)
+            session["current_state"] = "STATE_QRIS_FAILED"
+            return {
+                "status": "QRIS_GENERATION_FAILED",
+                "error": "Failed to acquire authoritative dynamic QRIS from payment gateway",
+                "order_id": None,
+                "total_amount": total_amount,
+                "qris_payload": "",
+                "caption": (
+                    f"Mohon maaf Kak {clean_name}, gerbang pembayaran resmi sedang mengalami kendala. "
+                    f"Silakan coba kembali atau kunjungi {ONLINEBOOST_LANDING_PAGE_URL}."
+                ),
+            }
+
+        invoice_url = str((xendit_qr_res or {}).get("invoice_url") or "").strip()
+        alternate_url = invoice_url or ONLINEBOOST_LANDING_PAGE_URL
+        qr_png_bytes = generate_qris_png_bytes(qris_payload)
+
+        order_metadata.update(
+            {
+                "qris_payload": qris_payload,
+                "qr_id": (xendit_qr_res or {}).get("qr_id"),
+                "invoice_url": invoice_url,
+                "alternate_checkout_url": alternate_url,
+                "payment_stage": "QRIS_ISSUED",
+            }
+        )
+        if not _update_persisted_order("PENDING", order_metadata):
+            logger.error(
+                "[ONLINEBOOST_ROUTER CRITICAL] Failed attaching Xendit QRIS metadata to order %s. "
+                "Aborting QRIS dispatch (fail-closed).",
+                order_id,
+            )
+            session["current_state"] = "STATE_ORDER_PERSISTENCE_FAILED"
+            return {
+                "status": "ORDER_PERSISTENCE_FAILED",
+                "error_code": "ORDER_PERSISTENCE_FAILED",
+                "error": "Failed to persist payment metadata on canonical order before dispatching QRIS.",
+                "order_id": None,
+                "total_amount": total_amount,
+                "qris_payload": "",
+                "caption": (
+                    f"Mohon maaf Kak {clean_name}, pembaruan data pembayaran sedang mengalami kendala sementara "
+                    "sehingga kode QRIS belum kami kirimkan. Silakan coba kembali beberapa saat lagi."
                 ),
             }
 

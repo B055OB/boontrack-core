@@ -1284,9 +1284,10 @@ jobs:
       PAYMENT_INTERNAL_HMAC_KEYRING_JSON: '{"p3d-test-hmac-v1": {"key_id": "p3d-test-hmac-v1", "secret": "p3d_test_ephemeral_internal_hmac_secret_key_64chars_0123456789abcdef", "status": "ACTIVE", "bound_principal": "service:core:payment_outbox_dispatcher"}}'
 
     steps:
-      - name: Checkout Code at Exact Commit SHA
+      - name: Checkout Code at Exact PR Head Commit SHA
         uses: actions/checkout@v4
         with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
           fetch-depth: 0
 
       - name: Set up Python 3.12
@@ -1302,22 +1303,46 @@ jobs:
           pip install --no-deps aiogram==2.25.2
           pip install pytest pytest-asyncio pytest-cov
 
-      - name: Verify PR Head Provenance & OTP Outbound Zero-Diff Freeze
+      - name: Verify Exact PR Head SHA Provenance & OTP Outbound Zero-Diff Freeze
         run: |
           set -euo pipefail
-          echo "PR_HEAD_SHA=${{ github.event.pull_request.head.sha }}" >> "$GITHUB_ENV"
-          echo "PR_BASE_SHA=${{ github.event.pull_request.base.sha }}" >> "$GITHUB_ENV"
+          PR_HEAD_SHA="${{ github.event.pull_request.head.sha }}"
+          MERGE_CANDIDATE_SHA="${{ github.sha }}"
+          ACTUAL_TESTED_HEAD="$(git rev-parse HEAD)"
           BASE_REF="${{ github.event.pull_request.base.sha }}"
           if [ -z "$BASE_REF" ]; then
             BASE_REF="origin/main"
           fi
-          echo "Checking 0-diff OTP outbound freeze against: $BASE_REF"
+
+          echo "PR_HEAD_SHA=${PR_HEAD_SHA}" >> "$GITHUB_ENV"
+          echo "PR_BASE_SHA=${BASE_REF}" >> "$GITHUB_ENV"
+          echo "MERGE_CANDIDATE_SHA=${MERGE_CANDIDATE_SHA}" >> "$GITHUB_ENV"
+
+          {
+            echo "=== WABA HYBRID AUDIT PROVENANCE ==="
+            echo "EVENT_NAME=${{ github.event_name }}"
+            echo "PR_HEAD_SHA=${PR_HEAD_SHA}"
+            echo "MERGE_CANDIDATE_SHA=${MERGE_CANDIDATE_SHA}"
+            echo "ACTUAL_TESTED_HEAD=${ACTUAL_TESTED_HEAD}"
+            echo "PR_BASE_SHA=${BASE_REF}"
+          } | tee /tmp/waba_hybrid_provenance.log
+
+          if [ "${{ github.event_name }}" = "pull_request" ]; then
+            if [ -z "$PR_HEAD_SHA" ] || [ "$ACTUAL_TESTED_HEAD" != "$PR_HEAD_SHA" ]; then
+              echo "❌ FAIL-CLOSED: Checked-out HEAD ($ACTUAL_TESTED_HEAD) != PR_HEAD_SHA ($PR_HEAD_SHA)!" | tee -a /tmp/waba_hybrid_provenance.log >&2
+              exit 1
+            fi
+            echo "PROVENANCE_HEAD_ASSERT=PASS" | tee -a /tmp/waba_hybrid_provenance.log
+          fi
+
+          echo "Checking 0-diff OTP outbound freeze against: $BASE_REF" | tee -a /tmp/waba_hybrid_provenance.log
           DIFF_OUT=$(git diff "$BASE_REF" -- app/services/whatsapp/cloud_api.py app/services/whatsapp/credentials.py)
           if [ -n "$DIFF_OUT" ]; then
-            echo "❌ FAIL-CLOSED: OTP outbound freeze violated!" >&2
+            echo "❌ FAIL-CLOSED: OTP outbound freeze violated!" | tee -a /tmp/waba_hybrid_provenance.log >&2
             echo "$DIFF_OUT" >&2
             exit 1
           fi
+          echo "OTP_OUTBOUND_FREEZE=0-LINE-DIFF-PASS" | tee -a /tmp/waba_hybrid_provenance.log
           echo "✅ OTP outbound freeze verified (0-line diff)."
 
       - name: Bind Disposable PostgreSQL Container CIDR for Isolation Guard
@@ -1341,18 +1366,30 @@ jobs:
           test ! -f .env
           python scripts/init_test_postgres_schema.py
 
-      - name: Run Dedicated WABA Hybrid Dual Routers Suite
+      - name: Assert Tested HEAD Matches PR Head & Run Dedicated WABA Hybrid Suite
         run: |
-          set -o pipefail
-          echo "=== WABA Hybrid Dual Routers Suite (HEAD=$(git rev-parse HEAD)) ===" | tee /tmp/waba_hybrid_test_results.log
+          set -euo pipefail
+          ACTUAL_HEAD="$(git rev-parse HEAD)"
+          if [ "${{ github.event_name }}" = "pull_request" ] && [ "$ACTUAL_HEAD" != "${{ github.event.pull_request.head.sha }}" ]; then
+            echo "❌ FAIL-CLOSED: Pre-pytest HEAD ($ACTUAL_HEAD) != PR_HEAD_SHA (${{ github.event.pull_request.head.sha }})" >&2
+            exit 1
+          fi
+          {
+            cat /tmp/waba_hybrid_provenance.log
+            echo "=== WABA Hybrid Dual Routers Suite (HEAD=${ACTUAL_HEAD}) ==="
+          } | tee /tmp/waba_hybrid_test_results.log
           python -m pytest \
             tests/test_waba_hybrid_dual_routers.py \
             -v -ra --tb=short 2>&1 | tee -a /tmp/waba_hybrid_test_results.log
+          echo "=== PYTEST SUMMARY ===" | tee -a /tmp/waba_hybrid_test_results.log
+          grep -E "(passed|failed|error|skipped)" /tmp/waba_hybrid_test_results.log | tail -n 5 | tee -a /tmp/waba_hybrid_provenance.log || true
 
-      - name: Upload WABA Hybrid Audit Test Log
+      - name: Upload WABA Hybrid Audit Test Log & Provenance Evidence
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: waba-hybrid-dual-routers-logs-${{ github.sha }}
-          path: /tmp/waba_hybrid_test_results.log
+          name: waba-hybrid-dual-routers-logs-${{ github.event.pull_request.head.sha || github.sha }}
+          path: |
+            /tmp/waba_hybrid_provenance.log
+            /tmp/waba_hybrid_test_results.log
           retention-days: 7
