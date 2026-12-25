@@ -1219,8 +1219,32 @@ jobs:
           retention-days: 7
 
   waba-hybrid-dual-routers-audit:
-    name: WABA Hybrid Dual Routers & OTP Freeze Audit (PR #62)
+    name: "WABA Hybrid Dual Routers & OTP Freeze Audit (PR #62)"
     runs-on: ubuntu-latest
+
+    services:
+      postgres:
+        image: postgres:15
+        env:
+          POSTGRES_USER: test_user
+          POSTGRES_PASSWORD: test_password
+          POSTGRES_DB: test_boontrack
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd pg_isready
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 5
+      redis:
+        image: redis:7-alpine
+        ports:
+          - 6379:6379
+        options: >-
+          --health-cmd "redis-cli ping"
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 5
 
     env:
       APP_ENV: test
@@ -1229,6 +1253,7 @@ jobs:
       BOONTRACK_ENV: test
       CI: "true"
       TEST_STRICT_DB_GUARD: "1"
+      TEST_REQUIRE_DISPOSABLE_SERVICES: "1"
       POSTGRES_HOST: 127.0.0.1
       POSTGRES_PORT: 5432
       POSTGRES_DB: test_boontrack
