@@ -35,12 +35,12 @@ _ISSUED_TELEGRAM_LINKS_CACHE: Dict[str, str] = {}
 
 
 def format_idr(amount: Any) -> str:
-    """Format angka nominal Rupiah (misal: 248.875)."""
+    """Format angka nominal Rupiah (misal: 298.875)."""
     try:
         val = int(float(amount or 0))
         return f"{val:,}".replace(",", ".")
     except Exception:
-        return str(amount or "249.000")
+        return str(amount or "299.000")
 
 
 async def create_telegram_single_use_invite_link(
@@ -220,7 +220,7 @@ async def fulfill_onlineboost_ctwa_order(
     resolved_amount = (
         amount
         if amount is not None
-        else (order_record.get("gross_amount") or order_record.get("total_amount") or 249000)
+        else (order_record.get("gross_amount") or order_record.get("total_amount") or 299000)
     )
     amt_formatted = format_idr(resolved_amount)
 
@@ -340,7 +340,7 @@ async def fulfill_onlineboost_ctwa_order(
             _ISSUED_TELEGRAM_LINKS_CACHE.get(f"{order_id}_DELIVERED")
             or (order_record.get("metadata") or {}).get("fulfillment_status") == "DELIVERED"
         )
-        product_label = "Kelas Inkubasi CTWA Batch 1"
+        product_label = "OnlineBoost Founding Batch 1"
 
         if is_already_delivered:
             confirmation_message = (
@@ -491,7 +491,7 @@ async def fulfill_onlineboost_ctwa_order(
         logger.warning(f"[CTWA FULFILLMENT] Failed to record telegram_single_use_tokens: {_tok_err}")
 
     # 3. Susun Teks Konfirmasi Resmi Sesuai Spesifikasi Prompt
-    product_label = "Kelas Inkubasi CTWA Batch 1"
+    product_label = "OnlineBoost Founding Batch 1"
 
     confirmation_message = (
         f"Selamat Kak {resolved_name}! Pembayaran sebesar Rp{amt_formatted} untuk {product_label} telah BERHASIL diverifikasi ✅\n\n"
@@ -521,7 +521,7 @@ async def fulfill_onlineboost_ctwa_order(
                 tenant_id=tenant_id,
                 phone=clean_phone,
                 total_amount=float(resolved_amount),
-                product_ids=["kelas-inkubasi-ctwa-batch-1-scale"],
+                product_ids=["tiket-inkubasi-onlineboost-batch-1"],
                 order_id=str(order_id),
                 ctwa_clid=ctwa_clid or order_record.get("ctwa_clid"),
             )

@@ -1611,8 +1611,8 @@ class TenantWebhookRouter:
         clean_text, raw_ref_code = extract_referral_marker(incoming_text.strip())
         if raw_ref_code and tenant_slug == "onlineboost":
             try:
-                from app.services.academy_service import academy_bot
-                sess = academy_bot.get_session(sender_phone)
+                from app.services.onlineboost_hybrid_router import onlineboost_hybrid_router
+                sess = onlineboost_hybrid_router.get_session(sender_phone)
                 apply_referral_attribution_to_session(sess, raw_ref_code, tenant_id="onlineboost")
             except Exception:
                 pass
@@ -1665,8 +1665,12 @@ class TenantWebhookRouter:
 
             # Reset conversation sessions across session stores
             try:
-                from app.services.academy_service import academy_bot
-                if str(tenant_slug).strip().lower() in ("onlineboost", "boon"):
+                clean_t_slug = str(tenant_slug).strip().lower()
+                if clean_t_slug == "onlineboost":
+                    from app.services.onlineboost_hybrid_router import onlineboost_hybrid_router
+                    onlineboost_hybrid_router.reset_session(sender_phone)
+                elif clean_t_slug == "boon":
+                    from app.services.academy_service import academy_bot
                     academy_bot.reset_session(sender_phone)
             except Exception:
                 pass
@@ -1935,111 +1939,86 @@ class TenantWebhookRouter:
             logger.error(f"[TENANT_ACADEMY_CHECKOUT_GUARD_ERROR] {_guard_err}", exc_info=True)
 
         # =====================================================================
-        # 1.45. WHATSAPP FLOWS SUBMISSION (nfm_reply) DIRECT ORCHESTRATION
+        # 1.45. ONLINEBOOST ATOMIC REPLACEMENT — SINGLE OnlineBoostHybridRouter
+        # Replaces both legacy academy_bot and ctwa_state_engine for tenant
+        # 'onlineboost' (both nfm_reply submissions and all text messages).
         # =====================================================================
         is_flow_reply = (
             isinstance(raw_msg, dict)
             and raw_msg.get("type") == "interactive"
             and (raw_msg.get("interactive") or {}).get("type") == "nfm_reply"
         )
-        if is_flow_reply and tenant_slug == "onlineboost":
-            trace.log_step("TenantFlowReplyRouter", f"Flow submission (nfm_reply) detected from {sender_phone} on tenant '{tenant_slug}'")
-            try:
-                from app.services.ctwa_state_engine import ctwa_state_engine
-                ctwa_res = await ctwa_state_engine.process_turn(
-                    phone=sender_phone,
-                    incoming_text=clean_text,
-                    sender_name=contact_name,
-                    raw_msg=raw_msg,
-                    phone_number_id=phone_number_id,
-                )
-                if ctwa_res:
-                    res = {
-                        "status": ctwa_res.get("status") or ("success" if ctwa_res.get("success", True) else "rejected"),
-                        "purpose": "TENANT_SALES",
-                        "tenant": "onlineboost",
-                        "action": ctwa_res.get("action"),
-                        "error_code": ctwa_res.get("error_code"),
-                        "reply": ctwa_res.get("reply"),
-                        "order_id": ctwa_res.get("order_id"),
-                        "total_amount": ctwa_res.get("total_amount"),
-                    }
-                    trace.early_return = True
-                    trace.response_status = 200
-                    trace.response_payload = res
-                    return res
-            except Exception as _flow_err:
-                logger.error(f"[TENANT_FLOW_REPLY_ERROR] {_flow_err}", exc_info=True)
-
-        # =====================================================================
-        # 1.5. BOONTRACK ACADEMY: WARM LAUNCH ALUMNI STATE MACHINE (STATE 0 & 1)
-        # =====================================================================
-        try:
-            from app.services.academy_service import (
-                AcademyDirectCheckoutDisabledError,
-                academy_bot,
-                build_academy_checkout_disabled_response,
-                is_academy_trigger_message,
-            )
-            if is_academy_trigger_message(clean_text, tenant_id=tenant_slug) or academy_bot.is_in_active_flow(sender_phone, tenant_id=tenant_slug):
-                try:
-                    academy_res = await academy_bot.process_inbound(
-                        sender_phone=sender_phone,
-                        incoming_text=clean_text,
-                        contact_name=contact_name,
-                        phone_number_id=phone_number_id,
-                        tenant_id=tenant_slug,
-                        raw_msg=raw_msg,
-                    )
-                except AcademyDirectCheckoutDisabledError:
-                    academy_res = build_academy_checkout_disabled_response(
-                        tenant_id=tenant_slug,
-                        channel="TENANT_WEBHOOK_ROUTER",
-                        purpose="TENANT_SALES",
-                    )
-                if academy_res and academy_res.get("handled"):
-                    trace.log_step("TenantAcademyBot", f"Handled by Academy State Machine: State {academy_res.get('state')}")
-                    trace.early_return = True
-                    trace.response_status = 200
-                    trace.response_payload = academy_res
-                    return academy_res
-        except Exception as _acad_err:
-            logger.error(f"[TENANT_ACADEMY_BOT_ERROR] {_acad_err}", exc_info=True)
-
-        # =====================================================================
-        # 1.6. ONLINEBOOST: CTWA FUNNEL (SINGLE OFFER 249K & FLOWS GATEKEEPER)
-        # =====================================================================
         if tenant_slug == "onlineboost":
+            trace.log_step(
+                "OnlineBoostHybridRouter",
+                f"Dispatching {'nfm_reply' if is_flow_reply else 'text'} from {sender_phone} to OnlineBoostHybridRouter",
+            )
             try:
-                from app.services.ctwa_state_engine import ctwa_state_engine
-                ctwa_res = await ctwa_state_engine.process_turn(
+                from app.services.onlineboost_hybrid_router import onlineboost_hybrid_router
+                ob_res = await onlineboost_hybrid_router.process_inbound(
                     phone=sender_phone,
                     incoming_text=clean_text,
                     sender_name=contact_name,
                     raw_msg=raw_msg,
                     phone_number_id=phone_number_id,
+                    tenant_metadata=_meta,
+                    send_whatsapp_outbound=True,
                 )
-                if ctwa_res and ctwa_res.get("reply"):
-                    trace.log_step(
-                        "TenantCtwaStateEngine",
-                        f"Handled by OnlineBoost CTWA Engine (Action: {ctwa_res.get('action')})"
-                    )
+                if ob_res:
                     res = {
-                        "status": ctwa_res.get("status") or "success",
+                        "status": ob_res.get("status") or ("success" if ob_res.get("success", True) else "rejected"),
                         "purpose": "TENANT_SALES",
                         "tenant": "onlineboost",
-                        "action": ctwa_res.get("action"),
-                        "error_code": ctwa_res.get("error_code"),
-                        "reply": ctwa_res.get("reply"),
-                        "order_id": ctwa_res.get("order_id"),
-                        "total_amount": ctwa_res.get("total_amount"),
+                        "action": ob_res.get("action"),
+                        "error_code": ob_res.get("error_code"),
+                        "flow_id": ob_res.get("flow_id"),
+                        "sku_id": ob_res.get("sku_id"),
+                        "reply": ob_res.get("reply"),
+                        "order_id": ob_res.get("order_id"),
+                        "total_amount": ob_res.get("total_amount"),
                     }
                     trace.early_return = True
                     trace.response_status = 200
                     trace.response_payload = res
                     return res
-            except Exception as _ctwa_err:
-                logger.error(f"[TENANT_CTWA_ENGINE_ERROR] {_ctwa_err}", exc_info=True)
+            except Exception as _ob_err:
+                logger.error(f"[ONLINEBOOST_HYBRID_ROUTER_ERROR] {_ob_err}", exc_info=True)
+
+        # =====================================================================
+        # 1.5. BOONTRACK ACADEMY: WARM LAUNCH ALUMNI STATE MACHINE (NON-ONLINEBOOST ONLY)
+        # =====================================================================
+        if tenant_slug != "onlineboost":
+            try:
+                from app.services.academy_service import (
+                    AcademyDirectCheckoutDisabledError,
+                    academy_bot,
+                    build_academy_checkout_disabled_response,
+                    is_academy_trigger_message,
+                )
+                if is_academy_trigger_message(clean_text, tenant_id=tenant_slug) or academy_bot.is_in_active_flow(sender_phone, tenant_id=tenant_slug):
+                    try:
+                        academy_res = await academy_bot.process_inbound(
+                            sender_phone=sender_phone,
+                            incoming_text=clean_text,
+                            contact_name=contact_name,
+                            phone_number_id=phone_number_id,
+                            tenant_id=tenant_slug,
+                            raw_msg=raw_msg,
+                        )
+                    except AcademyDirectCheckoutDisabledError:
+                        academy_res = build_academy_checkout_disabled_response(
+                            tenant_id=tenant_slug,
+                            channel="TENANT_WEBHOOK_ROUTER",
+                            purpose="TENANT_SALES",
+                        )
+                    if academy_res and academy_res.get("handled"):
+                        trace.log_step("TenantAcademyBot", f"Handled by Academy State Machine: State {academy_res.get('state')}")
+                        trace.early_return = True
+                        trace.response_status = 200
+                        trace.response_payload = academy_res
+                        return academy_res
+            except Exception as _acad_err:
+                logger.error(f"[TENANT_ACADEMY_BOT_ERROR] {_acad_err}", exc_info=True)
 
         # =====================================================================
         # 2. STATE GUARD (ANTI-SILENT BOT): General Greeting / Menu / Help

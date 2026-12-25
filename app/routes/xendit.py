@@ -137,11 +137,11 @@ async def send_whatsapp_payment_notification(
     except Exception as _p_err:
         logger.debug(f"[Xendit Product Match Note] {_p_err}")
 
-    # Fallback product matching for onlineboost
+    # Fallback product matching for onlineboost (SSOT Rp 299.000)
     if not access_url and tenant_id == "onlineboost":
-        if amount == 249000 or (248000 <= amount <= 249000):
-            item_name = "Paket Lengkap Kelas Inkubasi CTWA Batch 1"
-            access_url = "https://shop.boontrack.com/onlineboost/p/kelas-inkubasi-ctwa-batch-1-scale"
+        if amount == 299000 or (298000 <= amount <= 299000):
+            item_name = "OnlineBoost Founding Batch 1"
+            access_url = "https://onlineboost.boontrack.shop/p/tiket-inkubasi-onlineboost-batch-1"
         elif amount == 1500 or (product_name and "penny" in str(product_name).lower()):
             item_name = "Verifikasi Internal Sistem OnlineBoost"
             access_url = None

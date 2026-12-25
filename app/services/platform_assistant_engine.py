@@ -56,6 +56,86 @@ BANTUAN_REPRESENTATIVE_RESPONSE = (
     "👉 https://wa.me/6281977655099"
 )
 
+BOONTRACK_SHOP_URL = "https://boontrack.shop"
+ONLINEBOOST_BUNDLING_URL = "https://onlineboost.boontrack.shop/p/tiket-inkubasi-onlineboost-batch-1"
+
+PLATFORM_KEYWORD_YT_RESPONSE = (
+    "Halo! Terima kasih sudah menyimak video YouTube BoonTrack. 🚀\n\n"
+    "Anda dapat daftar gratis dan langsung mencoba BoonTrack Shop di:\n"
+    f"👉 {BOONTRACK_SHOP_URL}\n\n"
+    "Tersedia juga program kolaborasi promo bundling 1 tahun bersama OnlineBoost Founding Batch 1:\n"
+    f"👉 {ONLINEBOOST_BUNDLING_URL}"
+)
+
+PLATFORM_KEYWORD_STUDIO_RESPONSE = (
+    "Halo! Untuk eksplorasi Studio, demo interaktif, dan info paket resmi BoonTrack Shop, "
+    "silakan daftar gratis di:\n"
+    f"👉 {BOONTRACK_SHOP_URL}\n\n"
+    "Jika tertarik dengan program kolaborasi promo bundling 1 tahun bersama OnlineBoost Founding Batch 1, "
+    "detail resminya tersedia di:\n"
+    f"👉 {ONLINEBOOST_BUNDLING_URL}"
+)
+
+PLATFORM_TRANSACTION_GUARD_RESPONSE = (
+    "Untuk keamanan, pertanyaan terkait pembayaran, settlement, refund, aktivasi akun, "
+    "atau kredensial tidak diproses oleh asisten AI. "
+    "Gunakan format resmi `AKTIVASI BT-XXXX` untuk aktivasi atau ketik `BANTUAN` untuk terhubung dengan tim kami."
+)
+
+PLATFORM_CONCIERGE_SYSTEM_PROMPT = (
+    "Anda adalah asisten resmi BoonTrack (PT Boontrack Inovasi Digital). "
+    "Jawab pertanyaan umum hanya berdasarkan informasi resmi BoonTrack: platform orkestrasi bisnis, "
+    "BoonTrack Shop (https://boontrack.shop), WhatsApp Business API resmi Meta, POS, IoT Doorlock, "
+    "dan kolaborasi promo bundling 1 tahun bersama OnlineBoost Founding Batch 1 "
+    "(https://onlineboost.boontrack.shop/p/tiket-inkubasi-onlineboost-batch-1). "
+    "WAJIB singkat maksimal 2-3 kalimat. DILARANG membahas/mengonfirmasi status pembayaran, "
+    "settlement, refund, aktivasi akun, OTP, token, atau kredensial apa pun."
+)
+
+MAX_PLATFORM_AI_SENTENCES = 3
+MAX_PLATFORM_AI_CHARS = 480
+
+YT_KEYWORD_PATTERN = re.compile(
+    r"(?i)(\byt\b|lihat\s+video\s+di\s+youtube|tertarik\s+coba\s+shop)"
+)
+STUDIO_KEYWORD_PATTERN = re.compile(r"(?i)\b(studio|demo|pricing)\b")
+SENSITIVE_PLATFORM_PATTERN = re.compile(
+    r"(?i)(\bpembayaran\b|\bbayar\b|\bpayment\b|\bsettlement\b|\blunas\b|\brefund\b|"
+    r"\binvoice\b|\btagihan\b|\btransfer\b|\bqris\b|\baktivasi\b|\bactivation\b|"
+    r"\botp\b|\btoken\b|\bapi[\s_-]?key\b|\bsecret\b|\bpassword\b|\bkredensial\b|\bcredential\b)"
+)
+PURE_GREETING_PATTERN = re.compile(
+    r"(?i)^(?:(?:halo|hai|hi|hello|hey|p|tes|test)"
+    r"(?:\s+(?:there|all|team|boontrack|good\s+(?:morning|afternoon|evening)|"
+    r"selamat\s+(?:pagi|siang|sore|malam)|pagi|siang|sore|malam))?"
+    r"|(?:selamat\s+(?:pagi|siang|sore|malam)|good\s+(?:morning|afternoon|evening)"
+    r"|assalamu'?alaikum|start|menu))[!.,\s]*$"
+)
+
+
+def _bound_concierge_reply(text: str) -> str:
+    raw = str(text or "").strip()
+    if not raw:
+        return ""
+    if raw.startswith("{") or raw.startswith("```"):
+        try:
+            from app.services.ai_gateway.models import parse_ai_quick_actions_response
+
+            parsed_text, _ = parse_ai_quick_actions_response(raw)
+            if parsed_text:
+                raw = parsed_text
+        except Exception:
+            pass
+    cleaned = re.sub(r"\s+", " ", raw).strip()
+    if not cleaned:
+        return ""
+    sentences = re.split(r"(?<=[.!?])\s+", cleaned)
+    bounded = " ".join(s.strip() for s in sentences[:MAX_PLATFORM_AI_SENTENCES] if s.strip())
+    if len(bounded) > MAX_PLATFORM_AI_CHARS:
+        cutoff = bounded[: MAX_PLATFORM_AI_CHARS - 1].rsplit(" ", 1)[0].strip()
+        bounded = (cutoff or bounded[: MAX_PLATFORM_AI_CHARS - 1]).rstrip(".,;:") + "…"
+    return bounded
+
 # Rule-based regex patterns for English language detection
 ENGLISH_PATTERNS = [
     r"\bhello\b",
@@ -278,17 +358,31 @@ class PlatformAssistantEngine:
             logger.info(f"[PLATFORM_ASSISTANT] BANTUAN escalation detected from text: '{clean_text[:50]}'. Returning representative link.")
             return BANTUAN_REPRESENTATIVE_RESPONSE
 
-        # Intent 0: Kelas Bos / Business Consulting Inquiry (Tenant Concierge)
-        kelasbos_keywords = [
-            "kelasbos", "kelas bos", "fahami", "fahami digital", "konsultasi bisnis",
-            "audit funnel", "audit bisnis", "mentoring bisnis", "jadwal konsultasi",
-            "booking kelas", "booking sesi", "scale up bisnis"
-        ]
-        is_kelasbos_context = (
-            any(kw in lower_text for kw in kelasbos_keywords) or
-            context.metadata.get("tenant_slug") == "kelasbos"
+        # Intent -0.3: Deterministic 0-token Keyword Router (YT / STUDIO / DEMO / PRICING)
+        is_portfolio_compound = any(
+            kw in lower_text for kw in ("portfolio", "portofolio", "enterprise solutions", "solusi bisnis")
         )
-        if is_kelasbos_context:
+        if YT_KEYWORD_PATTERN.search(clean_text):
+            logger.info("[PLATFORM_ASSISTANT] Deterministic YT keyword route matched (0 LLM tokens).")
+            reply_body = PLATFORM_KEYWORD_YT_RESPONSE
+        elif STUDIO_KEYWORD_PATTERN.search(clean_text) and not is_portfolio_compound:
+            logger.info("[PLATFORM_ASSISTANT] Deterministic STUDIO/DEMO/PRICING keyword route matched (0 LLM tokens).")
+            reply_body = PLATFORM_KEYWORD_STUDIO_RESPONSE
+
+        # Intent -0.2: Strict Non-LLM Guard for payment/settlement/activation/credentials
+        elif SENSITIVE_PLATFORM_PATTERN.search(clean_text) and not is_portfolio_compound:
+            logger.info("[PLATFORM_ASSISTANT] Sensitive transaction/credential inquiry blocked from LLM.")
+            reply_body = PLATFORM_TRANSACTION_GUARD_RESPONSE
+
+        # Intent 0: Kelas Bos / Business Consulting Inquiry (Tenant Concierge)
+        elif (
+            any(kw in lower_text for kw in [
+                "kelasbos", "kelas bos", "fahami", "fahami digital", "konsultasi bisnis",
+                "audit funnel", "audit bisnis", "mentoring bisnis", "jadwal konsultasi",
+                "booking kelas", "booking sesi", "scale up bisnis"
+            ])
+            or context.metadata.get("tenant_slug") == "kelasbos"
+        ):
             consulting_data = execute_public_tool(
                 "get_tenant_consulting_catalog_and_slots",
                 context=context,
@@ -341,12 +435,44 @@ class PlatformAssistantEngine:
             jobs_data = execute_public_tool("search_public_jobs", context=context, keyword=keyword)
             reply_body = self._format_jobs_reply(jobs_data)
 
-        # Intent 4: General Greeting or Inquiry
+        # Intent 4: Pure Greeting (deterministic) or General Question (Bounded AI Concierge)
         else:
-            if lang == "en":
-                reply_body = self._format_general_greeting_en()
+            if PURE_GREETING_PATTERN.match(clean_text):
+                reply_body = (
+                    self._format_general_greeting_en()
+                    if lang == "en"
+                    else self._format_general_greeting()
+                )
             else:
-                reply_body = self._format_general_greeting()
+                ai_reply = None
+                try:
+                    from app.services.ai_gateway.gateway import ai_gateway
+                    from app.services.ai_gateway.models import AgentProfile
+
+                    raw_ai = await ai_gateway.generate_for_agent(
+                        agent_profile=AgentProfile.PLATFORM_SUPPORT,
+                        user_message=clean_text,
+                        system_prompt=PLATFORM_CONCIERGE_SYSTEM_PROMPT,
+                        context={
+                            "ownership_domain": "PLATFORM",
+                            "feature": "platform_bounded_concierge",
+                            "max_sentences": MAX_PLATFORM_AI_SENTENCES,
+                            "max_chars": MAX_PLATFORM_AI_CHARS,
+                        },
+                    )
+                    if raw_ai and isinstance(raw_ai, str):
+                        ai_reply = _bound_concierge_reply(raw_ai)
+                except Exception as ai_err:
+                    logger.warning(f"[PLATFORM_ASSISTANT] Bounded AI concierge fallback: {ai_err}")
+
+                if ai_reply:
+                    reply_body = ai_reply
+                else:
+                    reply_body = (
+                        self._format_general_greeting_en()
+                        if lang == "en"
+                        else self._format_general_greeting()
+                    )
 
         # Meta Compliance Policy: Append assistance footer on first message
         if is_first_message:

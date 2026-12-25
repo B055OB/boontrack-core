@@ -485,14 +485,24 @@ async def create_dynamic_qris_endpoint(
         )
     order_id = payload.external_id or f"INV-{uuid4().hex[:8].upper()}"
 
-    # 3. Authoritative server-side amount derivation
+    # 3. Authoritative server-side amount derivation (SSOT Rp 299.000 for OnlineBoost Founding Batch 1)
     sku = str(raw_meta.get("sku") or raw_meta.get("sku_id") or payload.product_name or "").strip()
+    sku_upper = sku.upper()
+    prod_upper = str(payload.product_name or "").upper()
     if (
-        "OB-BATCH1-249K" in sku.upper()
-        or "BATCH 1" in str(payload.product_name or "").upper()
-        or "CTWA" in str(payload.product_name or "").upper()
-        or "CPM 24 JAM" in str(payload.product_name or "").upper()
+        "OB-BATCH1-299K" in sku_upper
+        or "FOUNDING BATCH 1" in prod_upper
+        or "TIKET-INKUBASI-ONLINEBOOST-BATCH-1" in sku_upper
+        or (
+            "OB-BATCH1-249K" not in sku_upper
+            and ("BATCH 1" in prod_upper or "CTWA" in prod_upper or "CPM 24 JAM" in prod_upper)
+        )
     ):
+        authoritative_amount = 299000
+        unique_code = 0
+        sku = "OB-BATCH1-299K"
+    elif "OB-BATCH1-249K" in sku_upper:
+        # Backward-compat only for explicit legacy SKU callers/replay fixtures.
         authoritative_amount = 249000
         unique_code = 0
         sku = "OB-BATCH1-249K"
