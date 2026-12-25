@@ -11,7 +11,7 @@ from uuid import uuid4
 from pydantic import BaseModel, Field
 from datetime import datetime, timezone
 from fastapi import APIRouter, HTTPException, Path, Body, status, Request, BackgroundTasks
-from fastapi.responses import StreamingResponse
+from fastapi.responses import JSONResponse, StreamingResponse
 
 from app.core.database import get_db_connection, normalize_db_row, track_event
 from app.services.whatsapp_service import send_whatsapp_text, send_ereceipt_whatsapp, get_supabase
@@ -228,6 +228,135 @@ def _route_reconciled_paid_to_trusted_settlement_authority(
         db_conn_factory=effective_conn_factory,
     )
     return str(commit_res.get("status") or "PERSISTED")
+
+
+@payment_router.post(
+    "/api/v1/payments/ocr-auto-paid/settle",
+    summary="Authoritative HMAC-signed settlement endpoint for OCR Vision Auto-PAID",
+)
+async def settle_ocr_auto_paid_endpoint(request: Request):
+    """Verifies internal payment HMAC (full-context + PostgreSQL anti-replay nonce) and
+    executes `public.fn_settle_ocr_vision_auto_paid` under `service_role` without touching
+    the Xendit Dynamic QRIS rail.
+    """
+    import json as _json
+    from pydantic import ValidationError as _ValidationError
+    from app.core.security.payment_auth_guard import (
+        ENV_APP_MASTER_KEY,
+        HDR_API_KEY,
+        HDR_AUTHORIZATION,
+        HDR_KEY_ID,
+        HDR_MASTER_KEY,
+        HDR_NONCE,
+        HDR_SIGNATURE,
+        HDR_TIMESTAMP,
+        ReplayStoreUnavailableError,
+        validate_strict_canonical_path,
+        verify_stage2_internal_mutation_request,
+    )
+    from app.services.ocr_auto_paid_service import (
+        OcrAutoPaidSettleRequest,
+        extract_validated_order_id,
+        invoke_fn_settle_ocr_vision_auto_paid,
+    )
+
+    no_store_headers = {"Cache-Control": "no-store"}
+
+    def _err_resp(http_status: int, error_code: str) -> JSONResponse:
+        return JSONResponse(
+            status_code=http_status,
+            content={
+                "ok": False,
+                "settled": False,
+                "error": error_code,
+                "code": error_code,
+            },
+            headers=no_store_headers,
+        )
+
+    raw_body = await request.body()
+    headers_dict = dict(request.headers)
+    norm_headers = {str(k).strip().lower(): str(v).strip() for k, v in headers_dict.items()}
+    raw_query_string = request.scope.get("query_string", b"").decode("latin-1")
+
+    # 1. Strict canonical path & query prohibition
+    try:
+        validate_strict_canonical_path(request.url.path, raw_query_string=raw_query_string)
+    except PaymentAuthorizationError as path_err:
+        return _err_resp(getattr(path_err, "http_status", 400), path_err.error_code)
+
+    # 2. Early APP_MASTER_KEY prohibition & required HMAC header check before body parsing/DB
+    app_master_key = os.getenv(ENV_APP_MASTER_KEY, "").strip()
+    if HDR_MASTER_KEY in norm_headers:
+        return _err_resp(403, "APP_MASTER_KEY_FORBIDDEN")
+    if app_master_key:
+        for hdr_name in (HDR_AUTHORIZATION, HDR_API_KEY, HDR_MASTER_KEY, HDR_SIGNATURE):
+            hdr_val = norm_headers.get(hdr_name, "")
+            if not hdr_val:
+                continue
+            token = hdr_val[7:].strip() if hdr_val.lower().startswith("bearer ") else hdr_val
+            if hmac.compare_digest(token, app_master_key):
+                return _err_resp(403, "APP_MASTER_KEY_FORBIDDEN")
+
+    if not all(norm_headers.get(h) for h in (HDR_KEY_ID, HDR_TIMESTAMP, HDR_NONCE, HDR_SIGNATURE)):
+        return _err_resp(401, "MISSING_HMAC_HEADERS")
+
+    # 3. Parse raw JSON body & extract order_id for HMAC signing-string verification
+    try:
+        raw_json = _json.loads(raw_body.decode("utf-8")) if raw_body else None
+    except Exception:
+        return _err_resp(400, "INVALID_JSON_BODY")
+    if not isinstance(raw_json, dict):
+        return _err_resp(400, "INVALID_JSON_BODY")
+
+    try:
+        order_id = extract_validated_order_id(raw_json)
+    except ValueError:
+        return _err_resp(422, "INVALID_ORDER_ID")
+
+    # 4. Full-context HMAC verification + canonical tenant ownership + atomic PostgreSQL anti-replay
+    try:
+        auth_ctx = verify_stage2_internal_mutation_request(
+            headers=headers_dict,
+            http_method=request.method,
+            canonical_path=request.url.path,
+            raw_query_string=raw_query_string,
+            order_id=order_id,
+            raw_body=raw_body,
+            parsed_body=raw_json,
+            db_conn_factory=get_db_connection,
+        )
+    except ReplayStoreUnavailableError as replay_err:
+        return _err_resp(503, replay_err.error_code)
+    except PaymentAuthorizationError as auth_err:
+        return _err_resp(getattr(auth_err, "http_status", 403), auth_err.error_code)
+
+    # 5. Strict Pydantic schema validation (zero client-trusted tamper/amount/UUID bypass)
+    try:
+        payload = OcrAutoPaidSettleRequest.model_validate(raw_json)
+    except _ValidationError as val_err:
+        if any("TAMPER_SIGNALS_PRESENT" in str(e.get("msg", "")) for e in val_err.errors()):
+            return _err_resp(422, "TAMPER_SIGNALS_PRESENT")
+        return _err_resp(422, "INVALID_PAYLOAD")
+    except Exception:
+        return _err_resp(422, "INVALID_PAYLOAD")
+
+    # 6. Defense-in-depth binding check against authoritative DB order-tenant context
+    if (
+        payload.order_id != auth_ctx.order_id
+        or payload.tenant_id != auth_ctx.canonical_tenant_id.lower()
+        or payload.tenant_slug != auth_ctx.canonical_tenant_slug.strip().lower()
+    ):
+        return _err_resp(403, "TENANT_BINDING_MISMATCH")
+
+    # 7. Authoritative atomic settlement via Postgres RPC under service_role (zero Xendit touch)
+    http_status, body = invoke_fn_settle_ocr_vision_auto_paid(
+        payload=payload,
+        canonical_tenant_id=auth_ctx.canonical_tenant_id,
+        canonical_tenant_slug=auth_ctx.canonical_tenant_slug.strip().lower(),
+        db_conn_factory=get_db_connection,
+    )
+    return JSONResponse(status_code=http_status, content=body, headers=no_store_headers)
 
 
 @payment_router.post(
