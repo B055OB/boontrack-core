@@ -1335,6 +1335,12 @@ jobs:
           echo "Detected disposable PG_IP: $PG_IP"
           echo "TEST_ALLOWED_PG_CIDRS=${PG_IP}/32" >> "$GITHUB_ENV"
 
+      - name: Initialize Disposable PostgreSQL Schema
+        run: |
+          set -euo pipefail
+          test ! -f .env
+          python scripts/init_test_postgres_schema.py
+
       - name: Run Dedicated WABA Hybrid Dual Routers Suite
         run: |
           set -o pipefail
