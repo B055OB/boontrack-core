@@ -33,6 +33,81 @@ logger = logging.getLogger("CTWA_FULFILLMENT_SERVICE")
 DEFAULT_CTWA_CHAT_ID = "-1004371114362"
 _ISSUED_TELEGRAM_LINKS_CACHE: Dict[str, str] = {}
 
+# P2-03: Canonical & historical replay SKU mapping for consistent fulfillment & CAPI attribution.
+CANONICAL_ONLINEBOOST_SKU = "OB-BATCH1-299K"
+CANONICAL_ONLINEBOOST_SLUG = "tiket-inkubasi-onlineboost-batch-1"
+ONLINEBOOST_SKU_PROFILES: Dict[str, Dict[str, Any]] = {
+    "CANONICAL_299K": {
+        "skus": {"OB-BATCH1-299K"},
+        "slugs": {"tiket-inkubasi-onlineboost-batch-1"},
+        "label": "OnlineBoost Founding Batch 1",
+        "capi_product_ids": ["tiket-inkubasi-onlineboost-batch-1"],
+    },
+    "HISTORICAL_249K": {
+        "skus": {"OB-BATCH1-249K", "SKU-BTA-ALUMNI-249K"},
+        "slugs": {"kelas-inkubasi-ctwa-batch-1-scale"},
+        "label": "Kelas Inkubasi CTWA Batch 1",
+        "capi_product_ids": ["kelas-inkubasi-ctwa-batch-1-scale"],
+    },
+    "INTERNAL_PENNY": {
+        "skus": {"TEST-PENNY-1500"},
+        "slugs": {"test-penny-1500"},
+        "label": "Verifikasi Internal Sistem OnlineBoost",
+        "capi_product_ids": [],
+    },
+}
+ALL_ONLINEBOOST_FULFILLMENT_SKUS = (
+    ONLINEBOOST_SKU_PROFILES["CANONICAL_299K"]["skus"]
+    | ONLINEBOOST_SKU_PROFILES["HISTORICAL_249K"]["skus"]
+)
+PAID_SETTLEMENT_STATES = {"PAID", "SETTLED", "LUNAS", "COMPLETED"}
+
+
+def _parse_metadata_dict(raw_meta: Any) -> Dict[str, Any]:
+    if isinstance(raw_meta, dict):
+        return raw_meta
+    if isinstance(raw_meta, str) and raw_meta.strip():
+        try:
+            parsed = json.loads(raw_meta)
+            return parsed if isinstance(parsed, dict) else {}
+        except Exception:
+            return {}
+    return {}
+
+
+def resolve_onlineboost_sku_profile(order_record: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+    """Resolve and cross-validate product_id (slug) and metadata SKU consistently.
+
+    Returns the matching SKU profile dict or None if missing/inconsistent/unrecognized.
+    """
+    meta = _parse_metadata_dict(order_record.get("metadata"))
+    meta_sku = str(meta.get("sku_id") or meta.get("sku") or "").strip().upper()
+    prod_id_raw = str(order_record.get("product_id") or "").strip()
+    prod_id_lower = prod_id_raw.lower()
+    prod_id_upper = prod_id_raw.upper()
+
+    if not meta_sku and not prod_id_raw:
+        return None
+
+    sku_profile_key: Optional[str] = None
+    slug_profile_key: Optional[str] = None
+
+    for key, profile in ONLINEBOOST_SKU_PROFILES.items():
+        if meta_sku and meta_sku in profile["skus"]:
+            sku_profile_key = key
+        if prod_id_raw and (prod_id_lower in profile["slugs"] or prod_id_upper in profile["skus"]):
+            slug_profile_key = key
+
+    if meta_sku and sku_profile_key is None:
+        return None
+    if prod_id_raw and slug_profile_key is None:
+        return None
+    if sku_profile_key and slug_profile_key and sku_profile_key != slug_profile_key:
+        return None
+
+    matched_key = sku_profile_key or slug_profile_key
+    return ONLINEBOOST_SKU_PROFILES[matched_key] if matched_key else None
+
 
 def format_idr(amount: Any) -> str:
     """Format angka nominal Rupiah (misal: 298.875)."""
@@ -190,47 +265,153 @@ async def fulfill_onlineboost_ctwa_order(
         except Exception as db_err:
             logger.debug(f"[CTWA FULFILLMENT] DB lookup note: {db_err}")
 
-    # P0 RESTRICT TO VERIFIED PAID ORDERS ONLY:
-    # If an order record exists in DB, ensure payment status is PAID/SETTLED/LUNAS
-    if order_record:
-        order_st = str(order_record.get("status") or "").upper()
-        pay_st = str(order_record.get("payment_status") or "").upper()
-        if (order_st and order_st not in ("PAID", "SETTLED", "LUNAS")) or (pay_st and pay_st not in ("PAID", "SETTLED", "LUNAS")):
+    # P1-02: Strict fail-closed validation against authoritative DB order record.
+    # ZERO fallback to caller-supplied values or default Rp 299.000 if DB lookup fails
+    # or any of the 6 mandatory invariants fails.
+    if not order_id or not str(order_id).strip():
+        return {
+            "status": "REJECTED_ORDER_NOT_FOUND",
+            "error_code": "ORDER_NOT_FOUND",
+            "order_id": order_id,
+            "error": "Order ID is required for fulfillment.",
+        }
+
+    if not order_record:
+        logger.error(
+            "[CTWA FULFILLMENT] Order '%s' not found in authoritative DB (or DB unavailable). Denying fulfillment.",
+            order_id,
+        )
+        return {
+            "status": "REJECTED_ORDER_NOT_FOUND",
+            "error_code": "ORDER_NOT_FOUND",
+            "order_id": order_id,
+            "error": f"Authoritative order '{order_id}' not found or database unavailable. Access denied.",
+        }
+
+    # Gate 2: Canonical tenant MUST be 'onlineboost'
+    order_tenant = str(order_record.get("tenant_slug") or "").strip().lower()
+    if not order_tenant:
+        order_tenant = str(order_record.get("tenant_id") or "").strip().lower()
+    if order_tenant != "onlineboost":
+        logger.error(
+            "[CTWA FULFILLMENT] Tenant mismatch for order '%s': expected 'onlineboost', got '%s'.",
+            order_id,
+            order_tenant or "<missing>",
+        )
+        return {
+            "status": "REJECTED_TENANT_MISMATCH",
+            "error_code": "TENANT_MISMATCH",
+            "order_id": order_id,
+            "error": f"Order '{order_id}' does not belong to canonical tenant 'onlineboost'.",
+        }
+
+    # Gate 3: SKU & slug MUST match canonical OB-BATCH1-299K (or consistent historical replay mapping / internal penny)
+    sku_profile = resolve_onlineboost_sku_profile(order_record)
+    if sku_profile is None:
+        logger.error(
+            "[CTWA FULFILLMENT] Invalid or inconsistent SKU/product_id for order '%s'. Denying fulfillment.",
+            order_id,
+        )
+        return {
+            "status": "REJECTED_SKU_MISMATCH",
+            "error_code": "SKU_MISMATCH",
+            "order_id": order_id,
+            "error": f"Order '{order_id}' SKU/product mapping is unrecognized or inconsistent.",
+        }
+
+    # Gate 4: Order status AND payment_status MUST both be verified PAID / settled states
+    order_st = str(order_record.get("status") or "").strip().upper()
+    pay_st = str(order_record.get("payment_status") or "").strip().upper()
+    if order_st not in PAID_SETTLEMENT_STATES or pay_st not in PAID_SETTLEMENT_STATES:
+        logger.error(
+            "[CTWA FULFILLMENT] Order '%s' is not in a verified paid state (status=%s, payment_status=%s). Denying access.",
+            order_id,
+            order_st or "<missing>",
+            pay_st or "<missing>",
+        )
+        return {
+            "status": "REJECTED_UNPAID",
+            "error_code": "ORDER_NOT_PAID",
+            "order_id": order_id,
+            "error": f"Order '{order_id}' has unverified payment status ({order_st}/{pay_st}). Access denied.",
+        }
+
+    # Gate 5: Stored authoritative amount MUST exist, be positive, and match webhook amount
+    raw_stored_amount = order_record.get("gross_amount")
+    if raw_stored_amount is None:
+        raw_stored_amount = order_record.get("total_amount")
+    try:
+        stored_amount_int = int(round(float(raw_stored_amount)))
+    except (TypeError, ValueError):
+        stored_amount_int = 0
+    if stored_amount_int <= 0:
+        return {
+            "status": "REJECTED_AMOUNT_MISMATCH",
+            "error_code": "AMOUNT_MISMATCH",
+            "order_id": order_id,
+            "error": f"Order '{order_id}' has invalid stored amount.",
+        }
+    if amount is not None:
+        try:
+            webhook_amount_int = int(round(float(amount)))
+        except (TypeError, ValueError):
+            webhook_amount_int = -1
+        if webhook_amount_int != stored_amount_int:
             logger.error(
-                f"[CTWA FULFILLMENT] Order '{order_id}' is not in a verified paid state (status={order_st}, payment_status={pay_st}). Denying access."
+                "[CTWA FULFILLMENT] Amount mismatch for order '%s': webhook=%s, stored=%s.",
+                order_id,
+                amount,
+                stored_amount_int,
             )
             return {
-                "status": "REJECTED_UNPAID",
+                "status": "REJECTED_AMOUNT_MISMATCH",
+                "error_code": "AMOUNT_MISMATCH",
                 "order_id": order_id,
-                "error": f"Order '{order_id}' has unverified payment status ({order_st}/{pay_st}). Access denied.",
+                "error": f"Webhook amount does not match stored order amount for '{order_id}'.",
             }
+    resolved_amount = stored_amount_int
+    amt_formatted = format_idr(resolved_amount)
 
-    # Resolusi atribut pembeli & nominal
+    # Gate 6: Recipient identity MUST match stored buyer record
+    stored_phone = normalize_phone_number(str(order_record.get("customer_phone") or "")) or ""
+    if not stored_phone:
+        return {
+            "status": "REJECTED_BUYER_MISMATCH",
+            "error_code": "BUYER_IDENTITY_MISMATCH",
+            "order_id": order_id,
+            "error": f"Order '{order_id}' is missing stored buyer phone identity.",
+        }
+    if buyer_phone is not None and str(buyer_phone).strip():
+        caller_phone = normalize_phone_number(str(buyer_phone)) or ""
+        if caller_phone != stored_phone:
+            logger.error(
+                "[CTWA FULFILLMENT] Buyer phone mismatch for order '%s'. Denying fulfillment.",
+                order_id,
+            )
+            return {
+                "status": "REJECTED_BUYER_MISMATCH",
+                "error_code": "BUYER_IDENTITY_MISMATCH",
+                "order_id": order_id,
+                "error": f"Recipient phone does not match stored buyer for order '{order_id}'.",
+            }
+    clean_phone = stored_phone
+
+    # Authoritative buyer name from stored order record first
     resolved_name = (
-        buyer_name
-        or order_record.get("customer_name")
-        or "Kakak"
+        str(order_record.get("customer_name") or buyer_name or "Kakak")
     ).strip()
     if resolved_name in ("Customer", "Pelanggan", "null", ""):
         resolved_name = "Kakak"
 
-    raw_phone = buyer_phone or order_record.get("customer_phone") or ""
-    clean_phone = normalize_phone_number(raw_phone) or raw_phone
-
-    resolved_amount = (
-        amount
-        if amount is not None
-        else (order_record.get("gross_amount") or order_record.get("total_amount") or 299000)
-    )
-    amt_formatted = format_idr(resolved_amount)
+    product_label = str(sku_profile["label"])
+    capi_product_ids = list(sku_profile["capi_product_ids"])
 
     # ------------------------------------------------------------------------
     # STRICT PENNY TEST ISOLATION (ZERO TELEGRAM INVITE & ZERO META CAPI)
     # ------------------------------------------------------------------------
     is_penny_test = (
-        resolved_amount == 1500
-        or (order_record and str(order_record.get("product_id", "")).upper() == "TEST-PENNY-1500")
-        or (order_record and "penny" in str(order_record.get("product_title", "")).lower())
+        sku_profile is ONLINEBOOST_SKU_PROFILES["INTERNAL_PENNY"]
+        or resolved_amount == 1500
     )
 
     if is_penny_test:
@@ -340,8 +521,6 @@ async def fulfill_onlineboost_ctwa_order(
             _ISSUED_TELEGRAM_LINKS_CACHE.get(f"{order_id}_DELIVERED")
             or (order_record.get("metadata") or {}).get("fulfillment_status") == "DELIVERED"
         )
-        product_label = "OnlineBoost Founding Batch 1"
-
         if is_already_delivered:
             confirmation_message = (
                 f"Selamat Kak {resolved_name}! Pembayaran sebesar Rp{amt_formatted} untuk {product_label} telah BERHASIL diverifikasi ✅\n\n"
@@ -490,9 +669,7 @@ async def fulfill_onlineboost_ctwa_order(
     except Exception as _tok_err:
         logger.warning(f"[CTWA FULFILLMENT] Failed to record telegram_single_use_tokens: {_tok_err}")
 
-    # 3. Susun Teks Konfirmasi Resmi Sesuai Spesifikasi Prompt
-    product_label = "OnlineBoost Founding Batch 1"
-
+    # 3. Susun Teks Konfirmasi Resmi Sesuai Profil SKU (kanonis 299K atau replay historis 249K)
     confirmation_message = (
         f"Selamat Kak {resolved_name}! Pembayaran sebesar Rp{amt_formatted} untuk {product_label} telah BERHASIL diverifikasi ✅\n\n"
         f"Berikut link akses eksklusif Kakak untuk bergabung ke Supergroup Praktikum: 🔗 {single_use_link}\n\n"
@@ -513,15 +690,15 @@ async def fulfill_onlineboost_ctwa_order(
         except Exception as wa_err:
             logger.warning(f"[CTWA FULFILLMENT] WhatsApp outbox dispatch note: {wa_err}")
 
-    # 5. Dispatch Event Meta CAPI Purchase
+    # 5. Dispatch Event Meta CAPI Purchase (menjaga product_id kanonis vs historis replay)
     capi_result = None
-    if clean_phone:
+    if clean_phone and capi_product_ids:
         try:
             capi_result = await capi_dispatcher.dispatch_purchase(
                 tenant_id=tenant_id,
                 phone=clean_phone,
                 total_amount=float(resolved_amount),
-                product_ids=["tiket-inkubasi-onlineboost-batch-1"],
+                product_ids=capi_product_ids,
                 order_id=str(order_id),
                 ctwa_clid=ctwa_clid or order_record.get("ctwa_clid"),
             )

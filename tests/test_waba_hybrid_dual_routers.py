@@ -329,11 +329,12 @@ async def test_04_otp_outbound_regression_and_zero_diff_freeze():
         assert kwargs["access_token"] == "dummy_platform_tok"
 
     # Explicit 0-diff guarantee for OTP outbound & credential binding files
+    base_ref = os.getenv("PR_BASE_SHA") or "origin/main"
     diff = subprocess.check_output(
         [
             "git",
             "diff",
-            "origin/main",
+            base_ref,
             "--",
             "app/services/whatsapp/cloud_api.py",
             "app/services/whatsapp/credentials.py",
@@ -480,6 +481,10 @@ async def test_07_onlineboost_nfm_reply_creates_299k_order_and_qris():
         },
     }
 
+    fake_conn = MagicMock()
+    fake_cursor = MagicMock()
+    fake_conn.cursor.return_value.__enter__.return_value = fake_cursor
+
     with patch.dict(os.environ, _make_valid_allowlist_env(), clear=False), patch(
         "app.services.xendit_service.xendit_service.create_dynamic_qris",
         new_callable=AsyncMock,
@@ -503,7 +508,7 @@ async def test_07_onlineboost_nfm_reply_creates_299k_order_and_qris():
         return_value=None,
     ), patch(
         "app.core.database.get_db_connection",
-        side_effect=RuntimeError("no db in unit test"),
+        return_value=fake_conn,
     ):
         res = await onlineboost_hybrid_router.process_inbound(
             phone="6281200002222",
@@ -525,6 +530,7 @@ async def test_07_onlineboost_nfm_reply_creates_299k_order_and_qris():
         assert x_kw["tenant_id"] == "onlineboost"
         assert x_kw["amount"] == res["total_amount"]
         assert x_kw["metadata"]["sku_id"] == "OB-BATCH1-299K"
+        fake_conn.commit.assert_called_once()
         mock_img.assert_awaited_once()
         mock_capi.assert_awaited_once()
 
@@ -559,6 +565,22 @@ async def test_08_onlineboost_paid_fulfills_single_use_telegram_invite_idempoten
         "ok": True,
         "result": {"invite_link": invite_url, "member_limit": 1},
     }
+    stored_order = {
+        "id": order_id,
+        "tenant_slug": "onlineboost",
+        "product_id": ONLINEBOOST_BATCH1_SLUG,
+        "product_title": "OnlineBoost Founding Batch 1",
+        "gross_amount": 298765,
+        "customer_name": "Budi",
+        "customer_phone": "6281200003333",
+        "status": "PAID",
+        "payment_status": "PAID",
+        "metadata": {"sku_id": ONLINEBOOST_BATCH1_SKU},
+    }
+    fake_sb = MagicMock()
+    fake_sb.table.return_value.select.return_value.eq.return_value.limit.return_value.execute.return_value = MagicMock(
+        data=[stored_order]
+    )
 
     with patch.dict(
         os.environ,
@@ -573,9 +595,9 @@ async def test_08_onlineboost_paid_fulfills_single_use_telegram_invite_idempoten
     ), patch(
         "app.modules.tracking.capi_dispatcher.capi_dispatcher.dispatch_purchase",
         new_callable=AsyncMock,
-    ), patch(
+    ) as mock_capi, patch(
         "app.services.ctwa_fulfillment_service.get_supabase",
-        return_value=None,
+        return_value=fake_sb,
     ), patch(
         "app.services.whatsapp.cloud_api.log_to_supabase_messages",
         new_callable=AsyncMock,
@@ -592,6 +614,7 @@ async def test_08_onlineboost_paid_fulfills_single_use_telegram_invite_idempoten
         tg_payload = mock_tg.call_args.kwargs["json"]
         assert tg_payload["member_limit"] == 1
         assert tg_payload["expire_date"] >= int(time.time()) + 86300
+        assert mock_capi.call_args.kwargs["product_ids"] == [ONLINEBOOST_BATCH1_SLUG]
 
         # Replay does not mint a second Telegram invite link
         res2 = await onlineboost_hybrid_router.fulfill_paid_order(
@@ -831,3 +854,372 @@ def test_11_zero_legacy_249k_on_active_onlineboost_path_and_academy_service_pres
 
     # academy_service.py remains intact for other tenants & legacy tests
     assert (REPO_ROOT / "app/services/academy_service.py").exists()
+
+
+# =============================================================================
+# CTO REMEDIATION ACCEPTANCE TESTS (P1-01..P1-04 & P2-01..P2-03)
+# =============================================================================
+
+@pytest.mark.asyncio
+async def test_cto_01_02_order_persistence_failure_sends_zero_qris_and_no_success():
+    """CTO #1 & #2: Both Supabase & PG fail (even when Xendit returns valid QRIS) -> 0 QRIS sent, not success."""
+    fake_qr = "00020101021254062985005802ID5909BoonTrack6304FAIL"
+    raw_msg = {
+        "id": "wamid.NFM_DBFAIL",
+        "type": "interactive",
+        "interactive": {
+            "type": "nfm_reply",
+            "nfm_reply": {
+                "response_json": json.dumps({"name": "Rina", "email": "rina@example.com"})
+            },
+        },
+    }
+    failing_sb = MagicMock()
+    failing_sb.table.return_value.insert.return_value.execute.side_effect = RuntimeError("supabase down")
+
+    with patch.dict(os.environ, _make_valid_allowlist_env(), clear=False), patch(
+        "app.services.xendit_service.xendit_service.create_dynamic_qris",
+        new_callable=AsyncMock,
+        return_value={
+            "qr_id": "qr_ob_dbfail",
+            "qr_string": fake_qr,
+            "invoice_url": "https://checkout.xendit.co/web/ob_dbfail",
+        },
+    ), patch(
+        "app.services.onlineboost_hybrid_router.generate_qris_png_bytes",
+        return_value=b"\x89PNGFAKE",
+    ), patch(
+        "app.services.onlineboost_hybrid_router.get_supabase",
+        return_value=failing_sb,
+    ), patch(
+        "app.core.database.get_db_connection",
+        side_effect=RuntimeError("postgres down"),
+    ), patch(
+        "app.services.whatsapp.cloud_api.send_whatsapp_image",
+        new_callable=AsyncMock,
+    ) as mock_img, patch(
+        "app.services.whatsapp.cloud_api.send_whatsapp_text",
+        new_callable=AsyncMock,
+    ) as mock_txt, patch(
+        "app.modules.tracking.capi_dispatcher.capi_dispatcher.dispatch_initiate_checkout",
+        new_callable=AsyncMock,
+    ) as mock_capi:
+        res = await onlineboost_hybrid_router.process_inbound(
+            phone="6281200002222",
+            incoming_text="",
+            raw_msg=raw_msg,
+            phone_number_id=ONLINEBOOST_PHONE_NUMBER_ID,
+            checkout_purpose="ONLINEBOOST_FRONT_PAGE_BATCH1",
+            resolved_canonical_tenant_id=DUMMY_OB_UUID,
+            credential_profile=_make_valid_credential_profile(),
+        )
+        assert res["success"] is False
+        assert res["action"] == "ORDER_PERSISTENCE_FAILED"
+        assert res["error_code"] == "ORDER_PERSISTENCE_FAILED"
+        assert res["action"] != "GATEKEEPER_QRIS_ISSUED"
+        assert res["order_id"] is None
+        assert res["qris_payload"] == ""
+        mock_img.assert_not_called()
+        mock_txt.assert_not_called()
+        mock_capi.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_cto_03_04_fulfillment_rejects_missing_unpaid_and_mismatched_orders():
+    """CTO #3 & #4: Order missing / not PAID / tenant, SKU, amount, buyer mismatch -> 0 Telegram invite."""
+    with patch.dict(
+        os.environ,
+        {"TELEGRAM_ONLINEBOOST_BOT_TOKEN": "123456:dummy_ob_bot_token"},
+        clear=False,
+    ), patch("httpx.AsyncClient.post", new_callable=AsyncMock) as mock_tg, patch(
+        "app.services.ctwa_fulfillment_service.get_supabase",
+        return_value=None,
+    ), patch(
+        "app.core.database.get_db_connection",
+        side_effect=RuntimeError("db down"),
+    ):
+        # Missing order / DB unavailable
+        r_missing = await ctwa_fulfillment_service.fulfill_onlineboost_ctwa_order(
+            order_id="ORD-MISSING-001",
+            buyer_phone="6281200003333",
+            amount=299000,
+        )
+        assert r_missing["status"] == "REJECTED_ORDER_NOT_FOUND"
+        mock_tg.assert_not_called()
+
+    base_order = {
+        "id": "ORD-OB-CHECK-001",
+        "tenant_slug": "onlineboost",
+        "product_id": ONLINEBOOST_BATCH1_SLUG,
+        "gross_amount": 298700,
+        "customer_name": "Budi",
+        "customer_phone": "6281200003333",
+        "status": "PAID",
+        "payment_status": "PAID",
+        "metadata": {"sku_id": ONLINEBOOST_BATCH1_SKU},
+    }
+    cases = [
+        ({"status": "PENDING", "payment_status": "PENDING"}, 298700, "6281200003333", "REJECTED_UNPAID"),
+        ({"status": "PAID", "payment_status": "PENDING"}, 298700, "6281200003333", "REJECTED_UNPAID"),
+        ({"tenant_slug": "other-tenant"}, 298700, "6281200003333", "REJECTED_TENANT_MISMATCH"),
+        ({"metadata": {"sku_id": "OB-BATCH1-249K"}}, 298700, "6281200003333", "REJECTED_SKU_MISMATCH"),
+        ({}, 100000, "6281200003333", "REJECTED_AMOUNT_MISMATCH"),
+        ({}, 298700, "6289999999999", "REJECTED_BUYER_MISMATCH"),
+    ]
+    for overrides, amt, phone, expected_status in cases:
+        order = {**base_order, **overrides}
+        fake_sb = MagicMock()
+        fake_sb.table.return_value.select.return_value.eq.return_value.limit.return_value.execute.return_value = MagicMock(
+            data=[order]
+        )
+        with patch("httpx.AsyncClient.post", new_callable=AsyncMock) as mock_tg, patch(
+            "app.services.ctwa_fulfillment_service.get_supabase",
+            return_value=fake_sb,
+        ):
+            res = await ctwa_fulfillment_service.fulfill_onlineboost_ctwa_order(
+                order_id=order["id"],
+                buyer_phone=phone,
+                amount=amt,
+            )
+            assert res["status"] == expected_status, f"{overrides} -> {res}"
+            mock_tg.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_cto_05_06_active_xendit_webhook_dispatches_once_and_replay_zero():
+    """CTO #5 & #6: Active Xendit webhook PAID for OB-BATCH1-299K fulfills once; replay emits 0 second invite."""
+    from types import SimpleNamespace
+    from app.routes import xendit as xendit_route
+
+    payload = {
+        "id": "evt_ob_299k_001",
+        "external_id": "ORD-OB-WH299K",
+        "status": "PAID",
+        "currency": "IDR",
+        "amount": 298800,
+    }
+    persisted_order = {
+        "order_id": "ORD-OB-WH299K",
+        "canonical_tenant_id": DUMMY_OB_UUID,
+        "tenant_slug": "onlineboost",
+        "gross_amount": 298800,
+        "sku_id": "OB-BATCH1-299K",
+        "tenant_metadata": {},
+        "order_metadata": {"sku_id": "OB-BATCH1-299K"},
+    }
+    fake_cred_res = SimpleNamespace(
+        canonical_tenant_id=DUMMY_OB_UUID,
+        credential_profile_id=DUMMY_OB_PROFILE_ID,
+        expected_provider_account_id=DUMMY_OB_ACCOUNT_ID,
+        matched_secret_version_id="v1",
+    )
+    fake_cap = SimpleNamespace(order_id="ORD-OB-WH299K", verified_amount=298800)
+
+    with patch.object(
+        xendit_route, "_lookup_persisted_order_sync", return_value=persisted_order
+    ), patch.object(
+        xendit_route.CredentialProfileMapper,
+        "resolve_and_verify_callback_secret",
+        return_value=fake_cred_res,
+    ), patch.object(
+        xendit_route.TrustedSettlementVerificationBoundary,
+        "verify_pg_webhook_and_issue_capability",
+        return_value=fake_cap,
+    ), patch.object(
+        xendit_route, "_get_provenance_signer_and_verifier", return_value=(MagicMock(), MagicMock())
+    ), patch.object(
+        xendit_route,
+        "commit_verified_settlement_transaction",
+        side_effect=[
+            {"status": "PERSISTED", "sku_id": "OB-BATCH1-299K", "verified_amount": 298800},
+            {"status": "ALREADY_PROCESSED", "sku_id": "OB-BATCH1-299K", "verified_amount": 298800},
+        ],
+    ), patch.object(
+        xendit_route.xendit_service, "mark_settled"
+    ), patch(
+        "app.services.onlineboost_hybrid_router.onlineboost_hybrid_router.fulfill_paid_order",
+        new_callable=AsyncMock,
+        return_value={"status": "SUCCESS", "idempotency_hit": False},
+    ) as mock_fulfill, patch.object(
+        xendit_route,
+        "get_db_connection",
+        return_value=MagicMock(),
+    ):
+        headers = {"x-callback-token": "tok_test_cb"}
+        r1 = await xendit_route.process_xendit_webhook_core(payload, headers, raw_body=json.dumps(payload))
+        assert r1["http_status"] == 200
+        assert r1["response"]["status"] == "SUCCESS"
+        assert r1["response"]["fulfillment"]["status"] == "SUCCESS"
+        assert mock_fulfill.await_count == 1
+        assert mock_fulfill.call_args.kwargs["order_id"] == "ORD-OB-WH299K"
+        assert mock_fulfill.call_args.kwargs["amount"] == 298800
+
+        r2 = await xendit_route.process_xendit_webhook_core(payload, headers, raw_body=json.dumps(payload))
+        assert r2["http_status"] == 200
+        assert r2["response"]["status"] == "ALREADY_PROCESSED"
+        assert mock_fulfill.await_count == 1
+
+
+@pytest.mark.asyncio
+async def test_cto_07_router_exception_fails_closed_with_early_return():
+    """CTO #7: Exception inside OnlineBoostHybridRouter returns 503 fail-closed, never falls back to generic AI."""
+    from types import SimpleNamespace
+
+    tenant_ctx = SimpleNamespace(
+        tenant_id=DUMMY_OB_UUID,
+        slug="onlineboost",
+        tenant_slug="onlineboost",
+        name="OnlineBoost",
+        tenant_name="OnlineBoost",
+        metadata={},
+    )
+    trace = WebhookExecutionTrace("m_exc", ONLINEBOOST_PHONE_NUMBER_ID, "6281200004444", "Halo")
+
+    with patch(
+        "app.services.onlineboost_hybrid_router.onlineboost_hybrid_router.process_inbound",
+        new_callable=AsyncMock,
+        side_effect=RuntimeError("boom router failure"),
+    ), patch(
+        "app.services.unified_conversation_service.unified_conversation_engine.process_chat",
+        new_callable=AsyncMock,
+    ) as mock_generic_ai, patch(
+        "app.services.academy_service.academy_bot.process_inbound",
+        new_callable=AsyncMock,
+    ) as mock_acad:
+        res = await TenantWebhookRouter.handle(
+            tenant_context=tenant_ctx,
+            sender_phone="6281200004444",
+            incoming_text="Halo",
+            phone_number_id=ONLINEBOOST_PHONE_NUMBER_ID,
+            contact_name="Budi",
+            raw_msg={"id": "wamid.EXC"},
+            trace=trace,
+        )
+        assert res["status"] == "error"
+        assert res["action"] == "ONLINEBOOST_ROUTER_FAIL_CLOSED"
+        assert res["error_code"] == "ONLINEBOOST_ROUTER_UNAVAILABLE"
+        assert trace.early_return is True
+        assert trace.response_status == 503
+        mock_generic_ai.assert_not_called()
+        mock_acad.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_cto_08_legacy_sku_249k_without_historical_order_rejected():
+    """CTO #8: New request with legacy SKU OB-BATCH1-249K and no historical DB order is rejected 403."""
+    import httpx
+    from fastapi import FastAPI
+    from app.routes import payment as payment_route
+
+    app = FastAPI()
+    app.include_router(payment_route.payment_router)
+
+    fake_conn = MagicMock()
+    fake_cur = MagicMock()
+    fake_cur.fetchone.return_value = None
+    fake_conn.cursor.return_value.__enter__.return_value = fake_cur
+
+    with patch.object(payment_route, "get_db_connection", return_value=fake_conn), patch(
+        "app.core.security.payment_auth_guard.verify_stage2_payment_initiation_request"
+    ) as mock_hmac, patch(
+        "app.services.payment_intent_lifecycle.PaymentIntentLifecycleService"
+    ) as mock_lifecycle:
+        transport = httpx.ASGITransport(app=app)
+        async with httpx.AsyncClient(transport=transport, base_url="http://testserver") as client:
+            resp = await client.post(
+                "/api/v1/payments/qris/create",
+                headers={"Idempotency-Key": "ik-legacy-249k"},
+                json={
+                    "tenant_slug": "onlineboost",
+                    "external_id": "ORD-NEW-LEGACY-TRY",
+                    "amount": 249000,
+                    "product_name": "OB-BATCH1-249K",
+                },
+            )
+        assert resp.status_code == 403, resp.text
+        assert resp.json()["detail"]["error_code"] == "LEGACY_SKU_RETIRED"
+        mock_hmac.assert_not_called()
+        mock_lifecycle.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_p2_01_flow_idempotency_not_marked_on_failure_and_retry_succeeds():
+    """P2-01: Failed Meta Flow API dispatch does not burn idempotency key; retry succeeds."""
+    phone = "6281200006666"
+    raw_msg = {"id": "wamid.FLOW_RETRY_1", "type": "text", "text": {"body": "MAU"}}
+
+    with patch(
+        "app.services.whatsapp.cloud_api.send_whatsapp_flow",
+        new_callable=AsyncMock,
+        side_effect=[RuntimeError("meta timeout"), {"messages": [{"id": "wamid.FLOW_OK"}]}],
+    ) as mock_flow:
+        r_fail = await onlineboost_hybrid_router.process_inbound(
+            phone=phone,
+            incoming_text="MAU",
+            raw_msg=raw_msg,
+            phone_number_id=ONLINEBOOST_PHONE_NUMBER_ID,
+        )
+        assert r_fail["success"] is False
+        assert r_fail["action"] == "FLOW_DISPATCH_FAILED"
+        assert r_fail["retryable"] is True
+        assert mock_flow.await_count == 1
+
+        r_ok = await onlineboost_hybrid_router.process_inbound(
+            phone=phone,
+            incoming_text="MAU",
+            raw_msg=raw_msg,
+            phone_number_id=ONLINEBOOST_PHONE_NUMBER_ID,
+        )
+        assert r_ok["success"] is True
+        assert r_ok["action"] == "SEND_REGISTRATION_FLOW"
+        assert r_ok["flow_dispatched"] is True
+        assert mock_flow.await_count == 2
+
+
+@pytest.mark.asyncio
+async def test_p2_03_historical_249k_replay_preserves_label_and_capi_product_id():
+    """P2-03: Historical OB-BATCH1-249K replay preserves legacy label & CAPI product ID."""
+    order_id = "ORD-HIST-249K-001"
+    hist_order = {
+        "id": order_id,
+        "tenant_slug": "onlineboost",
+        "product_id": "kelas-inkubasi-ctwa-batch-1-scale",
+        "gross_amount": 248900,
+        "customer_name": "Alumni",
+        "customer_phone": "6281200007777",
+        "status": "PAID",
+        "payment_status": "PAID",
+        "metadata": {"sku_id": "OB-BATCH1-249K"},
+    }
+    fake_sb = MagicMock()
+    fake_sb.table.return_value.select.return_value.eq.return_value.limit.return_value.execute.return_value = MagicMock(
+        data=[hist_order]
+    )
+    mock_resp = MagicMock()
+    mock_resp.status_code = 200
+    mock_resp.json.return_value = {
+        "ok": True,
+        "result": {"invite_link": "https://t.me/+hist_249k", "member_limit": 1},
+    }
+    with patch.dict(
+        os.environ,
+        {"TELEGRAM_ONLINEBOOST_BOT_TOKEN": "123456:dummy_ob_bot_token"},
+        clear=False,
+    ), patch("httpx.AsyncClient.post", new_callable=AsyncMock, return_value=mock_resp), patch(
+        "app.services.whatsapp.cloud_api.send_whatsapp_text",
+        new_callable=AsyncMock,
+    ), patch(
+        "app.modules.tracking.capi_dispatcher.capi_dispatcher.dispatch_purchase",
+        new_callable=AsyncMock,
+    ) as mock_capi, patch(
+        "app.services.ctwa_fulfillment_service.get_supabase",
+        return_value=fake_sb,
+    ):
+        res = await ctwa_fulfillment_service.fulfill_onlineboost_ctwa_order(
+            order_id=order_id,
+            buyer_phone="6281200007777",
+            amount=248900,
+        )
+        assert res["status"] == "SUCCESS"
+        assert "Kelas Inkubasi CTWA Batch 1" in res["confirmation_message"]
+        assert mock_capi.call_args.kwargs["product_ids"] == ["kelas-inkubasi-ctwa-batch-1-scale"]

@@ -502,7 +502,65 @@ async def create_dynamic_qris_endpoint(
         unique_code = 0
         sku = "OB-BATCH1-299K"
     elif "OB-BATCH1-249K" in sku_upper:
-        # Backward-compat only for explicit legacy SKU callers/replay fixtures.
+        # P2-02: Legacy SKU OB-BATCH1-249K is strictly retired for new orders.
+        # Allow ONLY when an existing historical OB-BATCH1-249K order is verified in DB.
+        is_verified_historical = False
+        try:
+            conn_hist = get_db_connection()
+            try:
+                with conn_hist.cursor() as cur_hist:
+                    cur_hist.execute(
+                        """
+                        SELECT id, tenant_slug, product_id, gross_amount, metadata
+                        FROM public.orders
+                        WHERE id = %s
+                        LIMIT 1;
+                        """,
+                        (order_id,),
+                    )
+                    hist_row = cur_hist.fetchone()
+                if hist_row:
+                    if isinstance(hist_row, dict):
+                        h_slug = str(hist_row.get("tenant_slug") or "").strip().lower()
+                        h_prod = str(hist_row.get("product_id") or "").strip().lower()
+                        h_amt = hist_row.get("gross_amount")
+                        h_meta = hist_row.get("metadata") or {}
+                    else:
+                        h_slug = str(hist_row[1] or "").strip().lower()
+                        h_prod = str(hist_row[2] or "").strip().lower()
+                        h_amt = hist_row[3]
+                        h_meta = hist_row[4] or {}
+                    if isinstance(h_meta, str):
+                        try:
+                            h_meta = json.loads(h_meta)
+                        except Exception:
+                            h_meta = {}
+                    h_sku = str((h_meta if isinstance(h_meta, dict) else {}).get("sku_id") or (h_meta if isinstance(h_meta, dict) else {}).get("sku") or "").strip().upper()
+                    try:
+                        h_amt_int = int(round(float(h_amt)))
+                    except (TypeError, ValueError):
+                        h_amt_int = 0
+                    tenant_ok = (not h_slug) or (h_slug == str(target_tenant).strip().lower())
+                    sku_ok = (h_sku == "OB-BATCH1-249K") or (h_prod == "kelas-inkubasi-ctwa-batch-1-scale")
+                    amt_ok = 248000 <= h_amt_int <= 249000
+                    is_verified_historical = bool(tenant_ok and sku_ok and amt_ok)
+            finally:
+                try:
+                    conn_hist.close()
+                except Exception:
+                    pass
+        except Exception as _hist_err:
+            logger.warning(f"[PAYMENT_ROUTE] Legacy OB-BATCH1-249K historical verification failed: {_hist_err}")
+            is_verified_historical = False
+
+        if not is_verified_historical:
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail={
+                    "error_code": "LEGACY_SKU_RETIRED",
+                    "message": "SKU OB-BATCH1-249K sudah tidak aktif untuk pesanan baru dan tidak memiliki order historis terverifikasi.",
+                },
+            )
         authoritative_amount = 249000
         unique_code = 0
         sku = "OB-BATCH1-249K"

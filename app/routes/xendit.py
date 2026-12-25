@@ -834,14 +834,53 @@ async def process_xendit_webhook_core(
     # Normal Settlement (status == "PERSISTED")
     xendit_service.mark_settled(external_id)
 
+    # P1-03: Durable & idempotent OnlineBoost fulfillment wired directly into the active
+    # Xendit webhook settlement path (ONLY after authoritative PERSISTED commit; replays
+    # hitting ALREADY_PROCESSED never mint a second invite link).
+    fulfillment_res = None
+    committed_sku = str(commit_res.get("sku_id") or "").strip().upper()
+    from app.services.ctwa_fulfillment_service import ALL_ONLINEBOOST_FULFILLMENT_SKUS
+    if committed_sku in ALL_ONLINEBOOST_FULFILLMENT_SKUS or str(external_id).startswith("ORD-OB-"):
+        try:
+            from app.services.onlineboost_hybrid_router import onlineboost_hybrid_router
+            fulfillment_res = await onlineboost_hybrid_router.fulfill_paid_order(
+                order_id=str(external_id),
+                amount=commit_res.get("verified_amount", parsed_amount),
+            )
+            logger.info(
+                "[Xendit OnlineBoost Fulfillment] order=%s sku=%s status=%s",
+                external_id,
+                committed_sku or "<order_prefix>",
+                (fulfillment_res or {}).get("status"),
+            )
+        except Exception as _ob_ful_err:
+            logger.error(
+                "[Xendit OnlineBoost Fulfillment Error] order=%s err=%s",
+                external_id,
+                _ob_ful_err,
+                exc_info=True,
+            )
+            fulfillment_res = {
+                "status": "FULFILLMENT_PENDING_RETRY",
+                "error_code": "FULFILLMENT_DISPATCH_ERROR",
+            }
+
+    resp_payload: Dict[str, Any] = {
+        "status": "SUCCESS",
+        "message": "Payment verified and settled",
+        "external_id": external_id,
+        "amount": parsed_amount,
+    }
+    if fulfillment_res is not None:
+        resp_payload["fulfillment"] = {
+            "status": fulfillment_res.get("status"),
+            "error_code": fulfillment_res.get("error_code"),
+            "idempotency_hit": bool(fulfillment_res.get("idempotency_hit", False)),
+        }
+
     return {
         "http_status": 200,
-        "response": {
-            "status": "SUCCESS",
-            "message": "Payment verified and settled",
-            "external_id": external_id,
-            "amount": parsed_amount,
-        }
+        "response": resp_payload,
     }
 
 

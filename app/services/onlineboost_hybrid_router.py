@@ -686,21 +686,15 @@ class OnlineBoostHybridRouter:
         if attr_snapshot:
             order_metadata.update(attr_snapshot)
 
-        session.update(
-            {
-                "current_state": "STATE_PAYMENT_PENDING",
-                "order_id": order_id,
-                "invoice_id": order_id,
-                "unique_code": downward_code,
-                "total_amount": total_amount,
-                "invoice_url": invoice_url,
-            }
-        )
+        # P1-01: Persist canonical PENDING order to authoritative DB (Supabase / PostgreSQL)
+        # STRICTLY BEFORE sending QRIS image/link, updating session state, or firing CAPI.
+        persisted_supabase = False
+        persisted_pg = False
 
         sb = get_supabase()
         if sb:
             try:
-                sb.table("orders").insert(
+                sb_res = sb.table("orders").insert(
                     {
                         "id": order_id,
                         "tenant_slug": ONLINEBOOST_TENANT_SLUG,
@@ -716,6 +710,8 @@ class OnlineBoostHybridRouter:
                         "updated_at": now_iso,
                     }
                 ).execute()
+                if sb_res is not None:
+                    persisted_supabase = True
             except Exception as sb_err:
                 logger.warning("[ONLINEBOOST_ROUTER] Supabase order insert error: %s", sb_err)
 
@@ -723,37 +719,74 @@ class OnlineBoostHybridRouter:
             from app.core.database import get_db_connection
 
             conn = get_db_connection()
-            with conn.cursor() as cur:
-                cur.execute(
-                    """
-                    INSERT INTO orders (
-                        id, tenant_slug, product_id, product_title, gross_amount,
-                        customer_name, customer_phone, customer_email, status, metadata,
-                        created_at, updated_at
-                    ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, 'PENDING', %s, %s, %s)
-                    ON CONFLICT (id) DO UPDATE SET
-                        gross_amount = EXCLUDED.gross_amount,
-                        metadata = EXCLUDED.metadata,
-                        updated_at = NOW();
-                    """,
-                    (
-                        order_id,
-                        ONLINEBOOST_TENANT_SLUG,
-                        ONLINEBOOST_BATCH1_SLUG,
-                        ONLINEBOOST_BATCH1_NAME,
-                        total_amount,
-                        clean_name,
-                        clean_phone,
-                        clean_email,
-                        json.dumps(order_metadata),
-                        now,
-                        now,
-                    ),
-                )
-                conn.commit()
-            conn.close()
+            try:
+                with conn.cursor() as cur:
+                    cur.execute(
+                        """
+                        INSERT INTO orders (
+                            id, tenant_slug, product_id, product_title, gross_amount,
+                            customer_name, customer_phone, customer_email, status, metadata,
+                            created_at, updated_at
+                        ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, 'PENDING', %s, %s, %s)
+                        ON CONFLICT (id) DO UPDATE SET
+                            gross_amount = EXCLUDED.gross_amount,
+                            metadata = EXCLUDED.metadata,
+                            updated_at = NOW();
+                        """,
+                        (
+                            order_id,
+                            ONLINEBOOST_TENANT_SLUG,
+                            ONLINEBOOST_BATCH1_SLUG,
+                            ONLINEBOOST_BATCH1_NAME,
+                            total_amount,
+                            clean_name,
+                            clean_phone,
+                            clean_email,
+                            json.dumps(order_metadata),
+                            now,
+                            now,
+                        ),
+                    )
+                    conn.commit()
+                    persisted_pg = True
+            finally:
+                try:
+                    conn.close()
+                except Exception:
+                    pass
         except Exception as pg_err:
-            logger.debug("[ONLINEBOOST_ROUTER] Postgres order insert note: %s", pg_err)
+            logger.warning("[ONLINEBOOST_ROUTER] Postgres order insert error: %s", pg_err)
+
+        if not (persisted_supabase or persisted_pg):
+            logger.error(
+                "[ONLINEBOOST_ROUTER CRITICAL] Failed to persist canonical PENDING order %s "
+                "to both Supabase and PostgreSQL. Aborting QRIS dispatch (fail-closed).",
+                order_id,
+            )
+            session["current_state"] = "STATE_ORDER_PERSISTENCE_FAILED"
+            return {
+                "status": "ORDER_PERSISTENCE_FAILED",
+                "error_code": "ORDER_PERSISTENCE_FAILED",
+                "error": "Failed to persist canonical PENDING order before dispatching QRIS.",
+                "order_id": None,
+                "total_amount": total_amount,
+                "qris_payload": "",
+                "caption": (
+                    f"Mohon maaf Kak {clean_name}, pencatatan pesanan sedang mengalami kendala sementara "
+                    "sehingga kode QRIS belum kami terbitkan. Silakan coba kembali beberapa saat lagi."
+                ),
+            }
+
+        session.update(
+            {
+                "current_state": "STATE_PAYMENT_PENDING",
+                "order_id": order_id,
+                "invoice_id": order_id,
+                "unique_code": downward_code,
+                "total_amount": total_amount,
+                "invoice_url": invoice_url,
+            }
+        )
 
         total_formatted = format_idr(total_amount)
         qris_caption = (
@@ -1020,6 +1053,21 @@ class OnlineBoostHybridRouter:
                     "current_state": "STATE_PAYMENT_NOT_AUTHORIZED",
                 }
 
+            if gk_result.get("status") == "ORDER_PERSISTENCE_FAILED":
+                caption = gk_result.get("caption") or ""
+                return {
+                    "success": False,
+                    "status": "error",
+                    "action": "ORDER_PERSISTENCE_FAILED",
+                    "error_code": "ORDER_PERSISTENCE_FAILED",
+                    "reply": caption,
+                    "reply_text": caption,
+                    "qris_payload": "",
+                    "order_id": None,
+                    "total_amount": ONLINEBOOST_BATCH1_PRICE_IDR,
+                    "current_state": "STATE_ORDER_PERSISTENCE_FAILED",
+                }
+
             if gk_result.get("status") == "QRIS_GENERATION_FAILED":
                 caption = gk_result.get("caption") or ""
                 return {
@@ -1103,12 +1151,13 @@ class OnlineBoostHybridRouter:
             idempotency_key = (
                 f"{inbound_msg_id}_{clean_phone}" if inbound_msg_id else f"flow_sent_{clean_phone}"
             )
+            # P2-01: Mark idempotency key ONLY AFTER Meta Flow API confirms success.
+            # Failed dispatches remain retryable on subsequent inbound messages.
             flow_dispatched = False
+            flow_failed = False
             if idempotency_key not in self._dispatched_flow_keys:
-                self._dispatched_flow_keys.add(idempotency_key)
-                flow_dispatched = True
                 try:
-                    await cloud_api.send_whatsapp_flow(
+                    flow_resp = await cloud_api.send_whatsapp_flow(
                         to_phone=clean_phone,
                         flow_id=ONLINEBOOST_FLOW_ID,
                         flow_token=ONLINEBOOST_FLOW_TOKEN,
@@ -1120,8 +1169,42 @@ class OnlineBoostHybridRouter:
                         tenant_id=ONLINEBOOST_TENANT_SLUG,
                         phone_number_id=resolved_phone_id,
                     )
+                    if isinstance(flow_resp, dict) and (
+                        bool(flow_resp.get("messages")) or flow_resp.get("success") is True
+                    ):
+                        self._dispatched_flow_keys.add(idempotency_key)
+                        flow_dispatched = True
+                    else:
+                        flow_failed = True
+                        logger.warning(
+                            "[ONLINEBOOST_ROUTER] WhatsApp Flow send returned unconfirmed response; leaving idempotency key unset for retry."
+                        )
                 except Exception as flow_err:
-                    logger.warning("[ONLINEBOOST_ROUTER] WhatsApp Flow send note: %s", flow_err)
+                    flow_failed = True
+                    logger.warning("[ONLINEBOOST_ROUTER] WhatsApp Flow send failed (retryable): %s", flow_err)
+
+            if flow_failed:
+                return {
+                    "success": False,
+                    "status": "error",
+                    "action": "FLOW_DISPATCH_FAILED",
+                    "flow_id": ONLINEBOOST_FLOW_ID,
+                    "flow_dispatched": False,
+                    "retryable": True,
+                    "sku_id": ONLINEBOOST_BATCH1_SKU,
+                    "price_idr": ONLINEBOOST_BATCH1_PRICE_IDR,
+                    "landing_page_url": ONLINEBOOST_LANDING_PAGE_URL,
+                    "llm_used": False,
+                    "reply": (
+                        "Mohon maaf Kak, formulir pendaftaran sementara gagal terkirim. "
+                        "Silakan balas *MAU* kembali beberapa saat lagi."
+                    ),
+                    "reply_text": (
+                        "Mohon maaf Kak, formulir pendaftaran sementara gagal terkirim. "
+                        "Silakan balas *MAU* kembali beberapa saat lagi."
+                    ),
+                    "current_state": session.get("current_state"),
+                }
 
             session["current_state"] = "STATE_FLOW_SENT"
             return {

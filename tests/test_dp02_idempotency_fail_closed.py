@@ -439,8 +439,8 @@ async def test_dp02_1_create_intent_db_outage_fails_closed_zero_xendit_calls():
                 json={
                     "tenant_slug": "onlineboost",
                     "external_id": "ORD-DP02-DB-DOWN",
-                    "amount": 249000,
-                    "product_name": "OB-BATCH1-249K",
+                    "amount": 299000,
+                    "product_name": "OB-BATCH1-299K",
                 },
             )
 
@@ -479,7 +479,7 @@ async def test_dp02_2_concurrent_replay_produces_single_intent_and_single_qris()
                 "reference_id": order_id,
                 "external_id": order_id,
                 "status": "ACTIVE",
-                "amount": 249000,
+                "amount": 299000,
                 "qr_string": "00020101021254062490005802ID5909BoonTrack6304ABCD",
                 "expires_at": provider_expiry,
             },
@@ -496,7 +496,7 @@ async def test_dp02_2_concurrent_replay_produces_single_intent_and_single_qris()
                         "reference_id": order_id,
                         "external_id": order_id,
                         "status": "ACTIVE",
-                        "amount": 249000,
+                        "amount": 299000,
                         "qr_string": "00020101021254062490005802ID5909BoonTrack6304ABCD",
                         "expires_at": provider_expiry,
                     }
@@ -524,8 +524,8 @@ async def test_dp02_2_concurrent_replay_produces_single_intent_and_single_qris()
     payload_body = {
         "tenant_slug": "onlineboost",
         "external_id": order_id,
-        "amount": 249000,
-        "product_name": "OB-BATCH1-249K",
+        "amount": 299000,
+        "product_name": "OB-BATCH1-299K",
     }
 
     transport = httpx.ASGITransport(app=app)
@@ -615,8 +615,8 @@ async def test_dp02_3_ambiguous_timeout_reconciles_existing_qris_without_duplica
     payload_body = {
         "tenant_slug": "onlineboost",
         "external_id": order_id,
-        "amount": 249000,
-        "product_name": "OB-BATCH1-249K",
+        "amount": 299000,
+        "product_name": "OB-BATCH1-299K",
     }
 
     with (
@@ -627,7 +627,7 @@ async def test_dp02_3_ambiguous_timeout_reconciles_existing_qris_without_duplica
                 "reference_id": order_id,
                 "external_id": order_id,
                 "status": "ACTIVE",
-                "amount": 249000,
+                "amount": 299000,
                 "qr_string": "00020101021254062490005802ID5909BoonTrack6304REC1",
                 "expires_at": "2026-12-07T00:00:00Z",
             },
@@ -692,13 +692,13 @@ async def test_dp02_3b_reconcile_provider_already_paid_syncs_without_second_qris
     seeded_req = payment_route.CreateDynamicQRISRequest(
         tenant_slug="onlineboost",
         external_id=order_id,
-        amount=249000,
-        product_name="OB-BATCH1-249K",
+        amount=299000,
+        product_name="OB-BATCH1-299K",
     )
     svc.initiate_or_reconcile_intent(
         tenant_id="onlineboost",
         order_id=order_id,
-        amount=249000,
+        amount=299000,
         idempotency_key=idemp_key,
         request_payload=seeded_req.model_dump(),
         db_conn=conn,
@@ -746,7 +746,7 @@ async def test_dp02_3b_reconcile_provider_already_paid_syncs_without_second_qris
                 "reference_id": order_id,
                 "external_id": order_id,
                 "status": "COMPLETED",
-                "amount": 249000,
+                "amount": 299000,
                 "qr_string": "00020101021254062490005802ID5909BoonTrack6304PAID",
             },
         ) as (mock_api_url, _get_paths),
@@ -772,8 +772,8 @@ async def test_dp02_3b_reconcile_provider_already_paid_syncs_without_second_qris
                     json={
                         "tenant_slug": "onlineboost",
                         "external_id": order_id,
-                        "amount": 249000,
-                        "product_name": "OB-BATCH1-249K",
+                        "amount": 299000,
+                        "product_name": "OB-BATCH1-299K",
                     },
                 )
 
@@ -953,13 +953,13 @@ async def test_dp02_blocker_b_settled_amount_validation_and_safe_recovery_on_aut
     seeded_req = payment_route.CreateDynamicQRISRequest(
         tenant_slug="onlineboost",
         external_id=order_id,
-        amount=249000,
-        product_name="OB-BATCH1-249K",
+        amount=299000,
+        product_name="OB-BATCH1-299K",
     )
     svc.initiate_or_reconcile_intent(
         tenant_id="onlineboost",
         order_id=order_id,
-        amount=249000,
+        amount=299000,
         idempotency_key=idemp_key,
         request_payload=seeded_req.model_dump(),
         db_conn=conn,
@@ -996,10 +996,10 @@ async def test_dp02_blocker_b_settled_amount_validation_and_safe_recovery_on_aut
             "qr_id": "qr_dp02_blkb_001",
             "qr_string": "00020101021254062490005802ID5909BoonTrack6304BLKB",
             "qr_code_url": "https://api.qrserver.com/v1/create-qr-code/?data=test",
-            "amount": 249000,
+            "amount": 299000,
             "expires_at": "2026-12-07T00:00:00Z",
             "external_id": order_id,
-            "raw_response": {"id": "qr_dp02_blkb_001", "amount": 249000, "status": "COMPLETED"},
+            "raw_response": {"id": "qr_dp02_blkb_001", "amount": 299000, "status": "COMPLETED"},
         }
     )
     mock_adapter.create_dynamic_qris = AsyncMock()
@@ -1024,8 +1024,8 @@ async def test_dp02_blocker_b_settled_amount_validation_and_safe_recovery_on_aut
                 json={
                     "tenant_slug": "onlineboost",
                     "external_id": order_id,
-                    "amount": 249000,
-                    "product_name": "OB-BATCH1-249K",
+                    "amount": 299000,
+                    "product_name": "OB-BATCH1-299K",
                 },
             )
 
@@ -1227,13 +1227,13 @@ async def test_dp02_p0_blocker_a_known_qrid_404_fails_closed_zero_second_qris():
     seeded_req = payment_route.CreateDynamicQRISRequest(
         tenant_slug="onlineboost",
         external_id=order_id,
-        amount=249000,
-        product_name="OB-BATCH1-249K",
+        amount=299000,
+        product_name="OB-BATCH1-299K",
     )
     svc.initiate_or_reconcile_intent(
         tenant_id="onlineboost",
         order_id=order_id,
-        amount=249000,
+        amount=299000,
         idempotency_key=idemp_key,
         request_payload=seeded_req.model_dump(),
         db_conn=conn,
@@ -1292,8 +1292,8 @@ async def test_dp02_p0_blocker_a_known_qrid_404_fails_closed_zero_second_qris():
                     json={
                         "tenant_slug": "onlineboost",
                         "external_id": order_id,
-                        "amount": 249000,
-                        "product_name": "OB-BATCH1-249K",
+                        "amount": 299000,
+                        "product_name": "OB-BATCH1-299K",
                     },
                 )
 
@@ -1322,13 +1322,13 @@ async def test_dp02_p0_2_unsupported_or_empty_provider_status_fails_closed(bad_s
     seeded_req = payment_route.CreateDynamicQRISRequest(
         tenant_slug="onlineboost",
         external_id=order_id,
-        amount=249000,
-        product_name="OB-BATCH1-249K",
+        amount=299000,
+        product_name="OB-BATCH1-299K",
     )
     svc.initiate_or_reconcile_intent(
         tenant_id="onlineboost",
         order_id=order_id,
-        amount=249000,
+        amount=299000,
         idempotency_key=idemp_key,
         request_payload=seeded_req.model_dump(),
         db_conn=conn,
@@ -1368,7 +1368,7 @@ async def test_dp02_p0_2_unsupported_or_empty_provider_status_fails_closed(bad_s
         "id": qr_id,
         "reference_id": order_id,
         "external_id": order_id,
-        "amount": 249000,
+        "amount": 299000,
         "qr_string": "00020101021254062490005802ID5909BoonTrack6304BADS",
     }
     if bad_status is not None:
@@ -1379,7 +1379,7 @@ async def test_dp02_p0_2_unsupported_or_empty_provider_status_fails_closed(bad_s
         _mock_xendit_qr_http_server(200, bad_payload) as (mock_api_url, _),
         _isolated_remote_signer_http_server(mock_api_url, priv_hex=priv_hex),
     ):
-        rec = await adapter.reconcile_dynamic_qris_by_reference(order_id, expected_amount=249000, qr_id=qr_id)
+        rec = await adapter.reconcile_dynamic_qris_by_reference(order_id, expected_amount=299000, qr_id=qr_id)
         assert rec["found"] is False
         assert rec["inconclusive_status"] is True
         assert rec["error"].startswith("UNSUPPORTED_PROVIDER_STATUS:")
@@ -1399,8 +1399,8 @@ async def test_dp02_p0_2_unsupported_or_empty_provider_status_fails_closed(bad_s
                     json={
                         "tenant_slug": "onlineboost",
                         "external_id": order_id,
-                        "amount": 249000,
-                        "product_name": "OB-BATCH1-249K",
+                        "amount": 299000,
+                        "product_name": "OB-BATCH1-299K",
                     },
                 )
 

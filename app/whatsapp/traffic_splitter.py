@@ -1981,8 +1981,36 @@ class TenantWebhookRouter:
                     trace.response_status = 200
                     trace.response_payload = res
                     return res
+                # P1-04: Empty response on onlineboost path MUST fail closed (never fall through).
+                logger.error("[ONLINEBOOST_HYBRID_ROUTER_EMPTY] Router returned empty response; failing closed.")
+                fail_res = {
+                    "status": "error",
+                    "purpose": "TENANT_SALES",
+                    "tenant": "onlineboost",
+                    "action": "ONLINEBOOST_ROUTER_FAIL_CLOSED",
+                    "error_code": "ONLINEBOOST_ROUTER_UNAVAILABLE",
+                    "reply": "Mohon maaf Kak, layanan OnlineBoost sedang mengalami gangguan sementara. Silakan coba beberapa saat lagi.",
+                }
+                trace.early_return = True
+                trace.response_status = 503
+                trace.response_payload = fail_res
+                return fail_res
             except Exception as _ob_err:
+                # P1-04: Fail-closed early return — NEVER fall through to generic state guard,
+                # generic AI, or legacy commerce router for tenant 'onlineboost'.
                 logger.error(f"[ONLINEBOOST_HYBRID_ROUTER_ERROR] {_ob_err}", exc_info=True)
+                fail_res = {
+                    "status": "error",
+                    "purpose": "TENANT_SALES",
+                    "tenant": "onlineboost",
+                    "action": "ONLINEBOOST_ROUTER_FAIL_CLOSED",
+                    "error_code": "ONLINEBOOST_ROUTER_UNAVAILABLE",
+                    "reply": "Mohon maaf Kak, layanan OnlineBoost sedang mengalami gangguan sementara. Silakan coba beberapa saat lagi.",
+                }
+                trace.early_return = True
+                trace.response_status = 503
+                trace.response_payload = fail_res
+                return fail_res
 
         # =====================================================================
         # 1.5. BOONTRACK ACADEMY: WARM LAUNCH ALUMNI STATE MACHINE (NON-ONLINEBOOST ONLY)

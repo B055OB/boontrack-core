@@ -491,8 +491,8 @@ async def test_route_allow_valid_first_party_xendit_tuple_reaches_intent_and_ada
                 json={
                     "tenant_slug": "test-first-party",
                     "external_id": "ORD-FP-TEST-001",
-                    "amount": 249000,
-                    "product_name": "OB-BATCH1-249K",
+                    "amount": 299000,
+                    "product_name": "OB-BATCH1-299K",
                     "checkout_purpose": TEST_PURPOSE,
                 },
             )
@@ -558,8 +558,8 @@ async def test_route_deny_matrix_zero_intent_and_zero_xendit_calls(
     body: Dict[str, Any] = {
         "tenant_slug": "test-first-party",
         "external_id": "ORD-FP-DENY-001",
-        "amount": 249000,
-        "product_name": "OB-BATCH1-249K",
+        "amount": 299000,
+        "product_name": "OB-BATCH1-299K",
     }
     body.update(body_override)
     headers = {"Idempotency-Key": f"ik-deny-{case_name}", **headers_extra}
@@ -688,8 +688,8 @@ async def test_payment_route_maps_payment_authorization_error_without_500(
                 json={
                     "tenant_slug": "test-first-party",
                     "external_id": "ORD-FP-AUTHERR-001",
-                    "amount": 249000,
-                    "product_name": "OB-BATCH1-249K",
+                    "amount": 299000,
+                    "product_name": "OB-BATCH1-299K",
                     "checkout_purpose": TEST_PURPOSE,
                 },
             )

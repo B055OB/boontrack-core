@@ -1217,3 +1217,96 @@ jobs:
           name: stage2-pg17-audit-logs-${{ github.sha }}
           path: /tmp/stage2_pg17_test_results.log
           retention-days: 7
+
+  waba-hybrid-dual-routers-audit:
+    name: WABA Hybrid Dual Routers & OTP Freeze Audit (PR #62)
+    runs-on: ubuntu-latest
+
+    env:
+      APP_ENV: test
+      ENV: test
+      ENVIRONMENT: test
+      BOONTRACK_ENV: test
+      CI: "true"
+      TEST_STRICT_DB_GUARD: "1"
+      POSTGRES_HOST: 127.0.0.1
+      POSTGRES_PORT: 5432
+      POSTGRES_DB: test_boontrack
+      POSTGRES_USER: test_user
+      POSTGRES_PASSWORD: test_password
+      DATABASE_URL: postgresql://test_user:test_password@127.0.0.1:5432/test_boontrack
+      STAGE1_TEST_DISPOSABLE_PG_DSN: postgresql://test_user:test_password@127.0.0.1:5432/bt_stage1_disposable_test_stage1
+      STAGE3_STEP0_DISPOSABLE_PG_DSN: postgresql://test_user:test_password@127.0.0.1:5432/bt_stage1_disposable_test_step0
+      STAGE3_STEP1_DISPOSABLE_PG_DSN: postgresql://test_user:test_password@127.0.0.1:5432/bt_stage1_disposable_test_step1
+      REDIS_HOST: 127.0.0.1
+      REDIS_PORT: 6379
+      REDIS_URL: redis://127.0.0.1:6379/0
+      SUPABASE_URL: http://127.0.0.1:54321
+      NEXT_PUBLIC_SUPABASE_URL: http://127.0.0.1:54321
+      EXPECTED_SUPABASE_URL: http://127.0.0.1:54321
+      SUPABASE_KEY: test_ci_supabase_anon_key_mock_999
+      SUPABASE_ANON_KEY: test_ci_supabase_anon_key_mock_999
+      SUPABASE_SERVICE_ROLE_KEY: test_ci_supabase_service_role_key_mock_999
+      STAGING_DATABASE_URL: ""
+      SUPABASE_DB_URL: ""
+      REVOKED_STAGING_DB_PASSWORD: ""
+      EVOLUTION_API_KEY: test_ci_evolution_api_key_placeholder
+      XENDIT_SECRET_KEY: test_ci_xendit_secret_key_mock_12345
+      XENDIT_CALLBACK_TOKEN: test_ci_xendit_callback_token_mock_12345
+      XENDIT_API_URL: http://127.0.0.1:58083
+      XENDIT_ENV: sandbox
+      PAYMENT_PROVENANCE_SIGNING_PRIVATE_KEYRING_JSON: '{"test-prov-key-v1": {"private_key_hex": "cf790e7c3e3b9ba5150c34d049a537897ef9602426232b1e440d4b05fb74dbd4", "status": "ACTIVE"}}'
+      PAYMENT_INTERNAL_HMAC_KEYRING_JSON: '{"p3d-test-hmac-v1": {"key_id": "p3d-test-hmac-v1", "secret": "p3d_test_ephemeral_internal_hmac_secret_key_64chars_0123456789abcdef", "status": "ACTIVE", "bound_principal": "service:core:payment_outbox_dispatcher"}}'
+
+    steps:
+      - name: Checkout Code at Exact Commit SHA
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: "pip"
+
+      - name: Install Dependencies
+        run: |
+          python -m pip install --upgrade pip
+          if [ -f requirements.txt ]; then pip install --prefer-binary -r requirements.txt; fi
+          pip install --no-deps aiogram==2.25.2
+          pip install pytest pytest-asyncio pytest-cov
+
+      - name: Verify PR Head Provenance & OTP Outbound Zero-Diff Freeze
+        run: |
+          set -euo pipefail
+          echo "PR_HEAD_SHA=${{ github.event.pull_request.head.sha }}" >> "$GITHUB_ENV"
+          echo "PR_BASE_SHA=${{ github.event.pull_request.base.sha }}" >> "$GITHUB_ENV"
+          BASE_REF="${{ github.event.pull_request.base.sha }}"
+          if [ -z "$BASE_REF" ]; then
+            BASE_REF="origin/main"
+          fi
+          echo "Checking 0-diff OTP outbound freeze against: $BASE_REF"
+          DIFF_OUT=$(git diff "$BASE_REF" -- app/services/whatsapp/cloud_api.py app/services/whatsapp/credentials.py)
+          if [ -n "$DIFF_OUT" ]; then
+            echo "❌ FAIL-CLOSED: OTP outbound freeze violated!" >&2
+            echo "$DIFF_OUT" >&2
+            exit 1
+          fi
+          echo "✅ OTP outbound freeze verified (0-line diff)."
+
+      - name: Run Dedicated WABA Hybrid Dual Routers Suite
+        run: |
+          set -o pipefail
+          echo "=== WABA Hybrid Dual Routers Suite (HEAD=$(git rev-parse HEAD)) ===" | tee /tmp/waba_hybrid_test_results.log
+          python -m pytest \
+            tests/test_waba_hybrid_dual_routers.py \
+            -v -ra --tb=short 2>&1 | tee -a /tmp/waba_hybrid_test_results.log
+
+      - name: Upload WABA Hybrid Audit Test Log
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: waba-hybrid-dual-routers-logs-${{ github.sha }}
+          path: /tmp/waba_hybrid_test_results.log
+          retention-days: 7
