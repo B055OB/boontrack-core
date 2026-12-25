@@ -1320,6 +1320,21 @@ jobs:
           fi
           echo "✅ OTP outbound freeze verified (0-line diff)."
 
+      - name: Bind Disposable PostgreSQL Container CIDR for Isolation Guard
+        run: |
+          set -euo pipefail
+          PG_CONTAINER=$(docker ps --filter "ancestor=postgres:15" -q | head -n 1)
+          if [ -z "$PG_CONTAINER" ]; then
+            PG_CONTAINER=$(docker ps --format '{{.ID}} {{.Image}}' | grep -i postgres | awk '{print $1}' | head -n 1)
+          fi
+          if [ -z "$PG_CONTAINER" ]; then
+            echo "❌ FAIL-CLOSED: PostgreSQL 15 service container not detected." >&2
+            exit 1
+          fi
+          PG_IP=$(docker inspect "$PG_CONTAINER" --format '{{range .NetworkSettings.Networks}}{{.IPAddress}}{{"\n"}}{{end}}' | grep -v '^$' | head -n 1)
+          echo "Detected disposable PG_IP: $PG_IP"
+          echo "TEST_ALLOWED_PG_CIDRS=${PG_IP}/32" >> "$GITHUB_ENV"
+
       - name: Run Dedicated WABA Hybrid Dual Routers Suite
         run: |
           set -o pipefail
