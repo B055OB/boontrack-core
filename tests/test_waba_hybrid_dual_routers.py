@@ -3222,3 +3222,438 @@ def test_p1_real_postgres_direct_webhook_safe_retry_and_ambiguous_quarantine():
             setup_conn.commit()
         finally:
             setup_conn.close()
+
+
+# =============================================================================
+# MICRO-PR #63 REGRESSION TESTS — TRAFFIC_SPLITTER -> GUARD 3 WIRING (TESTS A–D)
+# =============================================================================
+
+def _make_valid_ob_tenant_metadata(
+    *,
+    canonical_tenant_id: str = DUMMY_OB_UUID,
+    profile_status: str = "ACTIVE",
+    environment: str = "production",
+    profiles: dict | None = None,
+) -> dict:
+    if profiles is None:
+        profiles = {
+            DUMMY_OB_PROFILE_ID: {
+                "credential_profile_id": DUMMY_OB_PROFILE_ID,
+                "canonical_tenant_id": canonical_tenant_id,
+                "provider": "XENDIT",
+                "verification_method": "XENDIT_CALLBACK_TOKEN",
+                "expected_provider_account_id": DUMMY_OB_ACCOUNT_ID,
+                "environment": environment,
+                "profile_status": profile_status,
+                "verification_secrets": [
+                    {
+                        "secret_version_id": "v1",
+                        "secret_ref": "env://XENDIT_CALLBACK_TOKEN",
+                        "status": "ACTIVE",
+                        "created_at_utc": "2026-12-01T00:00:00Z",
+                    }
+                ],
+                "updated_at_utc": "2026-12-01T00:00:00Z",
+            }
+        }
+    return {
+        "payment_config": {
+            "active_provider": "XENDIT",
+            "credential_profiles": profiles,
+        }
+    }
+
+
+def _make_pr63_prod_env() -> dict[str, str]:
+    env = _make_valid_allowlist_env()
+    env["APP_ENV"] = "production"
+    env["PILOT_INTERNAL_WHITELIST"] = "6281200000222,6281200002222"
+    return env
+
+
+def _make_nfm_reply_msg(wamid: str = "wamid.PR63NFM") -> dict:
+    return {
+        "id": wamid,
+        "type": "interactive",
+        "interactive": {
+            "type": "nfm_reply",
+            "nfm_reply": {
+                "response_json": json.dumps(
+                    {
+                        "name": "Budi Santoso",
+                        "email": "budi@example.com",
+                        # Untrusted spoofed fields in Flow payload must be ignored
+                        "tenant_id": "99999999-9999-9999-9999-999999999999",
+                        "checkout_purpose": "SAAS_BILLING_SHOP",
+                        "credential_profile_id": "spoof_profile_id",
+                        "amount": 1000,
+                    }
+                )
+            },
+        },
+    }
+
+
+@pytest.mark.asyncio
+async def test_pr63_a_traffic_splitter_flow_non_whitelist_passes_guard3_held_by_guard4():
+    """Test A: Non-whitelist Flow (...7168) passes Guard 3 and is held by Guard 4 with WA priority-queue reply."""
+    from types import SimpleNamespace
+
+    tenant_ctx = SimpleNamespace(
+        tenant_id=DUMMY_OB_UUID,
+        slug="onlineboost",
+        tenant_slug="onlineboost",
+        name="OnlineBoost",
+        tenant_name="OnlineBoost",
+        metadata=_make_valid_ob_tenant_metadata(),
+    )
+    raw_msg = _make_nfm_reply_msg("wamid.PR63A")
+    trace = WebhookExecutionTrace("wamid.PR63A", ONLINEBOOST_PHONE_NUMBER_ID, "6281215567168", "")
+
+    order_inserts: list[str] = []
+
+    class _CountOrderConn:
+        def cursor(self, **kwargs):
+            cur = MagicMock()
+
+            def _exec(sql, params=None):
+                if "INSERT INTO" in str(sql).upper() and "ORDERS" in str(sql).upper():
+                    order_inserts.append(str(sql))
+
+            cur.execute.side_effect = _exec
+            cur.__enter__.return_value = cur
+            cur.__exit__.return_value = False
+            return cur
+
+        def commit(self):
+            pass
+
+        def rollback(self):
+            pass
+
+        def close(self):
+            pass
+
+    with patch.dict(os.environ, _make_pr63_prod_env(), clear=False), patch(
+        "app.services.academy_service.persist_hold_registration_intent",
+        return_value=(True, "memory", False),
+    ) as mock_persist_hold, patch(
+        "app.services.whatsapp.cloud_api.send_whatsapp_text",
+        new_callable=AsyncMock,
+        return_value={"messages": [{"id": "wamid.HOLD1"}]},
+    ) as mock_wa_text, patch(
+        "app.services.xendit_service.xendit_service.create_dynamic_qris",
+        new_callable=AsyncMock,
+    ) as mock_xendit, patch(
+        "app.core.database.get_db_connection",
+        side_effect=lambda: _CountOrderConn(),
+    ):
+        res = await TenantWebhookRouter.handle(
+            tenant_context=tenant_ctx,
+            sender_phone="6281215567168",
+            incoming_text="",
+            phone_number_id=ONLINEBOOST_PHONE_NUMBER_ID,
+            contact_name="Budi",
+            raw_msg=raw_msg,
+            trace=trace,
+        )
+
+        assert res["action"] == "GATEKEEPER_STRICT_HOLD"
+        assert res["status"] == "strict_hold"
+        assert res["order_id"] is None
+        assert "antrean prioritas" in (res.get("reply") or "").lower()
+        assert mock_persist_hold.call_count == 1
+        assert mock_wa_text.await_count == 1
+        sent_text = mock_wa_text.call_args.kwargs.get("text") or mock_wa_text.call_args.args[1]
+        assert "antrean prioritas" in sent_text.lower()
+        assert len(order_inserts) == 0
+        mock_xendit.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_pr63_b_traffic_splitter_flow_whitelist_passes_guard3_and_guard4_creates_order_and_qris():
+    """Test B: Whitelist Flow (...0222) passes Guard 3 & Guard 4 -> 1 PENDING Rp 299k order & mocked QRIS."""
+    from types import SimpleNamespace
+
+    tenant_ctx = SimpleNamespace(
+        tenant_id=DUMMY_OB_UUID,
+        slug="onlineboost",
+        tenant_slug="onlineboost",
+        name="OnlineBoost",
+        tenant_name="OnlineBoost",
+        metadata=_make_valid_ob_tenant_metadata(),
+    )
+    raw_msg = _make_nfm_reply_msg("wamid.PR63B")
+    trace = WebhookExecutionTrace("wamid.PR63B", ONLINEBOOST_PHONE_NUMBER_ID, "6281200000222", "")
+    fake_qr = "00020101021254062985005802ID5909BoonTrack6304ABCD"
+    order_inserts: list[str] = []
+
+    class _OrderInsertConn:
+        def cursor(self, **kwargs):
+            cur = MagicMock()
+
+            def _exec(sql, params=None):
+                s = " ".join(str(sql).split()).upper()
+                if "INSERT INTO" in s and "ORDERS" in s:
+                    order_inserts.append(s)
+                cur.rowcount = 1
+
+            cur.execute.side_effect = _exec
+            cur.__enter__.return_value = cur
+            cur.__exit__.return_value = False
+            return cur
+
+        def commit(self):
+            pass
+
+        def rollback(self):
+            pass
+
+        def close(self):
+            pass
+
+    with patch.dict(os.environ, _make_pr63_prod_env(), clear=False), patch(
+        "app.core.database.get_db_connection",
+        side_effect=lambda: _OrderInsertConn(),
+    ), patch(
+        "app.services.xendit_service.xendit_service.create_dynamic_qris",
+        new_callable=AsyncMock,
+        return_value={
+            "qr_id": "qr_pr63_mock_001",
+            "qr_string": fake_qr,
+            "invoice_url": "https://checkout.xendit.co/web/pr63_mock_001",
+        },
+    ) as mock_xendit, patch(
+        "app.services.onlineboost_hybrid_router.generate_qris_png_bytes",
+        return_value=b"\x89PNGFAKE",
+    ), patch(
+        "app.services.whatsapp.cloud_api.send_whatsapp_image",
+        new_callable=AsyncMock,
+        return_value={"messages": [{"id": "wamid.IMG_PR63"}]},
+    ), patch(
+        "app.services.whatsapp.cloud_api.send_whatsapp_text",
+        new_callable=AsyncMock,
+    ), patch(
+        "app.modules.tracking.capi_dispatcher.capi_dispatcher.dispatch_initiate_checkout",
+        new_callable=AsyncMock,
+    ):
+        res = await TenantWebhookRouter.handle(
+            tenant_context=tenant_ctx,
+            sender_phone="6281200000222",
+            incoming_text="",
+            phone_number_id=ONLINEBOOST_PHONE_NUMBER_ID,
+            contact_name="Budi",
+            raw_msg=raw_msg,
+            trace=trace,
+        )
+
+        assert res["status"] == "success"
+        assert res["action"] == "GATEKEEPER_QRIS_ISSUED"
+        assert str(res["order_id"]).startswith("ORD-OB-")
+        assert res["sku_id"] == ONLINEBOOST_BATCH1_SKU
+        assert 298000 <= int(res["total_amount"]) <= 299000
+        assert len(order_inserts) == 1
+        assert mock_xendit.await_count == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "case",
+    [
+        "wrong_phone_number_id",
+        "tenant_mismatch",
+        "profile_missing",
+        "profile_inactive",
+        "profile_ambiguous",
+    ],
+)
+async def test_pr63_c_traffic_splitter_invalid_identity_or_profile_fails_closed_guard3(case):
+    """Test C: Wrong phone_number_id, tenant mismatch, or missing/inactive/ambiguous profile fails closed in Guard 3."""
+    from types import SimpleNamespace
+
+    phone_id = ONLINEBOOST_PHONE_NUMBER_ID
+    meta = _make_valid_ob_tenant_metadata()
+    if case == "wrong_phone_number_id":
+        phone_id = "9999999999999999"
+    elif case == "tenant_mismatch":
+        meta = _make_valid_ob_tenant_metadata(canonical_tenant_id="aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee")
+    elif case == "profile_missing":
+        meta = _make_valid_ob_tenant_metadata(profiles={})
+    elif case == "profile_inactive":
+        meta = _make_valid_ob_tenant_metadata(profile_status="INACTIVE")
+    elif case == "profile_ambiguous":
+        p1 = dict(_make_valid_ob_tenant_metadata()["payment_config"]["credential_profiles"][DUMMY_OB_PROFILE_ID])
+        p2 = dict(p1)
+        p2["credential_profile_id"] = "prof_ob_test_002"
+        p2["expected_provider_account_id"] = "acct_ob_test_002"
+        meta = _make_valid_ob_tenant_metadata(
+            profiles={
+                DUMMY_OB_PROFILE_ID: p1,
+                "prof_ob_test_002": p2,
+            }
+        )
+
+    tenant_ctx = SimpleNamespace(
+        tenant_id=DUMMY_OB_UUID,
+        slug="onlineboost",
+        tenant_slug="onlineboost",
+        name="OnlineBoost",
+        tenant_name="OnlineBoost",
+        metadata=meta,
+    )
+    raw_msg = _make_nfm_reply_msg(f"wamid.PR63C_{case}")
+    trace = WebhookExecutionTrace(f"wamid.PR63C_{case}", phone_id, "6281200000222", "")
+    order_inserts: list[str] = []
+
+    class _FailIfOrderInsertedConn:
+        def cursor(self, **kwargs):
+            cur = MagicMock()
+
+            def _exec(sql, params=None):
+                if "INSERT INTO" in str(sql).upper() and "ORDERS" in str(sql).upper():
+                    order_inserts.append(str(sql))
+
+            cur.execute.side_effect = _exec
+            cur.__enter__.return_value = cur
+            cur.__exit__.return_value = False
+            return cur
+
+        def commit(self):
+            pass
+
+        def rollback(self):
+            pass
+
+        def close(self):
+            pass
+
+    with patch.dict(os.environ, _make_pr63_prod_env(), clear=False), patch(
+        "app.services.xendit_service.xendit_service.create_dynamic_qris",
+        new_callable=AsyncMock,
+    ) as mock_xendit, patch(
+        "app.core.database.get_db_connection",
+        side_effect=lambda: _FailIfOrderInsertedConn(),
+    ):
+        res = await TenantWebhookRouter.handle(
+            tenant_context=tenant_ctx,
+            sender_phone="6281200000222",
+            incoming_text="",
+            phone_number_id=phone_id,
+            contact_name="Budi",
+            raw_msg=raw_msg,
+            trace=trace,
+        )
+
+        assert res["status"] == "rejected"
+        assert res["error_code"] == "XENDIT_FIRST_PARTY_NOT_AUTHORIZED"
+        assert res["order_id"] is None
+        assert len(order_inserts) == 0
+        mock_xendit.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_pr63_d_other_channels_and_non_flow_messages_receive_no_checkout_auth_params():
+    """Test D: Non-Flow text, mismatched phone_number_id, other WABA, and webchat get no checkout auth params."""
+    from types import SimpleNamespace
+    from app.services.unified_conversation_service import unified_conversation_engine
+
+    ob_meta = _make_valid_ob_tenant_metadata()
+    ob_ctx = SimpleNamespace(
+        tenant_id=DUMMY_OB_UUID,
+        slug="onlineboost",
+        tenant_slug="onlineboost",
+        name="OnlineBoost",
+        tenant_name="OnlineBoost",
+        metadata=ob_meta,
+    )
+
+    with patch.dict(os.environ, _make_pr63_prod_env(), clear=False), patch(
+        "app.services.onlineboost_hybrid_router.onlineboost_hybrid_router.process_inbound",
+        new_callable=AsyncMock,
+        return_value={"success": True, "status": "success", "action": "AUTO_REPLY", "reply": "OK"},
+    ) as spy_process:
+        # 1. Non-Flow text message on official OnlineBoost WABA -> no checkout_purpose / credential_profile
+        await TenantWebhookRouter.handle(
+            tenant_context=ob_ctx,
+            sender_phone="6281200000222",
+            incoming_text="halo info harga",
+            phone_number_id=ONLINEBOOST_PHONE_NUMBER_ID,
+            contact_name="Budi",
+            raw_msg={"id": "wamid.PR63D_TEXT", "type": "text", "text": {"body": "halo info harga"}},
+            trace=WebhookExecutionTrace("wamid.PR63D_TEXT", ONLINEBOOST_PHONE_NUMBER_ID, "6281200000222", "halo"),
+        )
+        kw_text = spy_process.call_args.kwargs
+        assert kw_text["checkout_purpose"] is None
+        assert kw_text["credential_profile"] is None
+        assert kw_text["resolved_canonical_tenant_id"] == DUMMY_OB_UUID
+
+        # 2. Mismatched phone_number_id even with nfm_reply -> all 3 checkout auth params remain None
+        spy_process.reset_mock()
+        await TenantWebhookRouter.handle(
+            tenant_context=ob_ctx,
+            sender_phone="6281200000222",
+            incoming_text="",
+            phone_number_id="9999999999999999",
+            contact_name="Budi",
+            raw_msg=_make_nfm_reply_msg("wamid.PR63D_WRONG_PID"),
+            trace=WebhookExecutionTrace("wamid.PR63D_WRONG_PID", "9999999999999999", "6281200000222", ""),
+        )
+        kw_wrong = spy_process.call_args.kwargs
+        assert kw_wrong["checkout_purpose"] is None
+        assert kw_wrong["credential_profile"] is None
+        assert kw_wrong["resolved_canonical_tenant_id"] is None
+
+        # 3. Other tenant / WABA -> OnlineBoostHybridRouter is never invoked
+        spy_process.reset_mock()
+        other_ctx = SimpleNamespace(
+            tenant_id="22222222-3333-4444-8555-666666666666",
+            slug="other-shop",
+            tenant_slug="other-shop",
+            name="Other Shop",
+            tenant_name="Other Shop",
+            metadata={},
+        )
+        with patch(
+            "app.services.unified_conversation_service.unified_conversation_engine.process_chat",
+            new_callable=AsyncMock,
+            return_value={"success": True, "reply": "Halo dari toko lain"},
+        ), patch(
+            "app.services.whatsapp.cloud_api.send_whatsapp_text",
+            new_callable=AsyncMock,
+        ):
+            await TenantWebhookRouter.handle(
+                tenant_context=other_ctx,
+                sender_phone="6281200000222",
+                incoming_text="halo",
+                phone_number_id="8888888888888888",
+                contact_name="Budi",
+                raw_msg={"id": "wamid.PR63D_OTHER", "type": "text", "text": {"body": "halo"}},
+                trace=WebhookExecutionTrace("wamid.PR63D_OTHER", "8888888888888888", "6281200000222", "halo"),
+            )
+        spy_process.assert_not_called()
+
+    # 4. Webchat (unified_conversation_service.py) remains fail-closed in Guard 3
+    with patch.dict(os.environ, _make_pr63_prod_env(), clear=False), patch(
+        "app.services.unified_conversation_service.onboarding_service.get_tenant_details_by_slug",
+        return_value={
+            "tenant": {
+                "id": DUMMY_OB_UUID,
+                "slug": "onlineboost",
+                "name": "OnlineBoost",
+                "metadata": ob_meta,
+            }
+        },
+    ), patch(
+        "app.services.xendit_service.xendit_service.create_dynamic_qris",
+        new_callable=AsyncMock,
+    ) as mock_xendit_wc:
+        wc_res = await unified_conversation_engine.process_chat(
+            tenant_slug="onlineboost",
+            message="mau bayar qris sekarang",
+            sender_id="6281200000222",
+            sender_name="Budi",
+            channel="webchat",
+        )
+        assert wc_res["success"] is False
+        assert wc_res["error_code"] == "XENDIT_FIRST_PARTY_NOT_AUTHORIZED"
+        mock_xendit_wc.assert_not_called()
