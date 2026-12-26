@@ -897,15 +897,17 @@ async def process_xendit_webhook_core(
                     },
                 }
 
-        if (fulfillment_res or {}).get("status") == "OUTBOX_PERSISTENCE_FAILED":
+        if (fulfillment_res or {}).get("status") in ("OUTBOX_PERSISTENCE_FAILED", "AMBIGUOUS_EXTERNAL_OUTCOME"):
+            err_code = (fulfillment_res or {}).get("error_code") or (fulfillment_res or {}).get("status")
             return {
                 "http_status": 503,
                 "response": {
                     "status": "FAILED",
-                    "error": "OUTBOX_PERSISTENCE_FAILED",
-                    "error_code": "OUTBOX_PERSISTENCE_FAILED",
-                    "durable_recovery_persisted": False,
-                    "detail": (fulfillment_res or {}).get("error") or "Durable fulfillment outbox persistence failed.",
+                    "error": err_code,
+                    "error_code": err_code,
+                    "reconciliation_required": bool((fulfillment_res or {}).get("reconciliation_required", False)),
+                    "durable_recovery_persisted": bool((fulfillment_res or {}).get("durable_recovery_persisted", False)),
+                    "detail": (fulfillment_res or {}).get("error") or "Durable fulfillment persistence failed.",
                     "external_id": external_id,
                 },
             }

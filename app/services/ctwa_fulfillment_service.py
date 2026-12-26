@@ -16,11 +16,14 @@ Responsibilities:
 """
 
 import os
+import socket
 import time
 import json
+import uuid
+import asyncio
 import secrets
 import logging
-from typing import Dict, Any, Optional
+from typing import Dict, Any, List, Optional
 import httpx
 from datetime import datetime, timedelta, timezone
 
@@ -63,11 +66,239 @@ ALL_ONLINEBOOST_FULFILLMENT_SKUS = (
 PAID_SETTLEMENT_STATES = {"PAID", "SETTLED", "LUNAS", "COMPLETED"}
 ONLINEBOOST_FULFILLMENT_EVENT_TYPE = "ONLINEBOOST_TELEGRAM_FULFILLMENT"
 ONLINEBOOST_FULFILLMENT_MAX_RETRIES = 5
+ONLINEBOOST_FULFILLMENT_LEASE_SECONDS = 120
 ONLINEBOOST_CANONICAL_TENANT_ID = "e12acd29-6c18-487b-ade7-5422878c1c36"
+_fulfillment_worker_task: Optional[asyncio.Task] = None
+_fulfillment_worker_stop: Optional[asyncio.Event] = None
+
+
+def _generate_worker_id() -> str:
+    return f"ob-fulfill-{socket.gethostname()}-{os.getpid()}-{uuid.uuid4().hex[:8]}"
+
+
+def _is_fulfillment_worker_disabled() -> bool:
+    return os.getenv("DISABLE_ONLINEBOOST_FULFILLMENT_WORKER", "").strip().lower() in (
+        "1", "true", "yes", "on",
+    )
+
+
+def start_onlineboost_fulfillment_worker(interval_seconds: int = 30) -> Optional[asyncio.Task]:
+    """Start singleton background retry worker for durable OnlineBoost fulfillments."""
+    global _fulfillment_worker_task, _fulfillment_worker_stop
+    if _is_fulfillment_worker_disabled():
+        logger.info("[ONLINEBOOST_FULFILLMENT_WORKER] Disabled via env flag.")
+        return None
+    if _fulfillment_worker_task is not None and not _fulfillment_worker_task.done():
+        return _fulfillment_worker_task
+
+    loop = asyncio.get_running_loop()
+    stop_event = asyncio.Event()
+    _fulfillment_worker_stop = stop_event
+    period = max(5, int(interval_seconds))
+    worker_id = _generate_worker_id()
+
+    async def _runner() -> None:
+        logger.info(
+            "[ONLINEBOOST_FULFILLMENT_WORKER] Started singleton worker_id=%s interval=%ss",
+            worker_id,
+            period,
+        )
+        while not stop_event.is_set():
+            try:
+                await process_pending_onlineboost_fulfillments(worker_id=worker_id)
+            except asyncio.CancelledError:
+                break
+            except Exception as w_err:
+                logger.warning("[ONLINEBOOST_FULFILLMENT_WORKER] Cycle error: %s", w_err)
+            try:
+                await asyncio.wait_for(stop_event.wait(), timeout=period)
+            except asyncio.TimeoutError:
+                continue
+        logger.info("[ONLINEBOOST_FULFILLMENT_WORKER] Stopped worker_id=%s", worker_id)
+
+    _fulfillment_worker_task = loop.create_task(_runner(), name="onlineboost_fulfillment_worker")
+    return _fulfillment_worker_task
+
+
+async def stop_onlineboost_fulfillment_worker() -> None:
+    """Gracefully stop singleton OnlineBoost fulfillment retry worker."""
+    global _fulfillment_worker_task, _fulfillment_worker_stop
+    task = _fulfillment_worker_task
+    stop_ev = _fulfillment_worker_stop
+    _fulfillment_worker_task = None
+    _fulfillment_worker_stop = None
+    if stop_ev is not None:
+        stop_ev.set()
+    if task is not None and not task.done():
+        task.cancel()
+        try:
+            await task
+        except asyncio.CancelledError:
+            pass
+        except Exception:
+            pass
 
 
 def build_fulfillment_outbox_idempotency_key(order_id: str) -> str:
     return f"ONLINEBOOST_FULFILL:{str(order_id).strip()}"
+
+
+def _get_outbox_status_for_order(order_id: str) -> Optional[str]:
+    clean_order_id = str(order_id or "").strip()
+    if not clean_order_id:
+        return None
+    try:
+        from app.core.database import get_db_connection
+
+        conn = get_db_connection()
+        try:
+            with conn.cursor() as cur:
+                cur.execute(
+                    """
+                    SELECT status
+                    FROM public.payment_outbox_events
+                    WHERE idempotency_key = %s
+                    LIMIT 1;
+                    """,
+                    (build_fulfillment_outbox_idempotency_key(clean_order_id),),
+                )
+                row = cur.fetchone()
+                if not row:
+                    return None
+                raw_status = row.get("status") if isinstance(row, dict) else row[0]
+                return str(raw_status or "").strip().upper() or None
+        finally:
+            try:
+                conn.close()
+            except Exception:
+                pass
+    except Exception:
+        return None
+
+
+def quarantine_onlineboost_fulfillment_outbox(
+    order_id: str,
+    *,
+    amount: Any,
+    sku_id: str = "",
+    tenant_id: str = "onlineboost",
+    canonical_tenant_id: str = ONLINEBOOST_CANONICAL_TENANT_ID,
+    last_error: str = "",
+    worker_id: Optional[str] = None,
+) -> Dict[str, Any]:
+    """Quarantine an ambiguous external Telegram outcome as REQUIRES_RECONCILIATION.
+
+    Prevents automatic retry from ever calling createChatInviteLink a second time.
+    """
+    clean_order_id = str(order_id or "").strip()
+    idemp_key = build_fulfillment_outbox_idempotency_key(clean_order_id)
+    now_utc = datetime.now(timezone.utc)
+    payload = {
+        "order_id": clean_order_id,
+        "verified_amount": amount,
+        "sku_id": str(sku_id or "").strip().upper(),
+        "tenant_slug": str(tenant_id or "onlineboost").strip().lower(),
+        "ambiguous_external_outcome": True,
+    }
+    safe_error = str(last_error or "AMBIGUOUS_EXTERNAL_OUTCOME")[:1000]
+
+    from app.core.database import get_db_connection
+
+    conn = get_db_connection()
+    try:
+        with conn.cursor() as cur:
+            if worker_id:
+                cur.execute(
+                    """
+                    UPDATE public.payment_outbox_events
+                    SET status = 'REQUIRES_RECONCILIATION',
+                        delivery_status = 'FAILED',
+                        locked_by = NULL,
+                        locked_at = NULL,
+                        last_error = %s,
+                        updated_at = %s
+                    WHERE idempotency_key = %s
+                      AND status = 'DELIVERING'
+                      AND locked_by = %s
+                    RETURNING id, idempotency_key, status, delivery_status;
+                    """,
+                    (safe_error, now_utc, idemp_key, worker_id),
+                )
+                row = cur.fetchone()
+            else:
+                cur.execute(
+                    """
+                    INSERT INTO public.payment_outbox_events (
+                        aggregate_id, event_type, payload, canonical_tenant_id,
+                        order_id, provider, idempotency_key,
+                        status, delivery_status, attempt_count, retry_count,
+                        last_error, next_attempt_at, next_retry_at, updated_at
+                    )
+                    VALUES (
+                        %s, %s, %s::jsonb, %s,
+                        %s, 'XENDIT', %s,
+                        'REQUIRES_RECONCILIATION', 'FAILED', 1, 0,
+                        %s, %s, %s, %s
+                    )
+                    ON CONFLICT (idempotency_key) DO UPDATE SET
+                        status = CASE
+                            WHEN public.payment_outbox_events.status = 'FULFILLED' THEN 'FULFILLED'
+                            ELSE 'REQUIRES_RECONCILIATION'
+                        END,
+                        delivery_status = CASE
+                            WHEN public.payment_outbox_events.delivery_status = 'DELIVERED' THEN 'DELIVERED'
+                            ELSE 'FAILED'
+                        END,
+                        locked_by = NULL,
+                        locked_at = NULL,
+                        last_error = CASE
+                            WHEN public.payment_outbox_events.status = 'FULFILLED' THEN public.payment_outbox_events.last_error
+                            ELSE EXCLUDED.last_error
+                        END,
+                        updated_at = EXCLUDED.updated_at
+                    RETURNING id, idempotency_key, status, delivery_status;
+                    """,
+                    (
+                        clean_order_id,
+                        ONLINEBOOST_FULFILLMENT_EVENT_TYPE,
+                        json.dumps(payload),
+                        canonical_tenant_id,
+                        clean_order_id,
+                        idemp_key,
+                        safe_error,
+                        now_utc,
+                        now_utc,
+                        now_utc,
+                    ),
+                )
+                row = cur.fetchone()
+            conn.commit()
+        if not row:
+            raise RuntimeError("quarantine UPDATE matched 0 rows")
+        if isinstance(row, dict):
+            return {
+                "id": str(row.get("id")),
+                "idempotency_key": row.get("idempotency_key") or idemp_key,
+                "status": row.get("status") or "REQUIRES_RECONCILIATION",
+                "delivery_status": row.get("delivery_status") or "FAILED",
+            }
+        return {
+            "id": str(row[0]),
+            "idempotency_key": row[1],
+            "status": row[2],
+            "delivery_status": row[3],
+        }
+    except Exception as err:
+        try:
+            conn.rollback()
+        except Exception:
+            pass
+        raise RuntimeError(f"DURABLE_FULFILLMENT_QUARANTINE_FAILED:{clean_order_id}:{err}") from err
+    finally:
+        try:
+            conn.close()
+        except Exception:
+            pass
 
 
 def enqueue_onlineboost_fulfillment_outbox(
@@ -122,23 +353,26 @@ def enqueue_onlineboost_fulfillment_outbox(
                 )
                 ON CONFLICT (idempotency_key) DO UPDATE SET
                     status = CASE
-                        WHEN public.payment_outbox_events.status = 'FULFILLED' THEN 'FULFILLED'
+                        WHEN public.payment_outbox_events.status IN ('FULFILLED', 'REQUIRES_RECONCILIATION') THEN public.payment_outbox_events.status
+                        WHEN public.payment_outbox_events.status = 'DELIVERING' AND public.payment_outbox_events.next_attempt_at > NOW() THEN 'DELIVERING'
                         ELSE 'PENDING'
                     END,
                     delivery_status = CASE
                         WHEN public.payment_outbox_events.delivery_status = 'DELIVERED' THEN 'DELIVERED'
+                        WHEN public.payment_outbox_events.status = 'REQUIRES_RECONCILIATION' THEN public.payment_outbox_events.delivery_status
                         ELSE 'PENDING'
                     END,
                     last_error = CASE
-                        WHEN public.payment_outbox_events.status = 'FULFILLED' THEN public.payment_outbox_events.last_error
+                        WHEN public.payment_outbox_events.status IN ('FULFILLED', 'REQUIRES_RECONCILIATION') THEN public.payment_outbox_events.last_error
                         ELSE EXCLUDED.last_error
                     END,
                     next_attempt_at = CASE
-                        WHEN public.payment_outbox_events.status = 'FULFILLED' THEN public.payment_outbox_events.next_attempt_at
+                        WHEN public.payment_outbox_events.status IN ('FULFILLED', 'REQUIRES_RECONCILIATION') THEN public.payment_outbox_events.next_attempt_at
+                        WHEN public.payment_outbox_events.status = 'DELIVERING' AND public.payment_outbox_events.next_attempt_at > NOW() THEN public.payment_outbox_events.next_attempt_at
                         ELSE EXCLUDED.next_attempt_at
                     END,
                     next_retry_at = CASE
-                        WHEN public.payment_outbox_events.status = 'FULFILLED' THEN public.payment_outbox_events.next_retry_at
+                        WHEN public.payment_outbox_events.status IN ('FULFILLED', 'REQUIRES_RECONCILIATION') THEN public.payment_outbox_events.next_retry_at
                         ELSE EXCLUDED.next_retry_at
                     END,
                     updated_at = EXCLUDED.updated_at
@@ -193,11 +427,18 @@ def enqueue_onlineboost_fulfillment_outbox(
             pass
 
 
-def mark_onlineboost_fulfillment_outbox_fulfilled(order_id: str) -> None:
-    """Mark an existing durable fulfillment outbox row as FULFILLED/DELIVERED (idempotent)."""
+def mark_onlineboost_fulfillment_outbox_fulfilled(
+    order_id: str,
+    *,
+    worker_id: Optional[str] = None,
+) -> bool:
+    """Mark an existing durable fulfillment outbox row as FULFILLED/DELIVERED (idempotent).
+
+    When worker_id is provided, enforces exclusive claim-owner verification.
+    """
     clean_order_id = str(order_id or "").strip()
     if not clean_order_id:
-        return
+        return False
     idemp_key = build_fulfillment_outbox_idempotency_key(clean_order_id)
     try:
         from app.core.database import get_db_connection
@@ -205,19 +446,42 @@ def mark_onlineboost_fulfillment_outbox_fulfilled(order_id: str) -> None:
         conn = get_db_connection()
         try:
             with conn.cursor() as cur:
-                cur.execute(
-                    """
-                    UPDATE public.payment_outbox_events
-                    SET status = 'FULFILLED',
-                        delivery_status = 'DELIVERED',
-                        delivered_at = COALESCE(delivered_at, NOW()),
-                        last_error = NULL,
-                        updated_at = NOW()
-                    WHERE idempotency_key = %s;
-                    """,
-                    (idemp_key,),
-                )
+                if worker_id:
+                    cur.execute(
+                        """
+                        UPDATE public.payment_outbox_events
+                        SET status = 'FULFILLED',
+                            delivery_status = 'DELIVERED',
+                            delivered_at = COALESCE(delivered_at, NOW()),
+                            locked_by = NULL,
+                            locked_at = NULL,
+                            last_error = NULL,
+                            updated_at = NOW()
+                        WHERE idempotency_key = %s
+                          AND status = 'DELIVERING'
+                          AND locked_by = %s;
+                        """,
+                        (idemp_key, worker_id),
+                    )
+                else:
+                    cur.execute(
+                        """
+                        UPDATE public.payment_outbox_events
+                        SET status = 'FULFILLED',
+                            delivery_status = 'DELIVERED',
+                            delivered_at = COALESCE(delivered_at, NOW()),
+                            locked_by = NULL,
+                            locked_at = NULL,
+                            last_error = NULL,
+                            updated_at = NOW()
+                        WHERE idempotency_key = %s
+                          AND status <> 'REQUIRES_RECONCILIATION';
+                        """,
+                        (idemp_key,),
+                    )
+                updated = cur.rowcount
                 conn.commit()
+                return bool(updated and updated > 0)
         finally:
             try:
                 conn.close()
@@ -225,38 +489,89 @@ def mark_onlineboost_fulfillment_outbox_fulfilled(order_id: str) -> None:
                 pass
     except Exception as upd_err:
         logger.debug("[CTWA FULFILLMENT] Outbox mark FULFILLED note for %s: %s", clean_order_id, upd_err)
+        return False
 
 
 async def process_pending_onlineboost_fulfillments(
     limit: int = 20,
     now_utc: Optional[datetime] = None,
+    worker_id: Optional[str] = None,
+    lease_seconds: int = ONLINEBOOST_FULFILLMENT_LEASE_SECONDS,
 ) -> Dict[str, Any]:
-    """Deterministic retry worker for due ONLINEBOOST_TELEGRAM_FULFILLMENT outbox rows."""
+    """Deterministic atomic-claim retry worker for ONLINEBOOST_TELEGRAM_FULFILLMENT outbox rows.
+
+    P1-B guarantees:
+    1. Atomic exclusive claim via CTE (SELECT ... FOR UPDATE SKIP LOCKED -> UPDATE status='DELIVERING',
+       locked_by=worker_id, locked_at=now, next_attempt_at=lease_expires_at -> RETURNING) before commit.
+    2. Stale lease recovery: rows in status='DELIVERING' with next_attempt_at <= now are reclaimable.
+    3. Finalization strictly verifies claim ownership (WHERE id = %s AND status = 'DELIVERING' AND locked_by = %s).
+    4. Rows in status='REQUIRES_RECONCILIATION' or 'FULFILLED' are never auto-claimed again.
+    """
     effective_now = now_utc or datetime.now(timezone.utc)
-    summary = {"processed": 0, "fulfilled": 0, "idempotent": 0, "retried": 0, "dead_lettered": 0}
+    owner = str(worker_id or _generate_worker_id()).strip()
+    lease_expires_at = effective_now + timedelta(seconds=max(10, int(lease_seconds)))
+    summary = {
+        "worker_id": owner,
+        "claimed": 0,
+        "processed": 0,
+        "fulfilled": 0,
+        "idempotent": 0,
+        "retried": 0,
+        "quarantined": 0,
+        "dead_lettered": 0,
+        "claim_lost": 0,
+    }
 
     from app.core.database import get_db_connection
     from psycopg2.extras import RealDictCursor
 
     conn = get_db_connection()
-    due_rows: List[Dict[str, Any]] = []
+    claimed_rows: List[Dict[str, Any]] = []
     try:
         with conn.cursor(cursor_factory=RealDictCursor) as cur:
             cur.execute(
                 """
-                SELECT id, idempotency_key, order_id, payload, retry_count, attempt_count, status, delivery_status
-                FROM public.payment_outbox_events
-                WHERE event_type = %s
-                  AND status IN ('PENDING', 'FAILED')
-                  AND delivery_status IN ('PENDING', 'FAILED')
-                  AND next_retry_at <= %s
-                ORDER BY next_retry_at ASC
-                LIMIT %s
-                FOR UPDATE SKIP LOCKED;
+                WITH claimable AS (
+                    SELECT id
+                    FROM public.payment_outbox_events
+                    WHERE event_type = %s
+                      AND (
+                          (status IN ('PENDING', 'RETRYING', 'FAILED')
+                           AND delivery_status IN ('PENDING', 'FAILED')
+                           AND next_retry_at <= %s)
+                          OR (status = 'DELIVERING'
+                              AND delivery_status = 'PENDING'
+                              AND next_attempt_at <= %s)
+                      )
+                    ORDER BY next_retry_at ASC
+                    LIMIT %s
+                    FOR UPDATE SKIP LOCKED
+                )
+                UPDATE public.payment_outbox_events p
+                SET status = 'DELIVERING',
+                    delivery_status = 'PENDING',
+                    locked_by = %s,
+                    locked_at = %s,
+                    next_attempt_at = %s,
+                    updated_at = %s
+                FROM claimable c
+                WHERE p.id = c.id
+                RETURNING p.id, p.idempotency_key, p.order_id, p.payload,
+                          p.retry_count, p.attempt_count, p.status, p.delivery_status,
+                          p.locked_by, p.locked_at, p.next_attempt_at;
                 """,
-                (ONLINEBOOST_FULFILLMENT_EVENT_TYPE, effective_now, max(1, int(limit))),
+                (
+                    ONLINEBOOST_FULFILLMENT_EVENT_TYPE,
+                    effective_now,
+                    effective_now,
+                    max(1, int(limit)),
+                    owner,
+                    effective_now,
+                    lease_expires_at,
+                    effective_now,
+                ),
             )
-            due_rows = [dict(r) for r in (cur.fetchall() or [])]
+            claimed_rows = [dict(r) for r in (cur.fetchall() or [])]
         conn.commit()
     finally:
         try:
@@ -264,7 +579,9 @@ async def process_pending_onlineboost_fulfillments(
         except Exception:
             pass
 
-    for row in due_rows:
+    summary["claimed"] = len(claimed_rows)
+
+    for row in claimed_rows:
         summary["processed"] += 1
         row_id = row.get("id")
         order_id = str(row.get("order_id") or "").strip()
@@ -277,6 +594,7 @@ async def process_pending_onlineboost_fulfillments(
             res = await fulfill_onlineboost_ctwa_order(
                 order_id=order_id,
                 amount=verified_amount,
+                claim_worker_id=owner,
             )
         except Exception as exec_err:
             res = {"status": "ERROR", "error": str(exec_err)}
@@ -293,16 +611,45 @@ async def process_pending_onlineboost_fulfillments(
                             delivery_status = 'DELIVERED',
                             attempt_count = %s,
                             delivered_at = COALESCE(delivered_at, %s),
+                            locked_by = NULL,
+                            locked_at = NULL,
                             last_error = NULL,
                             updated_at = %s
-                        WHERE id = %s;
+                        WHERE id = %s
+                          AND status = 'DELIVERING'
+                          AND locked_by = %s;
                         """,
-                        (cur_attempt + 1, effective_now, effective_now, row_id),
+                        (cur_attempt + 1, effective_now, effective_now, row_id, owner),
                     )
-                    if (res or {}).get("idempotency_hit"):
-                        summary["idempotent"] += 1
+                    if cur_upd.rowcount == 1:
+                        if (res or {}).get("idempotency_hit"):
+                            summary["idempotent"] += 1
+                        else:
+                            summary["fulfilled"] += 1
                     else:
-                        summary["fulfilled"] += 1
+                        summary["claim_lost"] += 1
+                elif res_status == "AMBIGUOUS_EXTERNAL_OUTCOME":
+                    err_text = str((res or {}).get("error") or "AMBIGUOUS_EXTERNAL_OUTCOME")[:1000]
+                    cur_upd.execute(
+                        """
+                        UPDATE public.payment_outbox_events
+                        SET status = 'REQUIRES_RECONCILIATION',
+                            delivery_status = 'FAILED',
+                            attempt_count = %s,
+                            locked_by = NULL,
+                            locked_at = NULL,
+                            last_error = %s,
+                            updated_at = %s
+                        WHERE id = %s
+                          AND status = 'DELIVERING'
+                          AND locked_by = %s;
+                        """,
+                        (cur_attempt + 1, err_text, effective_now, row_id, owner),
+                    )
+                    if cur_upd.rowcount == 1:
+                        summary["quarantined"] += 1
+                    else:
+                        summary["claim_lost"] += 1
                 else:
                     next_retry = cur_retry + 1
                     err_text = str((res or {}).get("error") or res_status or "UNKNOWN_FULFILLMENT_ERROR")[:1000]
@@ -314,32 +661,46 @@ async def process_pending_onlineboost_fulfillments(
                                 delivery_status = 'DEAD_LETTER',
                                 retry_count = %s,
                                 attempt_count = %s,
+                                locked_by = NULL,
+                                locked_at = NULL,
                                 last_error = %s,
                                 updated_at = %s
-                            WHERE id = %s;
+                            WHERE id = %s
+                              AND status = 'DELIVERING'
+                              AND locked_by = %s;
                             """,
-                            (next_retry, cur_attempt + 1, err_text, effective_now, row_id),
+                            (next_retry, cur_attempt + 1, err_text, effective_now, row_id, owner),
                         )
-                        summary["dead_lettered"] += 1
+                        if cur_upd.rowcount == 1:
+                            summary["dead_lettered"] += 1
+                        else:
+                            summary["claim_lost"] += 1
                     else:
                         backoff_s = min(60 * (2 ** (next_retry - 1)), 3600)
                         next_at = effective_now + timedelta(seconds=backoff_s)
                         cur_upd.execute(
                             """
                             UPDATE public.payment_outbox_events
-                            SET status = 'PENDING',
+                            SET status = 'RETRYING',
                                 delivery_status = 'FAILED',
                                 retry_count = %s,
                                 attempt_count = %s,
+                                locked_by = NULL,
+                                locked_at = NULL,
                                 last_error = %s,
                                 next_attempt_at = %s,
                                 next_retry_at = %s,
                                 updated_at = %s
-                            WHERE id = %s;
+                            WHERE id = %s
+                              AND status = 'DELIVERING'
+                              AND locked_by = %s;
                             """,
-                            (next_retry, cur_attempt + 1, err_text, next_at, next_at, effective_now, row_id),
+                            (next_retry, cur_attempt + 1, err_text, next_at, next_at, effective_now, row_id, owner),
                         )
-                        summary["retried"] += 1
+                        if cur_upd.rowcount == 1:
+                            summary["retried"] += 1
+                        else:
+                            summary["claim_lost"] += 1
             conn_upd.commit()
         finally:
             try:
@@ -352,7 +713,7 @@ async def process_pending_onlineboost_fulfillments(
 
 def _parse_metadata_dict(raw_meta: Any) -> Dict[str, Any]:
     if isinstance(raw_meta, dict):
-        return raw_meta
+        return dict(raw_meta)
     if isinstance(raw_meta, str) and raw_meta.strip():
         try:
             parsed = json.loads(raw_meta)
@@ -516,6 +877,7 @@ async def fulfill_onlineboost_ctwa_order(
     ctwa_clid: Optional[str] = None,
     chat_id: Optional[str] = None,
     bot_token: Optional[str] = None,
+    claim_worker_id: Optional[str] = None,
 ) -> Dict[str, Any]:
     """
     Eksekusi fulfillment pesanan lunas onlineboost:
@@ -795,6 +1157,21 @@ async def fulfill_onlineboost_ctwa_order(
             "is_internal_test": True,
         }
 
+    # P1-C Guard: Check durable REQUIRES_RECONCILIATION quarantine BEFORE reusing any link
+    # or invoking Telegram, so ambiguous external outcomes never report SUCCESS or re-issue.
+    if _get_outbox_status_for_order(order_id) == "REQUIRES_RECONCILIATION":
+        logger.error(
+            "[CTWA FULFILLMENT] Order '%s' is quarantined as REQUIRES_RECONCILIATION; refusing second Telegram invite call or false SUCCESS.",
+            order_id,
+        )
+        return {
+            "status": "AMBIGUOUS_EXTERNAL_OUTCOME",
+            "error_code": "REQUIRES_RECONCILIATION",
+            "reconciliation_required": True,
+            "order_id": order_id,
+            "error": f"Order '{order_id}' requires manual reconciliation after prior ambiguous invite persistence.",
+        }
+
     # 2. Cek apakah link single-use sudah diterbitkan sebelumnya (Idempotensi ketat)
     existing_link = (
         _ISSUED_TELEGRAM_LINKS_CACHE.get(order_id)
@@ -842,6 +1219,16 @@ async def fulfill_onlineboost_ctwa_order(
             current_meta["fulfillment_status"] = "TELEGRAM_INVITE_PENDING_RETRY"
             current_meta["fulfillment_error"] = str(tg_err)
             meta_sku = str(current_meta.get("sku_id") or current_meta.get("sku") or CANONICAL_ONLINEBOOST_SKU).strip().upper()
+
+            if claim_worker_id:
+                # Worker owns active DELIVERING lease; return PENDING_TELEGRAM_LINK so worker finalizes with CAS.
+                return {
+                    "status": "PENDING_TELEGRAM_LINK",
+                    "order_id": order_id,
+                    "durable_recovery_persisted": True,
+                    "outbox_idempotency_key": build_fulfillment_outbox_idempotency_key(order_id),
+                    "error": str(tg_err),
+                }
 
             # P1: Durable outbox persistence is MANDATORY — never swallow failure!
             try:
@@ -898,19 +1285,13 @@ async def fulfill_onlineboost_ctwa_order(
                 "error": str(tg_err),
             }
 
-        # Simpan link ke orders.metadata['telegram_single_invite_link'] (idempoten)
-        current_meta = order_record.get("metadata") or {}
-        if isinstance(current_meta, str):
-            try:
-                current_meta = json.loads(current_meta)
-            except Exception:
-                current_meta = {}
-        if not isinstance(current_meta, dict):
-            current_meta = {}
-
+        # P1-C: FAIL-CLOSED durable persistence of Telegram invite link into BOTH
+        # orders (metadata / download_url / fulfillment_metadata) AND telegram_single_use_tokens.
+        current_meta = _parse_metadata_dict(order_record.get("metadata"))
         current_meta["telegram_single_invite_link"] = single_use_link
         current_meta["fulfillment_status"] = "DELIVERED"
         current_meta["delivered_at"] = datetime.now(timezone.utc).isoformat()
+        meta_sku = str(current_meta.get("sku_id") or current_meta.get("sku") or CANONICAL_ONLINEBOOST_SKU).strip().upper()
 
         fulfillment_payload = {
             "type": "digital",
@@ -922,64 +1303,117 @@ async def fulfill_onlineboost_ctwa_order(
             "delivered_at": datetime.now(timezone.utc).isoformat(),
         }
 
+        order_persisted_sb = False
+        order_persisted_pg = False
+        token_persisted_pg = False
+        persist_errors: List[str] = []
+
         if sb and order_id:
             try:
-                sb.table("orders").update({
+                sb_upd = sb.table("orders").update({
                     "metadata": current_meta,
                     "status": "PAID",
                     "payment_status": "PAID",
                     "download_url": single_use_link,
                     "fulfillment_metadata": fulfillment_payload,
                 }).eq("id", order_id).execute()
+                if sb_upd is not None:
+                    order_persisted_sb = True
             except Exception as upd_err:
-                logger.warning(f"[CTWA FULFILLMENT] Failed updating Supabase order metadata: {upd_err}")
+                persist_errors.append(f"supabase_order_update:{upd_err}")
+                logger.error("[CTWA FULFILLMENT] Failed updating Supabase order metadata for %s: %s", order_id, upd_err)
 
         try:
             from app.core.database import get_db_connection
             conn = get_db_connection()
-            with conn.cursor() as cur:
-                cur.execute(
-                    """
-                    UPDATE orders 
-                    SET metadata = %s,
-                        status = 'PAID',
-                        payment_status = 'PAID',
-                        paid_at = COALESCE(paid_at, NOW()),
-                        download_url = %s,
-                        fulfillment_metadata = %s,
-                        updated_at = NOW()
-                    WHERE id = %s;
-                    """,
-                    (json.dumps(current_meta), single_use_link, json.dumps(fulfillment_payload), order_id)
-                )
-                conn.commit()
-            conn.close()
+            try:
+                with conn.cursor() as cur:
+                    cur.execute(
+                        """
+                        UPDATE orders
+                        SET metadata = %s,
+                            status = 'PAID',
+                            payment_status = 'PAID',
+                            paid_at = COALESCE(paid_at, NOW()),
+                            download_url = %s,
+                            fulfillment_metadata = %s,
+                            updated_at = NOW()
+                        WHERE id = %s;
+                        """,
+                        (json.dumps(current_meta), single_use_link, json.dumps(fulfillment_payload), order_id)
+                    )
+                    conn.commit()
+                    order_persisted_pg = True
+            finally:
+                try:
+                    conn.close()
+                except Exception:
+                    pass
         except Exception as pg_upd_err:
-            logger.debug(f"[CTWA FULFILLMENT] Postgres metadata update note: {pg_upd_err}")
+            persist_errors.append(f"pg_order_update:{pg_upd_err}")
+            logger.error("[CTWA FULFILLMENT] Postgres order metadata update failed for %s: %s", order_id, pg_upd_err)
 
-    # Simpan ke tabel telegram_single_use_tokens dengan RLS
-    try:
-        from app.core.database import get_db_connection
-        conn_tok = get_db_connection()
-        with conn_tok.cursor() as cur_tok:
-            cur_tok.execute(f"SET LOCAL app.current_tenant_id = '{tenant_id}';")
-            tok_str = f"tok_{order_id}"
-            cur_tok.execute(
-                """
-                INSERT INTO public.telegram_single_use_tokens (
-                    token, order_id, invite_link, claimed, expires_at, created_at, tenant_id
-                ) VALUES (%s, %s, %s, FALSE, NOW() + INTERVAL '24 hours', NOW(), %s)
-                ON CONFLICT (token) DO UPDATE SET
-                    invite_link = EXCLUDED.invite_link,
-                    expires_at = EXCLUDED.expires_at;
-                """,
-                (tok_str, order_id, single_use_link, tenant_id)
+        # Persist single-use token record with tenant RLS context
+        try:
+            from app.core.database import get_db_connection
+            conn_tok = get_db_connection()
+            try:
+                with conn_tok.cursor() as cur_tok:
+                    cur_tok.execute("SELECT set_config('app.current_tenant_id', %s, true);", (tenant_id,))
+                    tok_str = f"tok_{order_id}"
+                    cur_tok.execute(
+                        """
+                        INSERT INTO public.telegram_single_use_tokens (
+                            token, order_id, invite_link, claimed, expires_at, created_at, tenant_id
+                        ) VALUES (%s, %s, %s, FALSE, NOW() + INTERVAL '24 hours', NOW(), %s)
+                        ON CONFLICT (token) DO UPDATE SET
+                            invite_link = EXCLUDED.invite_link,
+                            expires_at = EXCLUDED.expires_at;
+                        """,
+                        (tok_str, order_id, single_use_link, tenant_id)
+                    )
+                    conn_tok.commit()
+                    token_persisted_pg = True
+            finally:
+                try:
+                    conn_tok.close()
+                except Exception:
+                    pass
+        except Exception as _tok_err:
+            persist_errors.append(f"pg_token_insert:{_tok_err}")
+            logger.error("[CTWA FULFILLMENT] Failed recording telegram_single_use_tokens for %s: %s", order_id, _tok_err)
+
+        # Fail-closed check: DO NOT mark FULFILLED or return SUCCESS unless BOTH order invite proof
+        # AND single-use token row are durably persisted!
+        if not ((order_persisted_sb or order_persisted_pg) and token_persisted_pg):
+            err_summary = (
+                "AMBIGUOUS_EXTERNAL_OUTCOME: Telegram invite created but durable DB persistence failed "
+                f"({'; '.join(persist_errors) or 'order_or_token_not_persisted'})."
             )
-            conn_tok.commit()
-        conn_tok.close()
-        logger.info(f"[CTWA FULFILLMENT] Recorded single-use invite link into telegram_single_use_tokens for order {order_id}")
-    except Exception as _tok_err:
-        logger.warning(f"[CTWA FULFILLMENT] Failed to record telegram_single_use_tokens: {_tok_err}")
+            logger.critical("[CTWA FULFILLMENT CRITICAL] order=%s %s", order_id, err_summary)
+            # Evict process cache so retry/reconciliation cannot mistakenly treat it as delivered.
+            _ISSUED_TELEGRAM_LINKS_CACHE.pop(f"{order_id}_DELIVERED", None)
+            if not claim_worker_id:
+                try:
+                    quarantine_onlineboost_fulfillment_outbox(
+                        order_id=order_id,
+                        amount=resolved_amount,
+                        sku_id=meta_sku,
+                        tenant_id=tenant_id,
+                        canonical_tenant_id=str(order_record.get("tenant_id") or ONLINEBOOST_CANONICAL_TENANT_ID),
+                        last_error=err_summary,
+                    )
+                except Exception as q_err:
+                    logger.critical("[CTWA FULFILLMENT CRITICAL] Failed quarantining outbox for %s: %s", order_id, q_err)
+            return {
+                "status": "AMBIGUOUS_EXTERNAL_OUTCOME",
+                "error_code": "INVITE_PERSISTENCE_FAILED_AFTER_ISSUE",
+                "reconciliation_required": True,
+                "order_id": order_id,
+                "order_persisted": bool(order_persisted_sb or order_persisted_pg),
+                "token_persisted": token_persisted_pg,
+                "error": err_summary,
+            }
 
     # 3. Susun Teks Konfirmasi Resmi Sesuai Profil SKU (kanonis 299K atau replay historis 249K)
     confirmation_message = (
@@ -1020,7 +1454,8 @@ async def fulfill_onlineboost_ctwa_order(
 
     if order_id:
         _ISSUED_TELEGRAM_LINKS_CACHE[f"{order_id}_DELIVERED"] = single_use_link
-        mark_onlineboost_fulfillment_outbox_fulfilled(order_id)
+        if not claim_worker_id:
+            mark_onlineboost_fulfillment_outbox_fulfilled(order_id)
 
     return {
         "status": "SUCCESS",

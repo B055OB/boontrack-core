@@ -589,6 +589,12 @@ async def test_08_onlineboost_paid_fulfills_single_use_telegram_invite_idempoten
         data=[stored_order]
     )
 
+    fake_pg_conn = MagicMock()
+    fake_pg_cur = MagicMock()
+    fake_pg_cur.fetchone.return_value = None
+    fake_pg_cur.rowcount = 1
+    fake_pg_conn.cursor.return_value.__enter__.return_value = fake_pg_cur
+
     with patch.dict(
         os.environ,
         {
@@ -605,6 +611,9 @@ async def test_08_onlineboost_paid_fulfills_single_use_telegram_invite_idempoten
     ) as mock_capi, patch(
         "app.services.ctwa_fulfillment_service.get_supabase",
         return_value=fake_sb,
+    ), patch(
+        "app.core.database.get_db_connection",
+        return_value=fake_pg_conn,
     ), patch(
         "app.services.whatsapp.cloud_api.log_to_supabase_messages",
         new_callable=AsyncMock,
@@ -1251,6 +1260,12 @@ async def test_p2_03_historical_249k_replay_preserves_label_and_capi_product_id(
         "ok": True,
         "result": {"invite_link": "https://t.me/+hist_249k", "member_limit": 1},
     }
+    fake_pg_conn = MagicMock()
+    fake_pg_cur = MagicMock()
+    fake_pg_cur.fetchone.return_value = None
+    fake_pg_cur.rowcount = 1
+    fake_pg_conn.cursor.return_value.__enter__.return_value = fake_pg_cur
+
     with patch.dict(
         os.environ,
         {"TELEGRAM_ONLINEBOOST_BOT_TOKEN": "123456:dummy_ob_bot_token"},
@@ -1264,6 +1279,9 @@ async def test_p2_03_historical_249k_replay_preserves_label_and_capi_product_id(
     ) as mock_capi, patch(
         "app.services.ctwa_fulfillment_service.get_supabase",
         return_value=fake_sb,
+    ), patch(
+        "app.core.database.get_db_connection",
+        return_value=fake_pg_conn,
     ):
         res = await ctwa_fulfillment_service.fulfill_onlineboost_ctwa_order(
             order_id=order_id,
@@ -1301,6 +1319,7 @@ async def test_p1_durable_fulfillment_outbox_retry_and_idempotency():
     class _FakeOutboxCursor:
         def __init__(self):
             self._rows = []
+            self.rowcount = 0
 
         def __enter__(self):
             return self
@@ -1310,6 +1329,7 @@ async def test_p1_durable_fulfillment_outbox_retry_and_idempotency():
 
         def execute(self, sql, params=None):
             s = " ".join(str(sql).split())
+            self.rowcount = 0
             if "INSERT INTO public.payment_outbox_events" in s:
                 row = {
                     "id": "outbox-row-1",
@@ -1321,35 +1341,71 @@ async def test_p1_durable_fulfillment_outbox_retry_and_idempotency():
                     "retry_count": params[7],
                     "attempt_count": params[6],
                     "last_error": params[8],
+                    "locked_by": None,
+                    "locked_at": None,
+                    "next_attempt_at": params[9],
+                    "next_retry_at": params[10],
                 }
                 existing = outbox_store.get(row["idempotency_key"])
-                if existing and existing["status"] == "FULFILLED":
+                if existing and existing["status"] in ("FULFILLED", "REQUIRES_RECONCILIATION"):
                     self._rows = [dict(existing)]
                 else:
                     outbox_store[row["idempotency_key"]] = row
                     self._rows = [dict(row)]
-            elif "FROM public.payment_outbox_events" in s:
-                self._rows = [
-                    dict(r)
-                    for r in outbox_store.values()
-                    if r["status"] in ("PENDING", "FAILED")
-                    and r["delivery_status"] in ("PENDING", "FAILED")
-                ]
+                self.rowcount = 1
+            elif "SELECT status FROM public.payment_outbox_events" in s:
+                row = outbox_store.get(params[0])
+                self._rows = [{"status": row["status"]}] if row else []
+            elif "WITH claimable AS" in s:
+                now_ts = params[1]
+                owner = params[4]
+                lease_ts = params[6]
+                claimed = []
+                for r in outbox_store.values():
+                    is_due = r["status"] in ("PENDING", "RETRYING", "FAILED") and r["delivery_status"] in ("PENDING", "FAILED")
+                    is_stale = r["status"] == "DELIVERING" and r["delivery_status"] == "PENDING" and r.get("next_attempt_at") is not None and r["next_attempt_at"] <= now_ts
+                    if is_due or is_stale:
+                        r["status"] = "DELIVERING"
+                        r["delivery_status"] = "PENDING"
+                        r["locked_by"] = owner
+                        r["locked_at"] = now_ts
+                        r["next_attempt_at"] = lease_ts
+                        claimed.append(dict(r))
+                self._rows = claimed
+                self.rowcount = len(claimed)
             elif "SET status = 'FULFILLED'" in s:
-                key_or_id = params[-1]
+                owner = params[-1] if "locked_by = %s" in s else None
+                key_or_id = params[-2] if owner else params[-1]
                 for r in outbox_store.values():
                     if r["idempotency_key"] == key_or_id or r["id"] == key_or_id:
+                        if owner is not None and (r["status"] != "DELIVERING" or r.get("locked_by") != owner):
+                            continue
                         r["status"] = "FULFILLED"
                         r["delivery_status"] = "DELIVERED"
+                        r["locked_by"] = None
+                        r["locked_at"] = None
                         r["last_error"] = None
+                        self.rowcount = 1
                 self._rows = []
-            elif "SET status = 'PENDING'" in s:
-                row_id = params[-1]
+            elif "SET status = 'RETRYING'" in s:
+                owner = params[-1]
+                row_id = params[-2]
                 for r in outbox_store.values():
-                    if r["id"] == row_id:
+                    if r["id"] == row_id and r["status"] == "DELIVERING" and r.get("locked_by") == owner:
+                        r["status"] = "RETRYING"
                         r["retry_count"] = params[0]
                         r["delivery_status"] = "FAILED"
+                        r["locked_by"] = None
+                        r["locked_at"] = None
                         r["last_error"] = params[2]
+                        r["next_attempt_at"] = params[3]
+                        r["next_retry_at"] = params[4]
+                        self.rowcount = 1
+                self._rows = []
+            elif "UPDATE orders" in s or "INSERT INTO public.telegram_single_use_tokens" in s:
+                self.rowcount = 1
+                self._rows = []
+            else:
                 self._rows = []
 
         def fetchone(self):
@@ -1557,3 +1613,356 @@ async def test_p2_legacy_249k_rejects_empty_or_wrong_tenant_positively(
             assert resp.status_code == 403
             assert resp.json()["detail"]["error_code"] == "LEGACY_SKU_RETIRED"
             assert mock_hmac.call_count == 0
+
+
+# =============================================================================
+# FINAL OPERATIONAL P1 ACCEPTANCE TESTS (P1-A, P1-B, P1-C)
+# =============================================================================
+
+@pytest.mark.asyncio
+async def test_p1a_main_startup_registers_onlineboost_fulfillment_worker():
+    """P1-A: app.main.startup_event() registers and starts singleton retry worker cleanly."""
+    import app.main as main_mod
+
+    await ctwa_fulfillment_service.stop_onlineboost_fulfillment_worker()
+    worker_ran = {"count": 0}
+
+    async def _fake_process(**kwargs):
+        worker_ran["count"] += 1
+        return {"claimed": 0, "processed": 0}
+
+    with patch.dict(os.environ, {"DISABLE_ONLINEBOOST_FULFILLMENT_WORKER": ""}, clear=False), patch(
+        "app.routes.auth_routes.reconcile_pending_cleanups"
+    ), patch(
+        "app.routes.auth_routes.start_cleanup_reconciler_worker"
+    ), patch(
+        "app.services.whatsapp.evolution_cleanup_worker.start_evolution_cleanup_worker"
+    ), patch(
+        "app.services.whatsapp.transaction_dispatcher.validate_order_outbox_durability_config"
+    ), patch(
+        "app.services.whatsapp.transaction_dispatcher.start_order_outbox_worker"
+    ) as mock_existing_outbox, patch(
+        "app.services.ctwa_fulfillment_service.process_pending_onlineboost_fulfillments",
+        side_effect=_fake_process,
+    ):
+        import asyncio
+
+        await main_mod.startup_event()
+        task = ctwa_fulfillment_service._fulfillment_worker_task
+        assert task is not None
+        assert not task.done()
+        # Singleton invariant: repeated start returns the exact same task
+        assert ctwa_fulfillment_service.start_onlineboost_fulfillment_worker(interval_seconds=30) is task
+        # Existing Order Outbox worker remains registered untouched
+        mock_existing_outbox.assert_called_once_with(interval_seconds=15)
+        await asyncio.sleep(0.05)
+        assert worker_ran["count"] >= 1
+        await main_mod.shutdown_event()
+        assert ctwa_fulfillment_service._fulfillment_worker_task is None
+
+
+@pytest.mark.asyncio
+async def test_p1b_concurrent_claim_single_telegram_call_and_stale_lease_recovery():
+    """P1-B: Two concurrent workers claiming 1 row -> exact 1 Telegram invite; expired lease is reclaimed."""
+    import asyncio
+    import threading
+    from datetime import datetime, timedelta, timezone
+
+    order_id = "ORD-OB-CONC-001"
+    idemp_key = ctwa_fulfillment_service.build_fulfillment_outbox_idempotency_key(order_id)
+    now = datetime.now(timezone.utc)
+    lock = threading.Lock()
+    outbox_rows = {
+        idemp_key: {
+            "id": "row-conc-1",
+            "idempotency_key": idemp_key,
+            "order_id": order_id,
+            "payload": json.dumps({"order_id": order_id, "verified_amount": 298400}),
+            "status": "PENDING",
+            "delivery_status": "PENDING",
+            "retry_count": 0,
+            "attempt_count": 0,
+            "locked_by": None,
+            "locked_at": None,
+            "next_attempt_at": now - timedelta(seconds=5),
+            "next_retry_at": now - timedelta(seconds=5),
+            "last_error": None,
+        }
+    }
+    stored_order = {
+        "id": order_id,
+        "tenant_id": "e12acd29-6c18-487b-ade7-5422878c1c36",
+        "tenant_slug": "onlineboost",
+        "product_id": ONLINEBOOST_BATCH1_SLUG,
+        "gross_amount": 298400,
+        "customer_name": "Raka",
+        "customer_phone": "6281200009111",
+        "status": "PAID",
+        "payment_status": "PAID",
+        "metadata": {"sku_id": ONLINEBOOST_BATCH1_SKU},
+    }
+
+    class _LockedCursor:
+        def __init__(self):
+            self._rows = []
+            self.rowcount = 0
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+        def execute(self, sql, params=None):
+            s = " ".join(str(sql).split())
+            self.rowcount = 0
+            with lock:
+                if "SELECT status FROM public.payment_outbox_events" in s:
+                    row = outbox_rows.get(params[0])
+                    self._rows = [{"status": row["status"]}] if row else []
+                elif "WITH claimable AS" in s:
+                    check_now = params[1]
+                    owner = params[4]
+                    lease_until = params[6]
+                    claimed = []
+                    for r in outbox_rows.values():
+                        is_due = r["status"] in ("PENDING", "RETRYING", "FAILED") and r["delivery_status"] in ("PENDING", "FAILED") and r["next_retry_at"] <= check_now
+                        is_stale = r["status"] == "DELIVERING" and r["delivery_status"] == "PENDING" and r["next_attempt_at"] <= check_now
+                        if is_due or is_stale:
+                            r["status"] = "DELIVERING"
+                            r["delivery_status"] = "PENDING"
+                            r["locked_by"] = owner
+                            r["locked_at"] = check_now
+                            r["next_attempt_at"] = lease_until
+                            claimed.append(dict(r))
+                    self._rows = claimed
+                    self.rowcount = len(claimed)
+                elif "SET status = 'FULFILLED'" in s:
+                    row_id, owner = params[-2], params[-1]
+                    for r in outbox_rows.values():
+                        if r["id"] == row_id and r["status"] == "DELIVERING" and r["locked_by"] == owner:
+                            r["status"] = "FULFILLED"
+                            r["delivery_status"] = "DELIVERED"
+                            r["locked_by"] = None
+                            r["locked_at"] = None
+                            self.rowcount = 1
+                elif "UPDATE orders" in s or "INSERT INTO public.telegram_single_use_tokens" in s:
+                    self.rowcount = 1
+
+        def fetchone(self):
+            return self._rows[0] if self._rows else None
+
+        def fetchall(self):
+            return list(self._rows)
+
+    class _LockedConn:
+        def cursor(self, **kwargs):
+            return _LockedCursor()
+
+        def commit(self):
+            pass
+
+        def rollback(self):
+            pass
+
+        def close(self):
+            pass
+
+    fake_sb = MagicMock()
+    fake_sb.table.return_value.select.return_value.eq.return_value.limit.return_value.execute.return_value = MagicMock(
+        data=[stored_order]
+    )
+    ok_resp = MagicMock()
+    ok_resp.status_code = 200
+    ok_resp.json.return_value = {
+        "ok": True,
+        "result": {"invite_link": "https://t.me/+exclusive_claim_link", "member_limit": 1},
+    }
+
+    async def _slow_tg(*args, **kwargs):
+        await asyncio.sleep(0.05)
+        return ok_resp
+
+    with patch.dict(
+        os.environ,
+        {"TELEGRAM_ONLINEBOOST_BOT_TOKEN": "123456:dummy_ob_bot_token"},
+        clear=False,
+    ), patch(
+        "app.services.ctwa_fulfillment_service.get_supabase",
+        return_value=fake_sb,
+    ), patch(
+        "app.core.database.get_db_connection",
+        side_effect=lambda: _LockedConn(),
+    ), patch(
+        "app.services.whatsapp.cloud_api.send_whatsapp_text",
+        new_callable=AsyncMock,
+    ), patch(
+        "app.modules.tracking.capi_dispatcher.capi_dispatcher.dispatch_purchase",
+        new_callable=AsyncMock,
+    ), patch(
+        "httpx.AsyncClient.post",
+        side_effect=_slow_tg,
+    ) as mock_tg:
+        res_a, res_b = await asyncio.gather(
+            ctwa_fulfillment_service.process_pending_onlineboost_fulfillments(
+                now_utc=now, worker_id="worker_A", lease_seconds=120
+            ),
+            ctwa_fulfillment_service.process_pending_onlineboost_fulfillments(
+                now_utc=now, worker_id="worker_B", lease_seconds=120
+            ),
+        )
+        assert res_a["claimed"] + res_b["claimed"] == 1
+        assert res_a["fulfilled"] + res_b["fulfilled"] == 1
+        assert mock_tg.call_count == 1
+        assert outbox_rows[idemp_key]["status"] == "FULFILLED"
+
+        # Stale lease recovery: simulate a fresh crashed-worker row holding an expired DELIVERING lease
+        ctwa_fulfillment_service._ISSUED_TELEGRAM_LINKS_CACHE.clear()
+        stored_order["metadata"] = {"sku_id": ONLINEBOOST_BATCH1_SKU}
+        outbox_rows[idemp_key].update(
+            {
+                "status": "DELIVERING",
+                "delivery_status": "PENDING",
+                "locked_by": "crashed_worker_X",
+                "locked_at": now - timedelta(minutes=10),
+                "next_attempt_at": now - timedelta(seconds=1),
+            }
+        )
+        res_c = await ctwa_fulfillment_service.process_pending_onlineboost_fulfillments(
+            now_utc=now, worker_id="worker_C", lease_seconds=120
+        )
+        assert res_c["claimed"] == 1
+        assert res_c["fulfilled"] == 1
+        assert outbox_rows[idemp_key]["status"] == "FULFILLED"
+        assert outbox_rows[idemp_key]["locked_by"] is None
+        assert mock_tg.call_count == 2
+
+
+@pytest.mark.asyncio
+async def test_p1c_invite_persistence_failure_quarantines_without_success_or_duplicate():
+    """P1-C: Telegram succeeds but DB invite persistence fails -> NO FULFILLED, NO SUCCESS, NO 2nd invite."""
+    order_id = "ORD-OB-AMBIG-001"
+    idemp_key = ctwa_fulfillment_service.build_fulfillment_outbox_idempotency_key(order_id)
+    outbox_rows: dict[str, dict] = {}
+    stored_order = {
+        "id": order_id,
+        "tenant_id": "e12acd29-6c18-487b-ade7-5422878c1c36",
+        "tenant_slug": "onlineboost",
+        "product_id": ONLINEBOOST_BATCH1_SLUG,
+        "gross_amount": 298300,
+        "customer_name": "Nadia",
+        "customer_phone": "6281200009222",
+        "status": "PAID",
+        "payment_status": "PAID",
+        "metadata": {"sku_id": ONLINEBOOST_BATCH1_SKU},
+    }
+
+    class _FailInvitePersistCursor:
+        def __init__(self):
+            self._rows = []
+            self.rowcount = 0
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+        def execute(self, sql, params=None):
+            s = " ".join(str(sql).split())
+            self.rowcount = 0
+            if "UPDATE orders" in s or "INSERT INTO public.telegram_single_use_tokens" in s:
+                raise RuntimeError("simulated DB failure persisting Telegram invite")
+            elif "INSERT INTO public.payment_outbox_events" in s:
+                outbox_rows[params[5]] = {
+                    "id": "outbox-ambig-1",
+                    "idempotency_key": params[5],
+                    "order_id": params[4],
+                    "status": "REQUIRES_RECONCILIATION",
+                    "delivery_status": "FAILED",
+                    "last_error": params[6],
+                }
+                self._rows = [dict(outbox_rows[params[5]])]
+                self.rowcount = 1
+            elif "SELECT status FROM public.payment_outbox_events" in s:
+                row = outbox_rows.get(params[0])
+                self._rows = [{"status": row["status"]}] if row else []
+            elif "WITH claimable AS" in s:
+                # REQUIRES_RECONCILIATION must never be claimed for automatic retry
+                self._rows = [
+                    dict(r)
+                    for r in outbox_rows.values()
+                    if r["status"] in ("PENDING", "RETRYING", "FAILED")
+                ]
+                self.rowcount = len(self._rows)
+
+        def fetchone(self):
+            return self._rows[0] if self._rows else None
+
+        def fetchall(self):
+            return list(self._rows)
+
+    class _FailInvitePersistConn:
+        def cursor(self, **kwargs):
+            return _FailInvitePersistCursor()
+
+        def commit(self):
+            pass
+
+        def rollback(self):
+            pass
+
+        def close(self):
+            pass
+
+    failing_sb = MagicMock()
+    failing_sb.table.return_value.select.return_value.eq.return_value.limit.return_value.execute.return_value = MagicMock(
+        data=[stored_order]
+    )
+    failing_sb.table.return_value.update.return_value.eq.return_value.execute.side_effect = RuntimeError("sb update failed")
+
+    ok_resp = MagicMock()
+    ok_resp.status_code = 200
+    ok_resp.json.return_value = {
+        "ok": True,
+        "result": {"invite_link": "https://t.me/+ambiguous_invite", "member_limit": 1},
+    }
+
+    with patch.dict(
+        os.environ,
+        {"TELEGRAM_ONLINEBOOST_BOT_TOKEN": "123456:dummy_ob_bot_token"},
+        clear=False,
+    ), patch(
+        "app.services.ctwa_fulfillment_service.get_supabase",
+        return_value=failing_sb,
+    ), patch(
+        "app.core.database.get_db_connection",
+        side_effect=lambda: _FailInvitePersistConn(),
+    ), patch(
+        "app.services.ctwa_fulfillment_service.mark_onlineboost_fulfillment_outbox_fulfilled",
+    ) as mock_mark_fulfilled, patch(
+        "httpx.AsyncClient.post",
+        new_callable=AsyncMock,
+        return_value=ok_resp,
+    ) as mock_tg:
+        res = await ctwa_fulfillment_service.fulfill_onlineboost_ctwa_order(
+            order_id=order_id,
+            amount=298300,
+        )
+        assert res["status"] == "AMBIGUOUS_EXTERNAL_OUTCOME"
+        assert res["status"] != "SUCCESS"
+        assert res["reconciliation_required"] is True
+        mock_mark_fulfilled.assert_not_called()
+        assert outbox_rows[idemp_key]["status"] == "REQUIRES_RECONCILIATION"
+        assert mock_tg.await_count == 1
+
+        # Simulate process restart (clear in-memory cache): neither worker nor direct replay calls Telegram again
+        ctwa_fulfillment_service._ISSUED_TELEGRAM_LINKS_CACHE.clear()
+        w_res = await ctwa_fulfillment_service.process_pending_onlineboost_fulfillments()
+        assert w_res["claimed"] == 0
+        replay_res = await ctwa_fulfillment_service.fulfill_onlineboost_ctwa_order(
+            order_id=order_id,
+            amount=298300,
+        )
+        assert replay_res["status"] == "AMBIGUOUS_EXTERNAL_OUTCOME"
+        assert mock_tg.await_count == 1
