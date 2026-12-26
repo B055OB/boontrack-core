@@ -591,14 +591,17 @@ async def test_08_onlineboost_paid_fulfills_single_use_telegram_invite_idempoten
 
     fake_pg_conn = MagicMock()
     fake_pg_cur = MagicMock()
-    last_sql = {"s": ""}
+    last_sql = {"s": "", "params": None}
 
     def _exec_08(sql, params=None):
         last_sql["s"] = " ".join(str(sql).split())
+        last_sql["params"] = params
 
     def _fetch_08():
         if "INSERT INTO public.payment_outbox_events" in last_sql["s"]:
-            return ("ob-08", f"ONLINEBOOST_FULFILL:{order_id}", "DELIVERING")
+            p = last_sql["params"]
+            owner = p[6] if p and len(p) >= 12 else None
+            return ("ob-08", f"ONLINEBOOST_FULFILL:{order_id}", "DELIVERING", owner)
         return None
 
     fake_pg_cur.execute.side_effect = _exec_08
@@ -1273,14 +1276,17 @@ async def test_p2_03_historical_249k_replay_preserves_label_and_capi_product_id(
     }
     fake_pg_conn = MagicMock()
     fake_pg_cur = MagicMock()
-    last_sql = {"s": ""}
+    last_sql = {"s": "", "params": None}
 
     def _exec_p2_03(sql, params=None):
         last_sql["s"] = " ".join(str(sql).split())
+        last_sql["params"] = params
 
     def _fetch_p2_03():
         if "INSERT INTO public.payment_outbox_events" in last_sql["s"]:
-            return ("ob-p2-03", f"ONLINEBOOST_FULFILL:{order_id}", "DELIVERING")
+            p = last_sql["params"]
+            owner = p[6] if p and len(p) >= 12 else None
+            return ("ob-p2-03", f"ONLINEBOOST_FULFILL:{order_id}", "DELIVERING", owner)
         return None
 
     fake_pg_cur.execute.side_effect = _exec_p2_03
@@ -1353,19 +1359,23 @@ async def test_p1_durable_fulfillment_outbox_retry_and_idempotency():
             s = " ".join(str(sql).split())
             self.rowcount = 0
             if "INSERT INTO public.payment_outbox_events" in s:
-                is_external_started = "'DELIVERING', 'PENDING'" in s and len(params or ()) == 10
+                is_external_started = "'DELIVERING', 'PENDING'" in s and len(params or ()) == 12
                 existing = outbox_store.get(params[5])
                 if is_external_started:
                     if existing and existing["status"] in ("FULFILLED", "REQUIRES_RECONCILIATION"):
                         self._rows = [dict(existing)]
+                    elif existing and existing["status"] == "DELIVERING" and existing.get("locked_by") != params[6]:
+                        self._rows = [dict(existing)]
                     elif existing:
                         existing_payload = existing.get("payload") or "{}"
                         p_dict = json.loads(existing_payload) if isinstance(existing_payload, str) else dict(existing_payload)
-                        p_dict.update(json.loads(params[9]))
+                        p_dict.update(json.loads(params[11]))
                         existing["payload"] = json.dumps(p_dict)
                         existing["status"] = "DELIVERING"
                         existing["delivery_status"] = "PENDING"
-                        existing["next_attempt_at"] = params[6]
+                        existing["locked_by"] = params[6]
+                        existing["locked_at"] = params[7]
+                        existing["next_attempt_at"] = params[8]
                         self._rows = [dict(existing)]
                     else:
                         row = {
@@ -1378,10 +1388,10 @@ async def test_p1_durable_fulfillment_outbox_retry_and_idempotency():
                             "retry_count": 0,
                             "attempt_count": 1,
                             "last_error": None,
-                            "locked_by": None,
-                            "locked_at": None,
-                            "next_attempt_at": params[6],
-                            "next_retry_at": params[7],
+                            "locked_by": params[6],
+                            "locked_at": params[7],
+                            "next_attempt_at": params[8],
+                            "next_retry_at": params[9],
                         }
                         outbox_store[row["idempotency_key"]] = row
                         self._rows = [dict(row)]
@@ -1411,6 +1421,24 @@ async def test_p1_durable_fulfillment_outbox_retry_and_idempotency():
                         outbox_store[row["idempotency_key"]] = row
                         self._rows = [dict(row)]
                 self.rowcount = 1
+            elif "SET status = 'PENDING', delivery_status = 'PENDING'" in s:
+                phase_patch, safe_error, next_at_1, next_at_2, _now_ts, idemp_k, owner = params
+                r = outbox_store.get(idemp_k)
+                if r and r["status"] == "DELIVERING" and r.get("locked_by") == owner:
+                    p_dict = json.loads(r["payload"]) if isinstance(r.get("payload"), str) else dict(r.get("payload") or {})
+                    p_dict.update(json.loads(phase_patch))
+                    r["payload"] = json.dumps(p_dict)
+                    r["status"] = "PENDING"
+                    r["delivery_status"] = "PENDING"
+                    r["locked_by"] = None
+                    r["locked_at"] = None
+                    r["last_error"] = safe_error
+                    r["next_attempt_at"] = next_at_1
+                    r["next_retry_at"] = next_at_2
+                    self._rows = [dict(r)]
+                    self.rowcount = 1
+                else:
+                    self._rows = []
             elif "SET payload = COALESCE(payload, '{}'::jsonb) ||" in s:
                 patch_json, _ts, idemp_k, owner = params
                 r = outbox_store.get(idemp_k)
@@ -2022,7 +2050,7 @@ async def test_p1c_invite_persistence_failure_quarantines_without_success_or_dup
             if "UPDATE orders" in s or "INSERT INTO public.telegram_single_use_tokens" in s:
                 raise RuntimeError("simulated DB failure persisting Telegram invite")
             elif "INSERT INTO public.payment_outbox_events" in s:
-                if "'DELIVERING', 'PENDING'" in s and len(params or ()) == 10:
+                if "'DELIVERING', 'PENDING'" in s and len(params or ()) == 12:
                     existing = outbox_rows.get(params[5])
                     if existing and existing["status"] in ("FULFILLED", "REQUIRES_RECONCILIATION"):
                         self._rows = [dict(existing)]
@@ -2034,6 +2062,7 @@ async def test_p1c_invite_persistence_failure_quarantines_without_success_or_dup
                             "payload": params[2],
                             "status": "DELIVERING",
                             "delivery_status": "PENDING",
+                            "locked_by": params[6],
                             "last_error": None,
                         }
                         self._rows = [dict(outbox_rows[params[5]])]
@@ -2189,7 +2218,7 @@ async def test_p1c_telegram_timeout_quarantines_no_second_call():
                     row = outbox_rows.get(params[0])
                     self._rows = [{"status": row["status"]}] if row else []
                 elif "INSERT INTO public.payment_outbox_events" in s:
-                    if "'DELIVERING', 'PENDING'" in s and len(params or ()) == 10:
+                    if "'DELIVERING', 'PENDING'" in s and len(params or ()) == 12:
                         call_order.append("PHASE_EXTERNAL_REQUEST_STARTED_COMMITTED")
                         outbox_rows[params[5]] = {
                             "id": f"outbox-{suffix}",
@@ -2198,6 +2227,7 @@ async def test_p1c_telegram_timeout_quarantines_no_second_call():
                             "payload": params[2],
                             "status": "DELIVERING",
                             "delivery_status": "PENDING",
+                            "locked_by": params[6],
                             "last_error": None,
                         }
                         self._rows = [dict(outbox_rows[params[5]])]
@@ -2830,6 +2860,365 @@ def test_p1b_real_postgres_dual_connection_skip_locked_claim():
                     (idemp_key, stale_idemp_key),
                 )
                 cur.execute("DELETE FROM public.orders WHERE id IN (%s, %s);", (order_id, stale_order_id))
+            setup_conn.commit()
+        finally:
+            setup_conn.close()
+
+
+def test_p1_real_postgres_direct_webhook_safe_retry_and_ambiguous_quarantine():
+    """Real PostgreSQL 15 end-to-end verification of direct webhook safe-retry vs ambiguous quarantine.
+
+    Must execute and PASS (never skip) in Cloud CI job `waba-hybrid-dual-routers-audit`.
+    Verifies all 6 CTO acceptance steps plus owner-isolation & terminal-state guardrails:
+    1. Direct webhook persists durable intent in public.payment_outbox_events.
+    2. Telegram returns HTTP 429 (TelegramPreSendError).
+    3. Real PG row transitions to PENDING / PRE_SEND_SAFE_RETRY / locked_by IS NULL (NOT DELIVERING).
+    4. Retry worker runs once next_attempt_at is due (not before).
+    5. Telegram succeeds -> invite & token persisted -> outbox row transitions to FULFILLED.
+    6. Timeout / HTTP 502 on direct webhook stays quarantined REQUIRES_RECONCILIATION with 0 retries.
+    """
+    import asyncio
+    from datetime import datetime, timedelta, timezone
+    import httpx
+    import psycopg2
+    from app.core.security.test_isolation_guard import (
+        assert_disposable_postgres_target,
+        verify_connected_postgres_is_disposable,
+    )
+
+    dsn = os.getenv("DATABASE_URL", "").strip()
+    require_pg = os.getenv("TEST_REQUIRE_DISPOSABLE_SERVICES") == "1"
+    if not dsn:
+        if require_pg:
+            pytest.fail("DATABASE_URL must be configured when TEST_REQUIRE_DISPOSABLE_SERVICES=1")
+        pytest.skip("Offline local run without disposable PostgreSQL DATABASE_URL")
+
+    assert_disposable_postgres_target(dsn=dsn, allow_if_unconfigured=False)
+    try:
+        setup_conn = psycopg2.connect(dsn, connect_timeout=5)
+    except Exception as conn_err:
+        if require_pg:
+            pytest.fail(f"Disposable PostgreSQL is required in CI but unreachable: {conn_err}")
+        pytest.skip(f"Offline local run without reachable disposable PostgreSQL: {conn_err}")
+
+    verify_connected_postgres_is_disposable(setup_conn)
+
+    suffix = os.urandom(4).hex()
+    order_retry = f"ORD-OB-DIR-RETRY-{suffix}"
+    order_timeout = f"ORD-OB-DIR-TOUT-{suffix}"
+    order_http502 = f"ORD-OB-DIR-502-{suffix}"
+    order_other = f"ORD-OB-DIR-OTHER-{suffix}"
+    key_retry = ctwa_fulfillment_service.build_fulfillment_outbox_idempotency_key(order_retry)
+    key_timeout = ctwa_fulfillment_service.build_fulfillment_outbox_idempotency_key(order_timeout)
+    key_http502 = ctwa_fulfillment_service.build_fulfillment_outbox_idempotency_key(order_http502)
+    key_other = ctwa_fulfillment_service.build_fulfillment_outbox_idempotency_key(order_other)
+    all_orders = (order_retry, order_timeout, order_http502, order_other)
+    all_keys = (key_retry, key_timeout, key_http502, key_other)
+    now = datetime.now(timezone.utc)
+
+    try:
+        with setup_conn.cursor() as cur:
+            cur.execute(
+                """
+                CREATE TABLE IF NOT EXISTS public.telegram_single_use_tokens (
+                    token TEXT PRIMARY KEY,
+                    order_id TEXT,
+                    invite_link TEXT,
+                    claimed BOOLEAN DEFAULT FALSE,
+                    expires_at TIMESTAMPTZ,
+                    created_at TIMESTAMPTZ DEFAULT NOW(),
+                    tenant_id TEXT
+                );
+                """
+            )
+            for oid, amt, name, phone in (
+                (order_retry, 298411, "Citra", "6281200009411"),
+                (order_timeout, 298412, "Dina", "6281200009412"),
+                (order_http502, 298413, "Eko", "6281200009413"),
+            ):
+                cur.execute(
+                    """
+                    INSERT INTO public.orders (
+                        id, tenant_id, tenant_slug, product_id, product_title,
+                        gross_amount, customer_name, customer_phone,
+                        status, payment_status, metadata
+                    )
+                    VALUES (%s, %s, 'onlineboost', %s, 'OnlineBoost Founding Batch 1',
+                            %s, %s, %s, 'PAID', 'PAID', %s::jsonb);
+                    """,
+                    (
+                        oid,
+                        ctwa_fulfillment_service.ONLINEBOOST_CANONICAL_TENANT_ID,
+                        ONLINEBOOST_BATCH1_SLUG,
+                        amt,
+                        name,
+                        phone,
+                        json.dumps({"sku_id": ONLINEBOOST_BATCH1_SKU}),
+                    ),
+                )
+            # Seed a separate DELIVERING row owned by another worker to verify owner isolation.
+            cur.execute(
+                """
+                INSERT INTO public.payment_outbox_events (
+                    aggregate_id, event_type, payload, canonical_tenant_id,
+                    order_id, provider, idempotency_key,
+                    status, delivery_status, attempt_count, retry_count,
+                    locked_by, locked_at, next_attempt_at, next_retry_at, updated_at
+                )
+                VALUES (
+                    %s, %s, %s::jsonb, %s,
+                    %s, 'XENDIT', %s,
+                    'DELIVERING', 'PENDING', 1, 0,
+                    'other_worker_owner', %s, %s, %s, %s
+                );
+                """,
+                (
+                    order_other,
+                    ctwa_fulfillment_service.ONLINEBOOST_FULFILLMENT_EVENT_TYPE,
+                    json.dumps(
+                        {
+                            "order_id": order_other,
+                            "external_phase": ctwa_fulfillment_service.EXTERNAL_PHASE_REQUEST_STARTED,
+                        }
+                    ),
+                    ctwa_fulfillment_service.ONLINEBOOST_CANONICAL_TENANT_ID,
+                    order_other,
+                    key_other,
+                    now,
+                    now + timedelta(seconds=120),
+                    now,
+                    now,
+                ),
+            )
+        setup_conn.commit()
+
+        reject_429 = MagicMock()
+        reject_429.status_code = 429
+        reject_429.text = "Too Many Requests"
+        ok_resp = MagicMock()
+        ok_resp.status_code = 200
+        ok_resp.json.return_value = {
+            "ok": True,
+            "result": {"invite_link": f"https://t.me/+safe_retry_{suffix}", "member_limit": 1},
+        }
+        http_502 = MagicMock()
+        http_502.status_code = 502
+        http_502.text = "Bad Gateway"
+
+        with patch.dict(
+            os.environ,
+            {"TELEGRAM_ONLINEBOOST_BOT_TOKEN": "123456:dummy_ob_bot_token"},
+            clear=False,
+        ), patch(
+            "app.core.database.get_db_connection",
+            side_effect=lambda: psycopg2.connect(dsn, connect_timeout=5),
+        ), patch(
+            "app.services.ctwa_fulfillment_service.get_supabase",
+            return_value=None,
+        ), patch(
+            "app.services.whatsapp.cloud_api.send_whatsapp_text",
+            new_callable=AsyncMock,
+        ), patch(
+            "app.modules.tracking.capi_dispatcher.capi_dispatcher.dispatch_purchase",
+            new_callable=AsyncMock,
+        ), patch(
+            "httpx.AsyncClient.post",
+            new_callable=AsyncMock,
+            side_effect=[reject_429, ok_resp],
+        ) as mock_tg:
+            # Steps 1-2: Direct webhook creates durable intent & Telegram returns HTTP 429
+            res_429 = asyncio.run(
+                ctwa_fulfillment_service.fulfill_onlineboost_ctwa_order(
+                    order_id=order_retry,
+                    amount=298411,
+                )
+            )
+            assert res_429["status"] == "PENDING_TELEGRAM_LINK"
+            assert res_429["durable_recovery_persisted"] is True
+            assert mock_tg.await_count == 1
+
+            # Step 3: Verify REAL PG row transitioned cleanly out of DELIVERING/EXTERNAL_REQUEST_STARTED
+            with setup_conn.cursor() as cur:
+                cur.execute(
+                    """
+                    SELECT status, delivery_status, payload->>'external_phase',
+                           locked_by, locked_at, last_error, next_attempt_at, next_retry_at
+                    FROM public.payment_outbox_events
+                    WHERE idempotency_key = %s;
+                    """,
+                    (key_retry,),
+                )
+                row = cur.fetchone()
+                assert row is not None
+                st, dst, phase, locked_by, locked_at, last_err, next_att, next_ret = row
+                assert st == "PENDING"
+                assert dst == "PENDING"
+                assert phase == "PRE_SEND_SAFE_RETRY"
+                assert locked_by is None
+                assert locked_at is None
+                assert "HTTP 429" in (last_err or "")
+                assert next_att > now
+                assert next_ret > now
+
+            # Guardrail: releasing another worker's active DELIVERING row with wrong owner MUST fail
+            with pytest.raises(RuntimeError, match="SAFE_RETRY_RELEASE_CLAIM_LOST"):
+                ctwa_fulfillment_service.release_onlineboost_fulfillment_to_safe_retry(
+                    order_id=order_other,
+                    owner_id="wrong_caller_owner",
+                    last_error="should fail",
+                )
+            with setup_conn.cursor() as cur:
+                cur.execute(
+                    "SELECT status, locked_by, payload->>'external_phase' "
+                    "FROM public.payment_outbox_events WHERE idempotency_key = %s;",
+                    (key_other,),
+                )
+                assert cur.fetchone() == ("DELIVERING", "other_worker_owner", "EXTERNAL_REQUEST_STARTED")
+
+            # Step 4a: Before next_attempt_at is due, worker does NOT claim it
+            early_summary = asyncio.run(
+                ctwa_fulfillment_service.process_pending_onlineboost_fulfillments(
+                    now_utc=now,
+                    worker_id=f"realpg_early_{suffix}",
+                    limit=10,
+                )
+            )
+            assert early_summary["claimed"] == 0
+            assert mock_tg.await_count == 1
+
+            # Step 4b-5: Once due, worker retries, Telegram succeeds, invite/token stored, row FULFILLED
+            due_summary = asyncio.run(
+                ctwa_fulfillment_service.process_pending_onlineboost_fulfillments(
+                    now_utc=next_ret + timedelta(seconds=1),
+                    worker_id=f"realpg_retry_{suffix}",
+                    limit=10,
+                )
+            )
+            assert due_summary["claimed"] == 1
+            assert due_summary["fulfilled"] == 1
+            assert mock_tg.await_count == 2
+
+            with setup_conn.cursor() as cur:
+                cur.execute(
+                    "SELECT status, delivery_status, locked_by "
+                    "FROM public.payment_outbox_events WHERE idempotency_key = %s;",
+                    (key_retry,),
+                )
+                assert cur.fetchone() == ("FULFILLED", "DELIVERED", None)
+
+                cur.execute(
+                    "SELECT download_url, metadata->>'telegram_single_invite_link' "
+                    "FROM public.orders WHERE id = %s;",
+                    (order_retry,),
+                )
+                assert cur.fetchone() == (
+                    f"https://t.me/+safe_retry_{suffix}",
+                    f"https://t.me/+safe_retry_{suffix}",
+                )
+
+                cur.execute(
+                    "SELECT invite_link FROM public.telegram_single_use_tokens WHERE order_id = %s;",
+                    (order_retry,),
+                )
+                assert cur.fetchone() == (f"https://t.me/+safe_retry_{suffix}",)
+
+            # Guardrail: safe-retry release MUST NOT downgrade a FULFILLED row
+            with pytest.raises(RuntimeError, match="SAFE_RETRY_RELEASE_CLAIM_LOST"):
+                ctwa_fulfillment_service.release_onlineboost_fulfillment_to_safe_retry(
+                    order_id=order_retry,
+                    owner_id="any_owner",
+                    last_error="must not downgrade",
+                )
+
+        # Step 6: Comparison — ReadTimeout & HTTP 502 on direct webhook quarantine & never auto-retry
+        with patch.dict(
+            os.environ,
+            {"TELEGRAM_ONLINEBOOST_BOT_TOKEN": "123456:dummy_ob_bot_token"},
+            clear=False,
+        ), patch(
+            "app.core.database.get_db_connection",
+            side_effect=lambda: psycopg2.connect(dsn, connect_timeout=5),
+        ), patch(
+            "app.services.ctwa_fulfillment_service.get_supabase",
+            return_value=None,
+        ), patch(
+            "httpx.AsyncClient.post",
+            new_callable=AsyncMock,
+            side_effect=[httpx.ReadTimeout("simulated realpg timeout"), http_502],
+        ) as mock_tg_ambig:
+            r_tout = asyncio.run(
+                ctwa_fulfillment_service.fulfill_onlineboost_ctwa_order(
+                    order_id=order_timeout,
+                    amount=298412,
+                )
+            )
+            r_502 = asyncio.run(
+                ctwa_fulfillment_service.fulfill_onlineboost_ctwa_order(
+                    order_id=order_http502,
+                    amount=298413,
+                )
+            )
+            assert r_tout["status"] == "AMBIGUOUS_EXTERNAL_OUTCOME"
+            assert r_tout["reconciliation_required"] is True
+            assert r_502["status"] == "AMBIGUOUS_EXTERNAL_OUTCOME"
+            assert r_502["reconciliation_required"] is True
+            assert mock_tg_ambig.await_count == 2
+
+            with setup_conn.cursor() as cur:
+                for k in (key_timeout, key_http502):
+                    cur.execute(
+                        "SELECT status, delivery_status, locked_by, payload->>'external_phase' "
+                        "FROM public.payment_outbox_events WHERE idempotency_key = %s;",
+                        (k,),
+                    )
+                    assert cur.fetchone() == (
+                        "REQUIRES_RECONCILIATION",
+                        "FAILED",
+                        None,
+                        "EXTERNAL_REQUEST_STARTED",
+                    )
+
+            # Guardrail: safe-retry release MUST NOT downgrade REQUIRES_RECONCILIATION
+            with pytest.raises(RuntimeError, match="SAFE_RETRY_RELEASE_CLAIM_LOST"):
+                ctwa_fulfillment_service.release_onlineboost_fulfillment_to_safe_retry(
+                    order_id=order_timeout,
+                    owner_id="any_owner",
+                    last_error="must not downgrade quarantine",
+                )
+
+            # Worker far in future + direct replay produce ZERO additional Telegram calls
+            far_future = now + timedelta(hours=1)
+            ambig_summary = asyncio.run(
+                ctwa_fulfillment_service.process_pending_onlineboost_fulfillments(
+                    now_utc=far_future,
+                    worker_id=f"realpg_post_ambig_{suffix}",
+                    limit=10,
+                )
+            )
+            # Only order_other (expired DELIVERING with EXTERNAL_REQUEST_STARTED) is quarantined; 0 claimed
+            assert ambig_summary["claimed"] == 0
+            assert ambig_summary["processed"] == 0
+            assert ambig_summary["quarantined"] == 1
+            replay_tout = asyncio.run(
+                ctwa_fulfillment_service.fulfill_onlineboost_ctwa_order(
+                    order_id=order_timeout,
+                    amount=298412,
+                )
+            )
+            assert replay_tout["status"] == "AMBIGUOUS_EXTERNAL_OUTCOME"
+            assert mock_tg_ambig.await_count == 2
+    finally:
+        try:
+            with setup_conn.cursor() as cur:
+                cur.execute(
+                    "DELETE FROM public.telegram_single_use_tokens WHERE order_id IN %s;",
+                    (all_orders,),
+                )
+                cur.execute(
+                    "DELETE FROM public.payment_outbox_events WHERE idempotency_key IN %s;",
+                    (all_keys,),
+                )
+                cur.execute("DELETE FROM public.orders WHERE id IN %s;", (all_orders,))
             setup_conn.commit()
         finally:
             setup_conn.close()

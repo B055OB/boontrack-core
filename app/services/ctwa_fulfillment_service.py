@@ -208,11 +208,14 @@ def mark_onlineboost_fulfillment_external_started(
     tenant_id: str = "onlineboost",
     canonical_tenant_id: str = ONLINEBOOST_CANONICAL_TENANT_ID,
     worker_id: Optional[str] = None,
+    direct_owner_id: Optional[str] = None,
 ) -> Dict[str, Any]:
     """Durably persist external_phase='EXTERNAL_REQUEST_STARTED' BEFORE sending HTTP to Telegram.
 
     Commits in its own transaction before any external network call leaves the process.
     Raises OutboxPreSendError if persistence fails so Telegram is never invoked unrecorded.
+    Both worker and direct webhook paths bind an explicit `locked_by` owner so safe-retry
+    releases can never mutate another worker's row or downgrade terminal states.
     """
     clean_order_id = str(order_id or "").strip()
     if not clean_order_id:
@@ -221,6 +224,7 @@ def mark_onlineboost_fulfillment_external_started(
     idemp_key = build_fulfillment_outbox_idempotency_key(clean_order_id)
     now_utc = datetime.now(timezone.utc)
     now_iso = now_utc.isoformat()
+    owner_to_stamp = str(worker_id or direct_owner_id or _generate_worker_id()).strip()
     phase_patch = json.dumps(
         {
             "external_phase": EXTERNAL_PHASE_REQUEST_STARTED,
@@ -256,7 +260,7 @@ def mark_onlineboost_fulfillment_external_started(
                     WHERE idempotency_key = %s
                       AND status = 'DELIVERING'
                       AND locked_by = %s
-                    RETURNING id, idempotency_key, status;
+                    RETURNING id, idempotency_key, status, locked_by;
                     """,
                     (phase_patch, now_utc, idemp_key, worker_id),
                 )
@@ -267,33 +271,53 @@ def mark_onlineboost_fulfillment_external_started(
                         aggregate_id, event_type, payload, canonical_tenant_id,
                         order_id, provider, idempotency_key,
                         status, delivery_status, attempt_count, retry_count,
+                        locked_by, locked_at,
                         last_error, next_attempt_at, next_retry_at, updated_at
                     )
                     VALUES (
                         %s, %s, %s::jsonb, %s,
                         %s, 'XENDIT', %s,
                         'DELIVERING', 'PENDING', 1, 0,
+                        %s, %s,
                         NULL, %s, %s, %s
                     )
                     ON CONFLICT (idempotency_key) DO UPDATE SET
                         payload = CASE
                             WHEN public.payment_outbox_events.status IN ('FULFILLED', 'REQUIRES_RECONCILIATION') THEN public.payment_outbox_events.payload
+                            WHEN public.payment_outbox_events.status = 'DELIVERING' AND public.payment_outbox_events.locked_by IS DISTINCT FROM EXCLUDED.locked_by THEN public.payment_outbox_events.payload
                             ELSE COALESCE(public.payment_outbox_events.payload, '{}'::jsonb) || %s::jsonb
                         END,
                         status = CASE
                             WHEN public.payment_outbox_events.status IN ('FULFILLED', 'REQUIRES_RECONCILIATION') THEN public.payment_outbox_events.status
+                            WHEN public.payment_outbox_events.status = 'DELIVERING' AND public.payment_outbox_events.locked_by IS DISTINCT FROM EXCLUDED.locked_by THEN public.payment_outbox_events.status
                             ELSE 'DELIVERING'
                         END,
                         delivery_status = CASE
                             WHEN public.payment_outbox_events.status IN ('FULFILLED', 'REQUIRES_RECONCILIATION') THEN public.payment_outbox_events.delivery_status
+                            WHEN public.payment_outbox_events.status = 'DELIVERING' AND public.payment_outbox_events.locked_by IS DISTINCT FROM EXCLUDED.locked_by THEN public.payment_outbox_events.delivery_status
                             ELSE 'PENDING'
+                        END,
+                        locked_by = CASE
+                            WHEN public.payment_outbox_events.status IN ('FULFILLED', 'REQUIRES_RECONCILIATION') THEN public.payment_outbox_events.locked_by
+                            WHEN public.payment_outbox_events.status = 'DELIVERING' AND public.payment_outbox_events.locked_by IS DISTINCT FROM EXCLUDED.locked_by THEN public.payment_outbox_events.locked_by
+                            ELSE EXCLUDED.locked_by
+                        END,
+                        locked_at = CASE
+                            WHEN public.payment_outbox_events.status IN ('FULFILLED', 'REQUIRES_RECONCILIATION') THEN public.payment_outbox_events.locked_at
+                            WHEN public.payment_outbox_events.status = 'DELIVERING' AND public.payment_outbox_events.locked_by IS DISTINCT FROM EXCLUDED.locked_by THEN public.payment_outbox_events.locked_at
+                            ELSE EXCLUDED.locked_at
                         END,
                         next_attempt_at = CASE
                             WHEN public.payment_outbox_events.status IN ('FULFILLED', 'REQUIRES_RECONCILIATION') THEN public.payment_outbox_events.next_attempt_at
+                            WHEN public.payment_outbox_events.status = 'DELIVERING' AND public.payment_outbox_events.locked_by IS DISTINCT FROM EXCLUDED.locked_by THEN public.payment_outbox_events.next_attempt_at
                             ELSE EXCLUDED.next_attempt_at
                         END,
-                        updated_at = EXCLUDED.updated_at
-                    RETURNING id, idempotency_key, status;
+                        updated_at = CASE
+                            WHEN public.payment_outbox_events.status IN ('FULFILLED', 'REQUIRES_RECONCILIATION') THEN public.payment_outbox_events.updated_at
+                            WHEN public.payment_outbox_events.status = 'DELIVERING' AND public.payment_outbox_events.locked_by IS DISTINCT FROM EXCLUDED.locked_by THEN public.payment_outbox_events.updated_at
+                            ELSE EXCLUDED.updated_at
+                        END
+                    RETURNING id, idempotency_key, status, locked_by;
                     """,
                     (
                         clean_order_id,
@@ -302,6 +326,8 @@ def mark_onlineboost_fulfillment_external_started(
                         canonical_tenant_id,
                         clean_order_id,
                         idemp_key,
+                        owner_to_stamp,
+                        now_utc,
                         now_utc + timedelta(seconds=ONLINEBOOST_FULFILLMENT_LEASE_SECONDS),
                         now_utc,
                         now_utc,
@@ -311,15 +337,31 @@ def mark_onlineboost_fulfillment_external_started(
             row = cur.fetchone()
             if not row:
                 raise OutboxPreSendError("empty RETURNING row recording EXTERNAL_REQUEST_STARTED")
-            row_status = str((row.get("status") if isinstance(row, dict) else row[2]) or "").upper()
+            if isinstance(row, dict):
+                row_id = str(row.get("id"))
+                row_key = row.get("idempotency_key") or idemp_key
+                row_status = str(row.get("status") or "").upper()
+                row_locked_by = row.get("locked_by")
+            else:
+                row_id = str(row[0])
+                row_key = row[1] or idemp_key
+                row_status = str(row[2] or "").upper()
+                row_locked_by = row[3] if len(row) >= 4 else None
             if row_status == "REQUIRES_RECONCILIATION":
                 conn.rollback()
                 raise OutboxPreSendError(f"OUTBOX_ALREADY_QUARANTINED:{clean_order_id}")
+            if row_status == "FULFILLED":
+                conn.rollback()
+                raise OutboxPreSendError(f"OUTBOX_ALREADY_FULFILLED:{clean_order_id}")
+            if row_locked_by != owner_to_stamp:
+                conn.rollback()
+                raise OutboxPreSendError(f"OUTBOX_CLAIM_OWNED_BY_OTHER:{clean_order_id}")
             conn.commit()
             return {
-                "id": str(row.get("id") if isinstance(row, dict) else row[0]),
-                "idempotency_key": (row.get("idempotency_key") if isinstance(row, dict) else row[1]) or idemp_key,
+                "id": row_id,
+                "idempotency_key": row_key,
                 "status": row_status,
+                "locked_by": row_locked_by,
                 "external_phase": EXTERNAL_PHASE_REQUEST_STARTED,
             }
     except OutboxPreSendError:
@@ -334,6 +376,102 @@ def mark_onlineboost_fulfillment_external_started(
         except Exception:
             pass
         raise OutboxPreSendError(f"OUTBOX_EXTERNAL_STARTED_FAILED:{clean_order_id}:{err}") from err
+    finally:
+        try:
+            conn.close()
+        except Exception:
+            pass
+
+
+def release_onlineboost_fulfillment_to_safe_retry(
+    order_id: str,
+    *,
+    owner_id: str,
+    last_error: str = "",
+    delay_seconds: int = 60,
+) -> Dict[str, Any]:
+    """Owner-bound transition from DELIVERING/EXTERNAL_REQUEST_STARTED to safe retry.
+
+    Strictly conditional on `status = 'DELIVERING' AND locked_by = %s`:
+    - Cannot modify a row owned by another worker.
+    - Cannot downgrade FULFILLED or REQUIRES_RECONCILIATION.
+    - Resets payload.external_phase to PRE_SEND_SAFE_RETRY, clears lease owner,
+      and reschedules next_attempt_at / next_retry_at for worker retry.
+    """
+    clean_order_id = str(order_id or "").strip()
+    clean_owner = str(owner_id or "").strip()
+    if not clean_order_id or not clean_owner:
+        raise RuntimeError("SAFE_RETRY_RELEASE_MISSING_ORDER_OR_OWNER")
+
+    idemp_key = build_fulfillment_outbox_idempotency_key(clean_order_id)
+    now_utc = datetime.now(timezone.utc)
+    next_at = now_utc + timedelta(seconds=max(0, int(delay_seconds)))
+    phase_patch = json.dumps({"external_phase": EXTERNAL_PHASE_PRE_SEND_SAFE})
+    safe_error = str(last_error or "TELEGRAM_PRE_SEND_SAFE_RETRY")[:1000]
+
+    from app.core.database import get_db_connection
+
+    conn = get_db_connection()
+    try:
+        with conn.cursor() as cur:
+            cur.execute(
+                """
+                UPDATE public.payment_outbox_events
+                SET status = 'PENDING',
+                    delivery_status = 'PENDING',
+                    payload = COALESCE(payload, '{}'::jsonb) || %s::jsonb,
+                    locked_by = NULL,
+                    locked_at = NULL,
+                    last_error = %s,
+                    next_attempt_at = %s,
+                    next_retry_at = %s,
+                    updated_at = %s
+                WHERE idempotency_key = %s
+                  AND status = 'DELIVERING'
+                  AND locked_by = %s
+                  AND status NOT IN ('FULFILLED', 'REQUIRES_RECONCILIATION')
+                RETURNING id, idempotency_key, status, delivery_status, locked_by;
+                """,
+                (
+                    phase_patch,
+                    safe_error,
+                    next_at,
+                    next_at,
+                    now_utc,
+                    idemp_key,
+                    clean_owner,
+                ),
+            )
+            row = cur.fetchone()
+            if not row:
+                conn.rollback()
+                raise RuntimeError(f"SAFE_RETRY_RELEASE_CLAIM_LOST:{clean_order_id}")
+            conn.commit()
+        if isinstance(row, dict):
+            return {
+                "id": str(row.get("id")),
+                "idempotency_key": row.get("idempotency_key") or idemp_key,
+                "status": row.get("status") or "PENDING",
+                "delivery_status": row.get("delivery_status") or "PENDING",
+                "locked_by": row.get("locked_by"),
+                "external_phase": EXTERNAL_PHASE_PRE_SEND_SAFE,
+                "next_retry_at": next_at.isoformat(),
+            }
+        return {
+            "id": str(row[0]),
+            "idempotency_key": row[1],
+            "status": row[2],
+            "delivery_status": row[3],
+            "locked_by": row[4],
+            "external_phase": EXTERNAL_PHASE_PRE_SEND_SAFE,
+            "next_retry_at": next_at.isoformat(),
+        }
+    except Exception as err:
+        try:
+            conn.rollback()
+        except Exception:
+            pass
+        raise RuntimeError(f"DURABLE_FULFILLMENT_SAFE_RETRY_RELEASE_FAILED:{clean_order_id}:{err}") from err
     finally:
         try:
             conn.close()
@@ -1483,6 +1621,8 @@ async def fulfill_onlineboost_ctwa_order(
         meta_sku_pre = str(
             current_meta_pre.get("sku_id") or current_meta_pre.get("sku") or CANONICAL_ONLINEBOOST_SKU
         ).strip().upper()
+        direct_owner_id: Optional[str] = None if claim_worker_id else _generate_worker_id()
+        external_started_state = {"committed": False}
 
         def _persist_external_started() -> None:
             mark_onlineboost_fulfillment_external_started(
@@ -1492,7 +1632,9 @@ async def fulfill_onlineboost_ctwa_order(
                 tenant_id=tenant_id,
                 canonical_tenant_id=str(order_record.get("tenant_id") or ONLINEBOOST_CANONICAL_TENANT_ID),
                 worker_id=claim_worker_id,
+                direct_owner_id=direct_owner_id,
             )
+            external_started_state["committed"] = True
 
         # Panggil Telegram Bot API createChatInviteLink via @onlineboostbot
         try:
@@ -1532,19 +1674,29 @@ async def fulfill_onlineboost_ctwa_order(
                 }
 
             try:
-                outbox_record = enqueue_onlineboost_fulfillment_outbox(
-                    order_id=order_id,
-                    amount=resolved_amount,
-                    sku_id=meta_sku_pre,
-                    tenant_id=tenant_id,
-                    canonical_tenant_id=str(order_record.get("tenant_id") or ONLINEBOOST_CANONICAL_TENANT_ID),
-                    last_error=str(pre_tg_err),
-                    retry_count=0,
-                    delay_seconds=60,
-                )
+                if external_started_state["committed"] and direct_owner_id:
+                    # Release our own DELIVERING/EXTERNAL_REQUEST_STARTED lease directly
+                    # to eligible safe retry (never leave DELIVERING stuck during active lease!).
+                    outbox_record = release_onlineboost_fulfillment_to_safe_retry(
+                        order_id=order_id,
+                        owner_id=direct_owner_id,
+                        last_error=str(pre_tg_err),
+                        delay_seconds=60,
+                    )
+                else:
+                    outbox_record = enqueue_onlineboost_fulfillment_outbox(
+                        order_id=order_id,
+                        amount=resolved_amount,
+                        sku_id=meta_sku_pre,
+                        tenant_id=tenant_id,
+                        canonical_tenant_id=str(order_record.get("tenant_id") or ONLINEBOOST_CANONICAL_TENANT_ID),
+                        last_error=str(pre_tg_err),
+                        retry_count=0,
+                        delay_seconds=60,
+                    )
             except Exception as outbox_err:
                 logger.critical(
-                    "[CTWA FULFILLMENT CRITICAL] Durable outbox enqueue failed for order %s: %s",
+                    "[CTWA FULFILLMENT CRITICAL] Durable outbox safe-retry transition failed for order %s: %s",
                     order_id,
                     outbox_err,
                 )
