@@ -8,7 +8,7 @@ verified E2E chain:
   MAU (alumni_cpm_metode_rahasia_v1)
     -> WhatsApp Flow ID 2300801600652020 (no endpoint; name, email)
     -> nfm_reply (name, email)
-    -> Create PENDING order Rp 299.000 (minus 3-digit downward unique code)
+    -> Create PENDING order exact Rp 299.000 (unique_code = 0)
        + Xendit Dynamic QRIS image + alternate checkout link
     -> Xendit webhook PAID
     -> Single-use Telegram invite link (member_limit=1, 24h expiry, idempotent)
@@ -45,7 +45,6 @@ from app.services.qris_generator import generate_qris_png_bytes
 from app.services.whatsapp import cloud_api
 from app.services.whatsapp_service import get_supabase, normalize_phone_number
 from app.services.xendit_service import xendit_service
-from app.utils.qris_generator import generate_unique_code
 
 logger = logging.getLogger("ONLINEBOOST_HYBRID_ROUTER")
 
@@ -618,9 +617,9 @@ class OnlineBoostHybridRouter:
                 "caption": hold_caption,
             }
 
-        # All guards passed -> create PENDING order Rp 299.000 minus downward unique code
-        downward_code = generate_unique_code(min_val=100, max_val=999)
-        total_amount = ONLINEBOOST_BATCH1_PRICE_IDR - downward_code
+        # All guards passed -> create PENDING order at exact Rp 299.000 (unique_code = 0)
+        downward_code = 0
+        total_amount = ONLINEBOOST_BATCH1_PRICE_IDR
         order_id = f"ORD-OB-{uuid.uuid4().hex[:8].upper()}"
         now = datetime.now(timezone.utc)
         now_iso = now.isoformat()
@@ -633,8 +632,8 @@ class OnlineBoostHybridRouter:
             "flow_token": ONLINEBOOST_FLOW_TOKEN,
             "template_source": ONLINEBOOST_TEMPLATE_SOURCE,
             "base_amount": ONLINEBOOST_BATCH1_PRICE_IDR,
-            "unique_code": downward_code,
-            "unique_code_system": "DOWNWARD",
+            "unique_code": 0,
+            "unique_code_system": "NONE",
             "product_slug": ONLINEBOOST_BATCH1_SLUG,
             "sku_id": ONLINEBOOST_BATCH1_SKU,
             "sku": ONLINEBOOST_BATCH1_SKU,
@@ -955,7 +954,7 @@ class OnlineBoostHybridRouter:
                 "current_state": "STATE_PAYMENT_PENDING",
                 "order_id": order_id,
                 "invoice_id": order_id,
-                "unique_code": downward_code,
+                "unique_code": 0,
                 "total_amount": total_amount,
                 "invoice_url": invoice_url,
             }
@@ -969,9 +968,7 @@ class OnlineBoostHybridRouter:
             f"• Program: *{ONLINEBOOST_BATCH1_NAME}*\n"
             f"• SKU: `{ONLINEBOOST_BATCH1_SKU}`\n"
             f"• No. Order: `{order_id}`\n"
-            f"• Harga Resmi: Rp 299.000\n"
-            f"• Diskon Kode Unik: -Rp {downward_code}\n"
-            f"• *TOTAL TAGIHAN PRESISI: Rp {total_formatted}*\n\n"
+            f"• *TOTAL TAGIHAN: Rp {total_formatted}*\n\n"
             "📲 Silakan scan kode QRIS di atas melalui m-Banking atau E-Wallet.\n"
             f"Link alternatif checkout resmi:\n👉 {alternate_url}\n\n"
             "Link akses single-use Telegram Supergroup akan dikirim otomatis begitu pembayaran terverifikasi! 🚀"
@@ -1013,7 +1010,8 @@ class OnlineBoostHybridRouter:
             "sku_id": ONLINEBOOST_BATCH1_SKU,
             "base_amount": ONLINEBOOST_BATCH1_PRICE_IDR,
             "total_amount": total_amount,
-            "downward_code": downward_code,
+            "downward_code": 0,
+            "unique_code": 0,
             "qris_payload": qris_payload,
             "invoice_url": invoice_url,
             "alternate_checkout_url": alternate_url,
@@ -1276,7 +1274,8 @@ class OnlineBoostHybridRouter:
                 "sku_id": ONLINEBOOST_BATCH1_SKU,
                 "base_amount": ONLINEBOOST_BATCH1_PRICE_IDR,
                 "total_amount": gk_result.get("total_amount"),
-                "downward_code": gk_result.get("downward_code"),
+                "downward_code": gk_result.get("downward_code", 0),
+                "unique_code": gk_result.get("unique_code", 0),
                 "current_state": "STATE_PAYMENT_PENDING",
             }
 

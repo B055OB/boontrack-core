@@ -533,18 +533,40 @@ async def test_07_onlineboost_nfm_reply_creates_299k_order_and_qris():
         assert res["action"] == "GATEKEEPER_QRIS_ISSUED"
         assert res["sku_id"] == "OB-BATCH1-299K"
         assert res["base_amount"] == 299000
-        assert 298001 <= res["total_amount"] <= 298900
+        assert res["total_amount"] == 299000
+        assert res["downward_code"] == 0
+        assert res["unique_code"] == 0
+        assert "Rp 299.000" in res["reply"]
+        assert "kode unik" not in res["reply"].lower()
+        assert "diskon kode" not in res["reply"].lower()
+        assert "potongan" not in res["reply"].lower()
         assert "checkout.xendit.co/web/ob_299k_001" in res["reply"]
         mock_adapter_cls.assert_called_once()
         mock_legacy_xendit.assert_not_called()
         mock_adapter.create_dynamic_qris.assert_awaited_once()
         x_kw = mock_adapter.create_dynamic_qris.call_args.kwargs
         assert x_kw["tenant_id"] == "onlineboost"
-        assert x_kw["amount"] == res["total_amount"]
+        assert x_kw["amount"] == 299000
         assert x_kw["metadata"]["sku_id"] == "OB-BATCH1-299K"
+        # Verify exact Rp 299.000 and unique_code=0 in persisted DB INSERT and UPDATE metadata
+        insert_call = next(c for c in fake_cursor.execute.call_args_list if "INSERT INTO orders" in str(c.args[0]))
+        assert insert_call.args[1][4] == 299000
+        insert_meta = json.loads(insert_call.args[1][8])
+        assert insert_meta["base_amount"] == 299000
+        assert insert_meta["unique_code"] == 0
+        assert insert_meta["unique_code_system"] == "NONE"
+        upd_ok_call = next(c for c in fake_cursor.execute.call_args_list if "UPDATE orders" in str(c.args[0]))
+        upd_ok_meta = json.loads(upd_ok_call.args[1][1])
+        assert upd_ok_meta["unique_code"] == 0
+        assert upd_ok_meta["unique_code_system"] == "NONE"
+        router_src = (REPO_ROOT / "app/services/onlineboost_hybrid_router.py").read_text(encoding="utf-8")
+        assert "generate_unique_code" not in router_src
+        assert "DOWNWARD" not in router_src
         # Order-first 2-phase commit: 1) initial PENDING insert, 2) attach QRIS metadata
         assert fake_conn.commit.call_count == 2
         mock_img.assert_awaited_once()
+        assert "Rp 299.000" in mock_img.call_args.kwargs["caption"]
+        assert "kode unik" not in mock_img.call_args.kwargs["caption"].lower()
         mock_capi.assert_awaited_once()
 
         # Invalid EMVCo QR string fails closed & marks persisted PENDING order FAILED (no static QRIS fallback)
@@ -563,6 +585,7 @@ async def test_07_onlineboost_nfm_reply_creates_299k_order_and_qris():
         assert res_fail["success"] is False
         assert res_fail["action"] == "GATEKEEPER_FAILED"
         assert res_fail["order_id"] is None
+        assert res_fail["total_amount"] == 299000
         executed_sqls = [str(c.args[0]) for c in fake_cursor.execute.call_args_list]
         assert any("INSERT INTO orders" in s for s in executed_sqls)
         assert any("UPDATE orders" in s for s in executed_sqls)
@@ -3479,10 +3502,13 @@ async def test_pr63_b_traffic_splitter_flow_whitelist_passes_guard3_and_guard4_c
         assert res["action"] == "GATEKEEPER_QRIS_ISSUED"
         assert str(res["order_id"]).startswith("ORD-OB-")
         assert res["sku_id"] == ONLINEBOOST_BATCH1_SKU
-        assert 298000 <= int(res["total_amount"]) <= 299000
+        assert int(res["total_amount"]) == 299000
+        assert "Rp 299.000" in res["reply"]
+        assert "kode unik" not in res["reply"].lower()
         assert len(order_inserts) == 1
         assert mock_adapter_cls_pr63.call_count == 1
         assert mock_adapter_pr63.create_dynamic_qris.await_count == 1
+        assert mock_adapter_pr63.create_dynamic_qris.call_args.kwargs["amount"] == 299000
         mock_legacy_pr63.assert_not_called()
 
 
@@ -3729,6 +3755,7 @@ async def test_pr64_01_production_uses_xendit_adapter_bound_single_qr_call_no_le
     env["XENDIT_SECRET_KEY"] = "xnd_production_dummy_test_only_not_real"
     executed: list[tuple[str, object]] = []
     http_calls: list[str] = []
+    posted_payloads: list[dict] = []
 
     fake_http_resp = MagicMock()
     fake_http_resp.status_code = 201
@@ -3737,11 +3764,12 @@ async def test_pr64_01_production_uses_xendit_adapter_bound_single_qr_call_no_le
         "id": "qr_pr64_live_mock",
         "qr_string": fake_qr,
         "status": "ACTIVE",
-        "amount": 298500,
+        "amount": 299000,
     }
 
     async def _fake_post(self, url, *args, **kwargs):
         http_calls.append(str(url))
+        posted_payloads.append(kwargs.get("json") or {})
         assert str(url).endswith("/qr_codes")
         assert "/v2/invoices" not in str(url)
         return fake_http_resp
@@ -3795,19 +3823,34 @@ async def test_pr64_01_production_uses_xendit_adapter_bound_single_qr_call_no_le
 
     assert res["status"] == "success"
     assert res["action"] == "GATEKEEPER_QRIS_ISSUED"
+    assert res["total_amount"] == 299000
+    assert "Rp 299.000" in res["reply"]
+    assert "kode unik" not in res["reply"].lower()
+    assert "diskon kode" not in res["reply"].lower()
+    assert "potongan" not in res["reply"].lower()
     assert len(http_calls) == 1
     assert http_calls[0].endswith("/qr_codes")
     assert "/v2/invoices" not in http_calls[0]
+    assert posted_payloads[0]["amount"] == 299000
     mock_legacy.assert_not_called()
     mock_img.assert_awaited_once()
-    inserts = [s for s, _ in executed if s.upper().startswith("INSERT INTO ORDERS")]
+    assert "Rp 299.000" in mock_img.call_args.kwargs["caption"]
+    assert "kode unik" not in mock_img.call_args.kwargs["caption"].lower()
+    inserts = [(s, p) for s, p in executed if s.upper().startswith("INSERT INTO ORDERS")]
     updates = [(s, p) for s, p in executed if s.upper().startswith("UPDATE ORDERS")]
     assert len(inserts) == 1
+    assert inserts[0][1][4] == 299000
+    ins_meta = json.loads(inserts[0][1][8])
+    assert ins_meta["base_amount"] == 299000
+    assert ins_meta["unique_code"] == 0
+    assert ins_meta["unique_code_system"] == "NONE"
     assert len(updates) == 1
     upd_meta = json.loads(updates[0][1][1])
     assert upd_meta["canonical_tenant_id"] == DUMMY_OB_UUID
     assert upd_meta["credential_profile_id"] == DUMMY_OB_PROFILE_ID
     assert upd_meta["payment_stage"] == "QRIS_ISSUED"
+    assert upd_meta["unique_code"] == 0
+    assert upd_meta["unique_code_system"] == "NONE"
 
 
 @pytest.mark.asyncio
@@ -4091,6 +4134,10 @@ async def test_pr64_07_08_zero_in_memory_payment_intents_dependency_and_non_prod
         )
 
     assert gk["status"] == "GATEKEEPER_EXECUTED"
+    assert gk["total_amount"] == 299000
+    assert gk["downward_code"] == 0
+    assert gk["unique_code"] == 0
     mock_adapter_cls.assert_not_called()
     mock_legacy.assert_awaited_once()
+    assert mock_legacy.call_args.kwargs["amount"] == 299000
     assert len(PAYMENT_INTENTS) == 0
