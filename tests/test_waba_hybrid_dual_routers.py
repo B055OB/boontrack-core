@@ -591,7 +591,18 @@ async def test_08_onlineboost_paid_fulfills_single_use_telegram_invite_idempoten
 
     fake_pg_conn = MagicMock()
     fake_pg_cur = MagicMock()
-    fake_pg_cur.fetchone.return_value = None
+    last_sql = {"s": ""}
+
+    def _exec_08(sql, params=None):
+        last_sql["s"] = " ".join(str(sql).split())
+
+    def _fetch_08():
+        if "INSERT INTO public.payment_outbox_events" in last_sql["s"]:
+            return ("ob-08", f"ONLINEBOOST_FULFILL:{order_id}", "DELIVERING")
+        return None
+
+    fake_pg_cur.execute.side_effect = _exec_08
+    fake_pg_cur.fetchone.side_effect = _fetch_08
     fake_pg_cur.rowcount = 1
     fake_pg_conn.cursor.return_value.__enter__.return_value = fake_pg_cur
 
@@ -1262,7 +1273,18 @@ async def test_p2_03_historical_249k_replay_preserves_label_and_capi_product_id(
     }
     fake_pg_conn = MagicMock()
     fake_pg_cur = MagicMock()
-    fake_pg_cur.fetchone.return_value = None
+    last_sql = {"s": ""}
+
+    def _exec_p2_03(sql, params=None):
+        last_sql["s"] = " ".join(str(sql).split())
+
+    def _fetch_p2_03():
+        if "INSERT INTO public.payment_outbox_events" in last_sql["s"]:
+            return ("ob-p2-03", f"ONLINEBOOST_FULFILL:{order_id}", "DELIVERING")
+        return None
+
+    fake_pg_cur.execute.side_effect = _exec_p2_03
+    fake_pg_cur.fetchone.side_effect = _fetch_p2_03
     fake_pg_cur.rowcount = 1
     fake_pg_conn.cursor.return_value.__enter__.return_value = fake_pg_cur
 
@@ -1331,39 +1353,114 @@ async def test_p1_durable_fulfillment_outbox_retry_and_idempotency():
             s = " ".join(str(sql).split())
             self.rowcount = 0
             if "INSERT INTO public.payment_outbox_events" in s:
-                row = {
-                    "id": "outbox-row-1",
-                    "idempotency_key": params[5],
-                    "order_id": params[4],
-                    "payload": params[2],
-                    "status": "PENDING",
-                    "delivery_status": "PENDING",
-                    "retry_count": params[7],
-                    "attempt_count": params[6],
-                    "last_error": params[8],
-                    "locked_by": None,
-                    "locked_at": None,
-                    "next_attempt_at": params[9],
-                    "next_retry_at": params[10],
-                }
-                existing = outbox_store.get(row["idempotency_key"])
-                if existing and existing["status"] in ("FULFILLED", "REQUIRES_RECONCILIATION"):
-                    self._rows = [dict(existing)]
+                is_external_started = "'DELIVERING', 'PENDING'" in s and len(params or ()) == 10
+                existing = outbox_store.get(params[5])
+                if is_external_started:
+                    if existing and existing["status"] in ("FULFILLED", "REQUIRES_RECONCILIATION"):
+                        self._rows = [dict(existing)]
+                    elif existing:
+                        existing_payload = existing.get("payload") or "{}"
+                        p_dict = json.loads(existing_payload) if isinstance(existing_payload, str) else dict(existing_payload)
+                        p_dict.update(json.loads(params[9]))
+                        existing["payload"] = json.dumps(p_dict)
+                        existing["status"] = "DELIVERING"
+                        existing["delivery_status"] = "PENDING"
+                        existing["next_attempt_at"] = params[6]
+                        self._rows = [dict(existing)]
+                    else:
+                        row = {
+                            "id": "outbox-row-1",
+                            "idempotency_key": params[5],
+                            "order_id": params[4],
+                            "payload": params[2],
+                            "status": "DELIVERING",
+                            "delivery_status": "PENDING",
+                            "retry_count": 0,
+                            "attempt_count": 1,
+                            "last_error": None,
+                            "locked_by": None,
+                            "locked_at": None,
+                            "next_attempt_at": params[6],
+                            "next_retry_at": params[7],
+                        }
+                        outbox_store[row["idempotency_key"]] = row
+                        self._rows = [dict(row)]
                 else:
-                    outbox_store[row["idempotency_key"]] = row
-                    self._rows = [dict(row)]
+                    row = {
+                        "id": "outbox-row-1",
+                        "idempotency_key": params[5],
+                        "order_id": params[4],
+                        "payload": params[2],
+                        "status": "PENDING",
+                        "delivery_status": "PENDING",
+                        "retry_count": params[7],
+                        "attempt_count": params[6],
+                        "last_error": params[8],
+                        "locked_by": None,
+                        "locked_at": None,
+                        "next_attempt_at": params[9],
+                        "next_retry_at": params[10],
+                    }
+                    if existing and existing["status"] in ("FULFILLED", "REQUIRES_RECONCILIATION"):
+                        self._rows = [dict(existing)]
+                    else:
+                        if existing:
+                            p_dict = json.loads(existing["payload"]) if isinstance(existing.get("payload"), str) else dict(existing.get("payload") or {})
+                            p_dict["external_phase"] = "PRE_SEND_SAFE_RETRY"
+                            row["payload"] = json.dumps(p_dict)
+                        outbox_store[row["idempotency_key"]] = row
+                        self._rows = [dict(row)]
                 self.rowcount = 1
+            elif "SET payload = COALESCE(payload, '{}'::jsonb) ||" in s:
+                patch_json, _ts, idemp_k, owner = params
+                r = outbox_store.get(idemp_k)
+                if r and r["status"] == "DELIVERING" and r.get("locked_by") == owner:
+                    p_dict = json.loads(r["payload"]) if isinstance(r.get("payload"), str) else dict(r.get("payload") or {})
+                    p_dict.update(json.loads(patch_json))
+                    r["payload"] = json.dumps(p_dict)
+                    self._rows = [dict(r)]
+                    self.rowcount = 1
+                else:
+                    self._rows = []
             elif "SELECT status FROM public.payment_outbox_events" in s:
                 row = outbox_store.get(params[0])
                 self._rows = [{"status": row["status"]}] if row else []
+            elif "WITH stale_ambiguous AS" in s:
+                now_ts = params[1]
+                phase = params[2]
+                quarantined = []
+                for r in outbox_store.values():
+                    p_dict = json.loads(r["payload"]) if isinstance(r.get("payload"), str) else dict(r.get("payload") or {})
+                    if (
+                        r["status"] == "DELIVERING"
+                        and r["delivery_status"] == "PENDING"
+                        and r.get("next_attempt_at") is not None
+                        and r["next_attempt_at"] <= now_ts
+                        and p_dict.get("external_phase", "") == phase
+                    ):
+                        r["status"] = "REQUIRES_RECONCILIATION"
+                        r["delivery_status"] = "FAILED"
+                        r["locked_by"] = None
+                        r["locked_at"] = None
+                        quarantined.append({"id": r["id"], "order_id": r["order_id"]})
+                self._rows = quarantined
+                self.rowcount = len(quarantined)
             elif "WITH claimable AS" in s:
                 now_ts = params[1]
-                owner = params[4]
-                lease_ts = params[6]
+                excluded_phase = params[3]
+                owner = params[5]
+                lease_ts = params[7]
                 claimed = []
                 for r in outbox_store.values():
+                    p_dict = json.loads(r["payload"]) if isinstance(r.get("payload"), str) else dict(r.get("payload") or {})
                     is_due = r["status"] in ("PENDING", "RETRYING", "FAILED") and r["delivery_status"] in ("PENDING", "FAILED")
-                    is_stale = r["status"] == "DELIVERING" and r["delivery_status"] == "PENDING" and r.get("next_attempt_at") is not None and r["next_attempt_at"] <= now_ts
+                    is_stale = (
+                        r["status"] == "DELIVERING"
+                        and r["delivery_status"] == "PENDING"
+                        and r.get("next_attempt_at") is not None
+                        and r["next_attempt_at"] <= now_ts
+                        and p_dict.get("external_phase", "") != excluded_phase
+                    )
                     if is_due or is_stale:
                         r["status"] = "DELIVERING"
                         r["delivery_status"] = "PENDING"
@@ -1393,13 +1490,17 @@ async def test_p1_durable_fulfillment_outbox_retry_and_idempotency():
                 for r in outbox_store.values():
                     if r["id"] == row_id and r["status"] == "DELIVERING" and r.get("locked_by") == owner:
                         r["status"] = "RETRYING"
-                        r["retry_count"] = params[0]
+                        r["retry_count"] = params[2]
                         r["delivery_status"] = "FAILED"
                         r["locked_by"] = None
                         r["locked_at"] = None
-                        r["last_error"] = params[2]
-                        r["next_attempt_at"] = params[3]
-                        r["next_retry_at"] = params[4]
+                        r["last_error"] = params[4]
+                        r["next_attempt_at"] = params[5]
+                        r["next_retry_at"] = params[6]
+                        if params[0] in ("PENDING_TELEGRAM_LINK", "OUTBOX_PERSISTENCE_FAILED", "OUTBOX_LOOKUP_FAILED"):
+                            p_dict = json.loads(r["payload"]) if isinstance(r.get("payload"), str) else dict(r.get("payload") or {})
+                            p_dict.update(json.loads(params[1]))
+                            r["payload"] = json.dumps(p_dict)
                         self.rowcount = 1
                 self._rows = []
             elif "UPDATE orders" in s or "INSERT INTO public.telegram_single_use_tokens" in s:
@@ -1431,6 +1532,9 @@ async def test_p1_durable_fulfillment_outbox_retry_and_idempotency():
     fake_sb.table.return_value.select.return_value.eq.return_value.limit.return_value.execute.return_value = MagicMock(
         data=[stored_order]
     )
+    reject_429_resp = MagicMock()
+    reject_429_resp.status_code = 429
+    reject_429_resp.text = "Too Many Requests"
     ok_resp = MagicMock()
     ok_resp.status_code = 200
     ok_resp.json.return_value = {
@@ -1457,9 +1561,9 @@ async def test_p1_durable_fulfillment_outbox_retry_and_idempotency():
     ), patch(
         "httpx.AsyncClient.post",
         new_callable=AsyncMock,
-        side_effect=[RuntimeError("telegram 502 outage"), ok_resp],
+        side_effect=[reject_429_resp, ok_resp],
     ) as mock_tg:
-        # 1. Initial call during Telegram outage MUST durably enqueue outbox row (not swallow!)
+        # 1. Explicit non-ambiguous HTTP 429 rejection MUST durably enqueue safe retry (not quarantine)
         r1 = await ctwa_fulfillment_service.fulfill_onlineboost_ctwa_order(
             order_id=order_id,
             amount=298555,
@@ -1469,7 +1573,8 @@ async def test_p1_durable_fulfillment_outbox_retry_and_idempotency():
         assert r1["outbox_idempotency_key"] == idemp_key
         assert idemp_key in outbox_store
         assert outbox_store[idemp_key]["status"] == "PENDING"
-        assert "Telegram Bot API failed to generate verified invite link" in (outbox_store[idemp_key]["last_error"] or "")
+        assert "Telegram Bot API rejected invite request HTTP 429" in (outbox_store[idemp_key]["last_error"] or "")
+        assert json.loads(outbox_store[idemp_key]["payload"])["external_phase"] == "PRE_SEND_SAFE_RETRY"
 
         # 2. Retry worker executes when Telegram recovers -> mints invite once & marks FULFILLED
         w1 = await ctwa_fulfillment_service.process_pending_onlineboost_fulfillments()
@@ -1720,14 +1825,49 @@ async def test_p1b_concurrent_claim_single_telegram_call_and_stale_lease_recover
                 if "SELECT status FROM public.payment_outbox_events" in s:
                     row = outbox_rows.get(params[0])
                     self._rows = [{"status": row["status"]}] if row else []
+                elif "SET payload = COALESCE(payload, '{}'::jsonb) ||" in s:
+                    patch_json, _ts, idemp_k, owner = params
+                    r = outbox_rows.get(idemp_k)
+                    if r and r["status"] == "DELIVERING" and r.get("locked_by") == owner:
+                        p_dict = json.loads(r["payload"]) if isinstance(r.get("payload"), str) else dict(r.get("payload") or {})
+                        p_dict.update(json.loads(patch_json))
+                        r["payload"] = json.dumps(p_dict)
+                        self._rows = [dict(r)]
+                        self.rowcount = 1
+                elif "WITH stale_ambiguous AS" in s:
+                    check_now = params[1]
+                    phase = params[2]
+                    quarantined = []
+                    for r in outbox_rows.values():
+                        p_dict = json.loads(r["payload"]) if isinstance(r.get("payload"), str) else dict(r.get("payload") or {})
+                        if (
+                            r["status"] == "DELIVERING"
+                            and r["delivery_status"] == "PENDING"
+                            and r["next_attempt_at"] <= check_now
+                            and p_dict.get("external_phase", "") == phase
+                        ):
+                            r["status"] = "REQUIRES_RECONCILIATION"
+                            r["delivery_status"] = "FAILED"
+                            r["locked_by"] = None
+                            r["locked_at"] = None
+                            quarantined.append({"id": r["id"], "order_id": r["order_id"]})
+                    self._rows = quarantined
+                    self.rowcount = len(quarantined)
                 elif "WITH claimable AS" in s:
                     check_now = params[1]
-                    owner = params[4]
-                    lease_until = params[6]
+                    excluded_phase = params[3]
+                    owner = params[5]
+                    lease_until = params[7]
                     claimed = []
                     for r in outbox_rows.values():
+                        p_dict = json.loads(r["payload"]) if isinstance(r.get("payload"), str) else dict(r.get("payload") or {})
                         is_due = r["status"] in ("PENDING", "RETRYING", "FAILED") and r["delivery_status"] in ("PENDING", "FAILED") and r["next_retry_at"] <= check_now
-                        is_stale = r["status"] == "DELIVERING" and r["delivery_status"] == "PENDING" and r["next_attempt_at"] <= check_now
+                        is_stale = (
+                            r["status"] == "DELIVERING"
+                            and r["delivery_status"] == "PENDING"
+                            and r["next_attempt_at"] <= check_now
+                            and p_dict.get("external_phase", "") != excluded_phase
+                        )
                         if is_due or is_stale:
                             r["status"] = "DELIVERING"
                             r["delivery_status"] = "PENDING"
@@ -1816,13 +1956,21 @@ async def test_p1b_concurrent_claim_single_telegram_call_and_stale_lease_recover
         assert mock_tg.call_count == 1
         assert outbox_rows[idemp_key]["status"] == "FULFILLED"
 
-        # Stale lease recovery: simulate a fresh crashed-worker row holding an expired DELIVERING lease
+        # Stale lease recovery: simulate a crashed-worker row holding an expired DELIVERING lease
+        # BEFORE external HTTP request started (safe to reclaim).
         ctwa_fulfillment_service._ISSUED_TELEGRAM_LINKS_CACHE.clear()
         stored_order["metadata"] = {"sku_id": ONLINEBOOST_BATCH1_SKU}
         outbox_rows[idemp_key].update(
             {
                 "status": "DELIVERING",
                 "delivery_status": "PENDING",
+                "payload": json.dumps(
+                    {
+                        "order_id": order_id,
+                        "verified_amount": 298400,
+                        "external_phase": "PRE_SEND_SAFE_RETRY",
+                    }
+                ),
                 "locked_by": "crashed_worker_X",
                 "locked_at": now - timedelta(minutes=10),
                 "next_attempt_at": now - timedelta(seconds=1),
@@ -1874,19 +2022,42 @@ async def test_p1c_invite_persistence_failure_quarantines_without_success_or_dup
             if "UPDATE orders" in s or "INSERT INTO public.telegram_single_use_tokens" in s:
                 raise RuntimeError("simulated DB failure persisting Telegram invite")
             elif "INSERT INTO public.payment_outbox_events" in s:
-                outbox_rows[params[5]] = {
-                    "id": "outbox-ambig-1",
-                    "idempotency_key": params[5],
-                    "order_id": params[4],
-                    "status": "REQUIRES_RECONCILIATION",
-                    "delivery_status": "FAILED",
-                    "last_error": params[6],
-                }
-                self._rows = [dict(outbox_rows[params[5]])]
+                if "'DELIVERING', 'PENDING'" in s and len(params or ()) == 10:
+                    existing = outbox_rows.get(params[5])
+                    if existing and existing["status"] in ("FULFILLED", "REQUIRES_RECONCILIATION"):
+                        self._rows = [dict(existing)]
+                    else:
+                        outbox_rows[params[5]] = {
+                            "id": "outbox-ambig-1",
+                            "idempotency_key": params[5],
+                            "order_id": params[4],
+                            "payload": params[2],
+                            "status": "DELIVERING",
+                            "delivery_status": "PENDING",
+                            "last_error": None,
+                        }
+                        self._rows = [dict(outbox_rows[params[5]])]
+                else:
+                    existing = outbox_rows.get(params[5])
+                    if existing and existing["status"] == "FULFILLED":
+                        self._rows = [dict(existing)]
+                    else:
+                        outbox_rows[params[5]] = {
+                            "id": "outbox-ambig-1",
+                            "idempotency_key": params[5],
+                            "order_id": params[4],
+                            "payload": params[2],
+                            "status": "REQUIRES_RECONCILIATION",
+                            "delivery_status": "FAILED",
+                            "last_error": params[6],
+                        }
+                        self._rows = [dict(outbox_rows[params[5]])]
                 self.rowcount = 1
             elif "SELECT status FROM public.payment_outbox_events" in s:
                 row = outbox_rows.get(params[0])
                 self._rows = [{"status": row["status"]}] if row else []
+            elif "WITH stale_ambiguous AS" in s:
+                self._rows = []
             elif "WITH claimable AS" in s:
                 # REQUIRES_RECONCILIATION must never be claimed for automatic retry
                 self._rows = [
@@ -1966,3 +2137,699 @@ async def test_p1c_invite_persistence_failure_quarantines_without_success_or_dup
         )
         assert replay_res["status"] == "AMBIGUOUS_EXTERNAL_OUTCOME"
         assert mock_tg.await_count == 1
+
+
+# =============================================================================
+# FINAL P1-C REMEDIATION & REAL POSTGRESQL CONCURRENCY ACCEPTANCE TESTS
+# =============================================================================
+
+@pytest.mark.asyncio
+async def test_p1c_telegram_timeout_quarantines_no_second_call():
+    """P1-C1: ReadTimeout & HTTP 502 after EXTERNAL_REQUEST_STARTED quarantine (0 retry); pre-send failure sends 0 HTTP."""
+    import httpx
+
+    for case_idx, (suffix, side_effect) in enumerate(
+        [
+            ("TIMEOUT", httpx.ReadTimeout("simulated Telegram read timeout")),
+            ("HTTP502", MagicMock(status_code=502, text="Bad Gateway")),
+        ]
+    ):
+        order_id = f"ORD-OB-AMBIG-{suffix}-{case_idx}"
+        idemp_key = ctwa_fulfillment_service.build_fulfillment_outbox_idempotency_key(order_id)
+        outbox_rows: dict[str, dict] = {}
+        call_order: list[str] = []
+        stored_order = {
+            "id": order_id,
+            "tenant_id": "e12acd29-6c18-487b-ade7-5422878c1c36",
+            "tenant_slug": "onlineboost",
+            "product_id": ONLINEBOOST_BATCH1_SLUG,
+            "gross_amount": 298222,
+            "customer_name": "Sari",
+            "customer_phone": "6281200009331",
+            "status": "PAID",
+            "payment_status": "PAID",
+            "metadata": {"sku_id": ONLINEBOOST_BATCH1_SKU},
+        }
+
+        class _PhaseCursor:
+            def __init__(self):
+                self._rows = []
+                self.rowcount = 0
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return False
+
+            def execute(self, sql, params=None):
+                s = " ".join(str(sql).split())
+                self.rowcount = 0
+                if "SELECT status FROM public.payment_outbox_events" in s:
+                    row = outbox_rows.get(params[0])
+                    self._rows = [{"status": row["status"]}] if row else []
+                elif "INSERT INTO public.payment_outbox_events" in s:
+                    if "'DELIVERING', 'PENDING'" in s and len(params or ()) == 10:
+                        call_order.append("PHASE_EXTERNAL_REQUEST_STARTED_COMMITTED")
+                        outbox_rows[params[5]] = {
+                            "id": f"outbox-{suffix}",
+                            "idempotency_key": params[5],
+                            "order_id": params[4],
+                            "payload": params[2],
+                            "status": "DELIVERING",
+                            "delivery_status": "PENDING",
+                            "last_error": None,
+                        }
+                        self._rows = [dict(outbox_rows[params[5]])]
+                    elif "'REQUIRES_RECONCILIATION'" in s:
+                        call_order.append("QUARANTINED")
+                        outbox_rows[params[5]] = {
+                            "id": f"outbox-{suffix}",
+                            "idempotency_key": params[5],
+                            "order_id": params[4],
+                            "payload": params[2],
+                            "status": "REQUIRES_RECONCILIATION",
+                            "delivery_status": "FAILED",
+                            "last_error": params[6],
+                        }
+                        self._rows = [dict(outbox_rows[params[5]])]
+                    else:
+                        raise AssertionError(f"Unexpected non-quarantine outbox status insert: {s}")
+                    self.rowcount = 1
+                elif "WITH stale_ambiguous AS" in s:
+                    self._rows = []
+                elif "WITH claimable AS" in s:
+                    self._rows = [
+                        dict(r)
+                        for r in outbox_rows.values()
+                        if r["status"] in ("PENDING", "RETRYING", "FAILED")
+                    ]
+                    self.rowcount = len(self._rows)
+
+            def fetchone(self):
+                return self._rows[0] if self._rows else None
+
+            def fetchall(self):
+                return list(self._rows)
+
+        class _PhaseConn:
+            def cursor(self, **kwargs):
+                return _PhaseCursor()
+
+            def commit(self):
+                pass
+
+            def rollback(self):
+                pass
+
+            def close(self):
+                pass
+
+        async def _tg_post(*args, **kwargs):
+            call_order.append("TELEGRAM_HTTP_POST")
+            if isinstance(side_effect, Exception):
+                raise side_effect
+            return side_effect
+
+        fake_sb = MagicMock()
+        fake_sb.table.return_value.select.return_value.eq.return_value.limit.return_value.execute.return_value = (
+            MagicMock(data=[stored_order])
+        )
+        with patch.dict(
+            os.environ,
+            {"TELEGRAM_ONLINEBOOST_BOT_TOKEN": "123456:dummy_ob_bot_token"},
+            clear=False,
+        ), patch(
+            "app.services.ctwa_fulfillment_service.get_supabase",
+            return_value=fake_sb,
+        ), patch(
+            "app.core.database.get_db_connection",
+            side_effect=lambda: _PhaseConn(),
+        ), patch(
+            "httpx.AsyncClient.post",
+            side_effect=_tg_post,
+        ) as mock_tg:
+            res = await ctwa_fulfillment_service.fulfill_onlineboost_ctwa_order(
+                order_id=order_id,
+                amount=298222,
+            )
+            assert res["status"] == "AMBIGUOUS_EXTERNAL_OUTCOME"
+            assert res["reconciliation_required"] is True
+            assert outbox_rows[idemp_key]["status"] == "REQUIRES_RECONCILIATION"
+            assert call_order[:2] == ["PHASE_EXTERNAL_REQUEST_STARTED_COMMITTED", "TELEGRAM_HTTP_POST"]
+            assert "QUARANTINED" in call_order
+            assert json.loads(outbox_rows[idemp_key]["payload"])["ambiguous_external_outcome"] is True
+            assert mock_tg.call_count == 1
+
+            # Retry worker & direct replay MUST produce ZERO second Telegram call
+            ctwa_fulfillment_service._ISSUED_TELEGRAM_LINKS_CACHE.clear()
+            w_res = await ctwa_fulfillment_service.process_pending_onlineboost_fulfillments()
+            assert w_res["claimed"] == 0
+            r_replay = await ctwa_fulfillment_service.fulfill_onlineboost_ctwa_order(
+                order_id=order_id,
+                amount=298222,
+            )
+            assert r_replay["status"] == "AMBIGUOUS_EXTERNAL_OUTCOME"
+            assert mock_tg.call_count == 1
+
+    # Also verify: failure persisting EXTERNAL_REQUEST_STARTED aborts fail-closed with 0 Telegram call
+    fail_order = {
+        "id": "ORD-OB-PRESEND-FAIL",
+        "tenant_id": "e12acd29-6c18-487b-ade7-5422878c1c36",
+        "tenant_slug": "onlineboost",
+        "product_id": ONLINEBOOST_BATCH1_SLUG,
+        "gross_amount": 298222,
+        "customer_name": "Sari",
+        "customer_phone": "6281200009331",
+        "status": "PAID",
+        "payment_status": "PAID",
+        "metadata": {"sku_id": ONLINEBOOST_BATCH1_SKU},
+    }
+    fake_sb_pre = MagicMock()
+    fake_sb_pre.table.return_value.select.return_value.eq.return_value.limit.return_value.execute.return_value = (
+        MagicMock(data=[fail_order])
+    )
+    with patch.dict(
+        os.environ,
+        {"TELEGRAM_ONLINEBOOST_BOT_TOKEN": "123456:dummy_ob_bot_token"},
+        clear=False,
+    ), patch(
+        "app.services.ctwa_fulfillment_service.get_supabase",
+        return_value=fake_sb_pre,
+    ), patch(
+        "app.services.ctwa_fulfillment_service._get_outbox_status_for_order",
+        return_value="",
+    ), patch(
+        "app.services.ctwa_fulfillment_service.mark_onlineboost_fulfillment_external_started",
+        side_effect=ctwa_fulfillment_service.OutboxPreSendError("db write failed before send"),
+    ), patch(
+        "httpx.AsyncClient.post",
+        new_callable=AsyncMock,
+    ) as mock_tg_zero:
+        res_pre = await ctwa_fulfillment_service.fulfill_onlineboost_ctwa_order(
+            order_id="ORD-OB-PRESEND-FAIL",
+            amount=298222,
+        )
+        assert res_pre["status"] == "OUTBOX_PERSISTENCE_FAILED"
+        assert res_pre["durable_recovery_persisted"] is False
+        mock_tg_zero.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_p1c_stale_lease_after_external_started_quarantines_no_retry():
+    """P1-C2: Expired DELIVERING lease with external_phase=EXTERNAL_REQUEST_STARTED is quarantined (0 Telegram call)."""
+    from datetime import datetime, timedelta, timezone
+
+    order_id = "ORD-OB-STALE-EXT-STARTED"
+    idemp_key = ctwa_fulfillment_service.build_fulfillment_outbox_idempotency_key(order_id)
+    now = datetime.now(timezone.utc)
+    outbox_rows = {
+        idemp_key: {
+            "id": "row-stale-ext-1",
+            "idempotency_key": idemp_key,
+            "order_id": order_id,
+            "payload": json.dumps(
+                {
+                    "order_id": order_id,
+                    "verified_amount": 298211,
+                    "external_phase": ctwa_fulfillment_service.EXTERNAL_PHASE_REQUEST_STARTED,
+                    "external_request_started_at": (now - timedelta(minutes=5)).isoformat(),
+                }
+            ),
+            "status": "DELIVERING",
+            "delivery_status": "PENDING",
+            "retry_count": 0,
+            "attempt_count": 1,
+            "locked_by": "crashed_worker_after_send",
+            "locked_at": now - timedelta(minutes=5),
+            "next_attempt_at": now - timedelta(seconds=10),
+            "next_retry_at": now - timedelta(seconds=10),
+            "last_error": None,
+        }
+    }
+
+    class _StaleExtCursor:
+        def __init__(self):
+            self._rows = []
+            self.rowcount = 0
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+        def execute(self, sql, params=None):
+            s = " ".join(str(sql).split())
+            self.rowcount = 0
+            if "WITH stale_ambiguous AS" in s:
+                check_now, phase = params[1], params[2]
+                quarantined = []
+                for r in outbox_rows.values():
+                    p_dict = json.loads(r["payload"])
+                    if (
+                        r["status"] == "DELIVERING"
+                        and r["delivery_status"] == "PENDING"
+                        and r["next_attempt_at"] <= check_now
+                        and p_dict.get("external_phase") == phase
+                    ):
+                        r["status"] = "REQUIRES_RECONCILIATION"
+                        r["delivery_status"] = "FAILED"
+                        r["locked_by"] = None
+                        r["locked_at"] = None
+                        r["last_error"] = "STALE_LEASE_AFTER_EXTERNAL_REQUEST_STARTED"
+                        quarantined.append({"id": r["id"], "order_id": r["order_id"]})
+                self._rows = quarantined
+                self.rowcount = len(quarantined)
+            elif "WITH claimable AS" in s:
+                check_now, excluded_phase = params[1], params[3]
+                claimed = []
+                for r in outbox_rows.values():
+                    p_dict = json.loads(r["payload"])
+                    is_due = r["status"] in ("PENDING", "RETRYING", "FAILED") and r["delivery_status"] in ("PENDING", "FAILED")
+                    is_stale = (
+                        r["status"] == "DELIVERING"
+                        and r["delivery_status"] == "PENDING"
+                        and r["next_attempt_at"] <= check_now
+                        and p_dict.get("external_phase") != excluded_phase
+                    )
+                    if is_due or is_stale:
+                        claimed.append(dict(r))
+                self._rows = claimed
+                self.rowcount = len(claimed)
+
+        def fetchall(self):
+            return list(self._rows)
+
+    class _StaleExtConn:
+        def cursor(self, **kwargs):
+            return _StaleExtCursor()
+
+        def commit(self):
+            pass
+
+        def rollback(self):
+            pass
+
+        def close(self):
+            pass
+
+    with patch(
+        "app.core.database.get_db_connection",
+        side_effect=lambda: _StaleExtConn(),
+    ), patch(
+        "httpx.AsyncClient.post",
+        new_callable=AsyncMock,
+    ) as mock_tg:
+        summary = await ctwa_fulfillment_service.process_pending_onlineboost_fulfillments(
+            now_utc=now,
+            worker_id="sweeper_worker",
+        )
+        assert summary["quarantined"] == 1
+        assert summary["claimed"] == 0
+        assert summary["processed"] == 0
+        assert outbox_rows[idemp_key]["status"] == "REQUIRES_RECONCILIATION"
+        assert outbox_rows[idemp_key]["delivery_status"] == "FAILED"
+        assert outbox_rows[idemp_key]["locked_by"] is None
+        mock_tg.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_p1c_quarantine_lookup_failure_fails_closed():
+    """P1-C3: DB failure reading outbox quarantine status raises OutboxLookupError -> halts fail-closed (0 Telegram)."""
+    from types import SimpleNamespace
+    from app.routes import xendit as xendit_route
+
+    order_id = "ORD-OB-LOOKUP-ERR-001"
+    stored_order = {
+        "id": order_id,
+        "tenant_id": "e12acd29-6c18-487b-ade7-5422878c1c36",
+        "tenant_slug": "onlineboost",
+        "product_id": ONLINEBOOST_BATCH1_SLUG,
+        "gross_amount": 298200,
+        "customer_name": "Tono",
+        "customer_phone": "6281200009332",
+        "status": "PAID",
+        "payment_status": "PAID",
+        "metadata": {"sku_id": ONLINEBOOST_BATCH1_SKU},
+    }
+    fake_sb = MagicMock()
+    fake_sb.table.return_value.select.return_value.eq.return_value.limit.return_value.execute.return_value = MagicMock(
+        data=[stored_order]
+    )
+
+    with patch(
+        "app.core.database.get_db_connection",
+        side_effect=RuntimeError("postgres connection refused during quarantine check"),
+    ):
+        with pytest.raises(ctwa_fulfillment_service.OutboxLookupError):
+            ctwa_fulfillment_service._get_outbox_status_for_order(order_id)
+
+    with patch.dict(
+        os.environ,
+        {"TELEGRAM_ONLINEBOOST_BOT_TOKEN": "123456:dummy_ob_bot_token"},
+        clear=False,
+    ), patch(
+        "app.services.ctwa_fulfillment_service.get_supabase",
+        return_value=fake_sb,
+    ), patch(
+        "app.core.database.get_db_connection",
+        side_effect=RuntimeError("postgres connection refused during quarantine check"),
+    ), patch(
+        "httpx.AsyncClient.post",
+        new_callable=AsyncMock,
+    ) as mock_tg:
+        res = await ctwa_fulfillment_service.fulfill_onlineboost_ctwa_order(
+            order_id=order_id,
+            amount=298200,
+        )
+        assert res["status"] == "OUTBOX_LOOKUP_FAILED"
+        assert res["error_code"] == "OUTBOX_LOOKUP_UNAVAILABLE"
+        mock_tg.assert_not_called()
+
+    # Active webhook path must map OUTBOX_LOOKUP_FAILED -> HTTP 503 (never 200 SUCCESS)
+    payload = {
+        "id": "evt_ob_lookup_fail",
+        "external_id": order_id,
+        "status": "PAID",
+        "currency": "IDR",
+        "amount": 298200,
+    }
+    persisted_order = {
+        "order_id": order_id,
+        "canonical_tenant_id": DUMMY_OB_UUID,
+        "tenant_slug": "onlineboost",
+        "gross_amount": 298200,
+        "sku_id": "OB-BATCH1-299K",
+        "tenant_metadata": {},
+        "order_metadata": {"sku_id": "OB-BATCH1-299K"},
+    }
+    fake_cred = SimpleNamespace(
+        canonical_tenant_id=DUMMY_OB_UUID,
+        credential_profile_id=DUMMY_OB_PROFILE_ID,
+        expected_provider_account_id=DUMMY_OB_ACCOUNT_ID,
+        matched_secret_version_id="v1",
+    )
+    fake_cap = SimpleNamespace(order_id=order_id, verified_amount=298200)
+    with patch.object(
+        xendit_route, "_lookup_persisted_order_sync", return_value=persisted_order
+    ), patch.object(
+        xendit_route.CredentialProfileMapper,
+        "resolve_and_verify_callback_secret",
+        return_value=fake_cred,
+    ), patch.object(
+        xendit_route.TrustedSettlementVerificationBoundary,
+        "verify_pg_webhook_and_issue_capability",
+        return_value=fake_cap,
+    ), patch.object(
+        xendit_route, "_get_provenance_signer_and_verifier", return_value=(MagicMock(), MagicMock())
+    ), patch.object(
+        xendit_route,
+        "commit_verified_settlement_transaction",
+        return_value={"status": "PERSISTED", "sku_id": "OB-BATCH1-299K", "verified_amount": 298200},
+    ), patch.object(
+        xendit_route.xendit_service, "mark_settled"
+    ), patch(
+        "app.services.onlineboost_hybrid_router.onlineboost_hybrid_router.fulfill_paid_order",
+        new_callable=AsyncMock,
+        return_value={
+            "status": "OUTBOX_LOOKUP_FAILED",
+            "error_code": "OUTBOX_LOOKUP_UNAVAILABLE",
+            "reconciliation_required": False,
+        },
+    ):
+        wh_res = await xendit_route.process_xendit_webhook_core(
+            payload, {"x-callback-token": "tok"}, raw_body=json.dumps(payload)
+        )
+        assert wh_res["http_status"] == 503
+        assert wh_res["response"]["error_code"] == "OUTBOX_LOOKUP_UNAVAILABLE"
+
+
+def test_p1b_real_postgres_dual_connection_skip_locked_claim():
+    """Real PostgreSQL 15 dual-connection FOR UPDATE SKIP LOCKED race & stale-phase quarantine test.
+
+    Must execute and PASS (never skip) in Cloud CI job `waba-hybrid-dual-routers-audit`.
+    """
+    import asyncio
+    import threading
+    from datetime import datetime, timedelta, timezone
+    import psycopg2
+    from app.core.security.test_isolation_guard import (
+        assert_disposable_postgres_target,
+        verify_connected_postgres_is_disposable,
+    )
+
+    dsn = os.getenv("DATABASE_URL", "").strip()
+    require_pg = os.getenv("TEST_REQUIRE_DISPOSABLE_SERVICES") == "1"
+    if not dsn:
+        if require_pg:
+            pytest.fail("DATABASE_URL must be configured when TEST_REQUIRE_DISPOSABLE_SERVICES=1")
+        pytest.skip("Offline local run without disposable PostgreSQL DATABASE_URL")
+
+    assert_disposable_postgres_target(dsn=dsn, allow_if_unconfigured=False)
+    try:
+        setup_conn = psycopg2.connect(dsn, connect_timeout=5)
+    except Exception as conn_err:
+        if require_pg:
+            pytest.fail(f"Disposable PostgreSQL is required in CI but unreachable: {conn_err}")
+        pytest.skip(f"Offline local run without reachable disposable PostgreSQL: {conn_err}")
+
+    verify_connected_postgres_is_disposable(setup_conn)
+
+    suffix = os.urandom(4).hex()
+    order_id = f"ORD-OB-REALPG-{suffix}"
+    stale_order_id = f"ORD-OB-REALPG-STALE-{suffix}"
+    idemp_key = ctwa_fulfillment_service.build_fulfillment_outbox_idempotency_key(order_id)
+    stale_idemp_key = ctwa_fulfillment_service.build_fulfillment_outbox_idempotency_key(stale_order_id)
+    now = datetime.now(timezone.utc)
+
+    try:
+        with setup_conn.cursor() as cur:
+            cur.execute(
+                """
+                CREATE TABLE IF NOT EXISTS public.telegram_single_use_tokens (
+                    token TEXT PRIMARY KEY,
+                    order_id TEXT,
+                    invite_link TEXT,
+                    claimed BOOLEAN DEFAULT FALSE,
+                    expires_at TIMESTAMPTZ,
+                    created_at TIMESTAMPTZ DEFAULT NOW(),
+                    tenant_id TEXT
+                );
+                """
+            )
+            cur.execute(
+                """
+                INSERT INTO public.orders (
+                    id, tenant_id, tenant_slug, product_id, product_title,
+                    gross_amount, customer_name, customer_phone,
+                    status, payment_status, metadata
+                )
+                VALUES (%s, %s, 'onlineboost', %s, 'OnlineBoost Founding Batch 1',
+                        298111, 'Bima', '6281200009333',
+                        'PAID', 'PAID', %s::jsonb);
+                """,
+                (
+                    order_id,
+                    ctwa_fulfillment_service.ONLINEBOOST_CANONICAL_TENANT_ID,
+                    ONLINEBOOST_BATCH1_SLUG,
+                    json.dumps({"sku_id": ONLINEBOOST_BATCH1_SKU}),
+                ),
+            )
+            cur.execute(
+                """
+                INSERT INTO public.payment_outbox_events (
+                    aggregate_id, event_type, payload, canonical_tenant_id,
+                    order_id, provider, idempotency_key,
+                    status, delivery_status, attempt_count, retry_count,
+                    next_attempt_at, next_retry_at, updated_at
+                )
+                VALUES (
+                    %s, %s, %s::jsonb, %s,
+                    %s, 'XENDIT', %s,
+                    'PENDING', 'PENDING', 0, 0,
+                    %s, %s, %s
+                );
+                """,
+                (
+                    order_id,
+                    ctwa_fulfillment_service.ONLINEBOOST_FULFILLMENT_EVENT_TYPE,
+                    json.dumps({"order_id": order_id, "verified_amount": 298111, "sku_id": ONLINEBOOST_BATCH1_SKU}),
+                    ctwa_fulfillment_service.ONLINEBOOST_CANONICAL_TENANT_ID,
+                    order_id,
+                    idemp_key,
+                    now - timedelta(seconds=10),
+                    now - timedelta(seconds=10),
+                    now,
+                ),
+            )
+        setup_conn.commit()
+
+        # Synchronize 2 separate real psycopg2 connections right before executing the CTE claim SQL.
+        barrier = threading.Barrier(2, timeout=10.0)
+        thread_seen_claim: set[int] = set()
+        seen_lock = threading.Lock()
+        results: dict[str, dict] = {}
+        errors: list[BaseException] = []
+
+        def _real_pg_conn():
+            c = psycopg2.connect(dsn, connect_timeout=5)
+            tid = threading.get_ident()
+            should_wait = False
+            with seen_lock:
+                if tid not in thread_seen_claim:
+                    thread_seen_claim.add(tid)
+                    should_wait = True
+            if should_wait:
+                barrier.wait()
+            return c
+
+        ok_resp = MagicMock()
+        ok_resp.status_code = 200
+        ok_resp.json.return_value = {
+            "ok": True,
+            "result": {"invite_link": f"https://t.me/+realpg_{suffix}", "member_limit": 1},
+        }
+
+        async def _slow_tg(*args, **kwargs):
+            await asyncio.sleep(0.05)
+            return ok_resp
+
+        with patch.dict(
+            os.environ,
+            {"TELEGRAM_ONLINEBOOST_BOT_TOKEN": "123456:dummy_ob_bot_token"},
+            clear=False,
+        ), patch(
+            "app.core.database.get_db_connection",
+            side_effect=_real_pg_conn,
+        ), patch(
+            "app.services.ctwa_fulfillment_service.get_supabase",
+            return_value=None,
+        ), patch(
+            "app.services.whatsapp.cloud_api.send_whatsapp_text",
+            new_callable=AsyncMock,
+        ), patch(
+            "app.modules.tracking.capi_dispatcher.capi_dispatcher.dispatch_purchase",
+            new_callable=AsyncMock,
+        ), patch(
+            "httpx.AsyncClient.post",
+            side_effect=_slow_tg,
+        ) as mock_tg:
+            def _run_worker(worker_name: str):
+                try:
+                    results[worker_name] = asyncio.run(
+                        ctwa_fulfillment_service.process_pending_onlineboost_fulfillments(
+                            now_utc=now,
+                            worker_id=worker_name,
+                            limit=5,
+                            lease_seconds=120,
+                        )
+                    )
+                except BaseException as exc:
+                    errors.append(exc)
+
+            t1 = threading.Thread(target=_run_worker, args=(f"realpg_w1_{suffix}",))
+            t2 = threading.Thread(target=_run_worker, args=(f"realpg_w2_{suffix}",))
+            t1.start()
+            t2.start()
+            t1.join(timeout=20)
+            t2.join(timeout=20)
+
+            assert not errors, f"Real PG worker thread raised error: {errors!r}"
+            assert len(results) == 2
+            w1_res, w2_res = list(results.values())
+            assert w1_res["claimed"] + w2_res["claimed"] == 1
+            assert w1_res["fulfilled"] + w2_res["fulfilled"] == 1
+            assert mock_tg.call_count == 1
+
+            with setup_conn.cursor() as cur:
+                cur.execute(
+                    "SELECT status, delivery_status, payload->>'external_phase', locked_by "
+                    "FROM public.payment_outbox_events WHERE idempotency_key = %s;",
+                    (idemp_key,),
+                )
+                row = cur.fetchone()
+                assert row == ("FULFILLED", "DELIVERED", "EXTERNAL_REQUEST_STARTED", None)
+
+                cur.execute(
+                    "SELECT invite_link FROM public.telegram_single_use_tokens WHERE order_id = %s;",
+                    (order_id,),
+                )
+                tok_row = cur.fetchone()
+                assert tok_row == (f"https://t.me/+realpg_{suffix}",)
+
+            # Part 2: Real PostgreSQL P1-C2 stale-lease quarantine after EXTERNAL_REQUEST_STARTED
+            with setup_conn.cursor() as cur:
+                cur.execute(
+                    """
+                    INSERT INTO public.payment_outbox_events (
+                        aggregate_id, event_type, payload, canonical_tenant_id,
+                        order_id, provider, idempotency_key,
+                        status, delivery_status, attempt_count, retry_count,
+                        locked_by, locked_at, next_attempt_at, next_retry_at, updated_at
+                    )
+                    VALUES (
+                        %s, %s, %s::jsonb, %s,
+                        %s, 'XENDIT', %s,
+                        'DELIVERING', 'PENDING', 1, 0,
+                        'crashed_realpg_worker', %s, %s, %s, %s
+                    );
+                    """,
+                    (
+                        stale_order_id,
+                        ctwa_fulfillment_service.ONLINEBOOST_FULFILLMENT_EVENT_TYPE,
+                        json.dumps(
+                            {
+                                "order_id": stale_order_id,
+                                "verified_amount": 298111,
+                                "external_phase": ctwa_fulfillment_service.EXTERNAL_PHASE_REQUEST_STARTED,
+                            }
+                        ),
+                        ctwa_fulfillment_service.ONLINEBOOST_CANONICAL_TENANT_ID,
+                        stale_order_id,
+                        stale_idemp_key,
+                        now - timedelta(minutes=10),
+                        now - timedelta(seconds=15),
+                        now - timedelta(minutes=10),
+                        now,
+                    ),
+                )
+            setup_conn.commit()
+
+            with patch(
+                "app.core.database.get_db_connection",
+                side_effect=lambda: psycopg2.connect(dsn, connect_timeout=5),
+            ):
+                stale_summary = asyncio.run(
+                    ctwa_fulfillment_service.process_pending_onlineboost_fulfillments(
+                        now_utc=now,
+                        worker_id=f"realpg_sweeper_{suffix}",
+                        limit=5,
+                    )
+                )
+            assert stale_summary["quarantined"] == 1
+            assert stale_summary["claimed"] == 0
+            assert mock_tg.call_count == 1
+
+            with setup_conn.cursor() as cur:
+                cur.execute(
+                    "SELECT status, delivery_status, locked_by "
+                    "FROM public.payment_outbox_events WHERE idempotency_key = %s;",
+                    (stale_idemp_key,),
+                )
+                assert cur.fetchone() == ("REQUIRES_RECONCILIATION", "FAILED", None)
+    finally:
+        try:
+            with setup_conn.cursor() as cur:
+                cur.execute(
+                    "DELETE FROM public.telegram_single_use_tokens WHERE order_id IN (%s, %s);",
+                    (order_id, stale_order_id),
+                )
+                cur.execute(
+                    "DELETE FROM public.payment_outbox_events WHERE idempotency_key IN (%s, %s);",
+                    (idemp_key, stale_idemp_key),
+                )
+                cur.execute("DELETE FROM public.orders WHERE id IN (%s, %s);", (order_id, stale_order_id))
+            setup_conn.commit()
+        finally:
+            setup_conn.close()

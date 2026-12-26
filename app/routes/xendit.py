@@ -897,7 +897,11 @@ async def process_xendit_webhook_core(
                     },
                 }
 
-        if (fulfillment_res or {}).get("status") in ("OUTBOX_PERSISTENCE_FAILED", "AMBIGUOUS_EXTERNAL_OUTCOME"):
+        if (fulfillment_res or {}).get("status") in (
+            "OUTBOX_PERSISTENCE_FAILED",
+            "OUTBOX_LOOKUP_FAILED",
+            "AMBIGUOUS_EXTERNAL_OUTCOME",
+        ):
             err_code = (fulfillment_res or {}).get("error_code") or (fulfillment_res or {}).get("status")
             return {
                 "http_status": 503,

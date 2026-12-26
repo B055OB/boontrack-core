@@ -68,8 +68,26 @@ ONLINEBOOST_FULFILLMENT_EVENT_TYPE = "ONLINEBOOST_TELEGRAM_FULFILLMENT"
 ONLINEBOOST_FULFILLMENT_MAX_RETRIES = 5
 ONLINEBOOST_FULFILLMENT_LEASE_SECONDS = 120
 ONLINEBOOST_CANONICAL_TENANT_ID = "e12acd29-6c18-487b-ade7-5422878c1c36"
+EXTERNAL_PHASE_REQUEST_STARTED = "EXTERNAL_REQUEST_STARTED"
+EXTERNAL_PHASE_PRE_SEND_SAFE = "PRE_SEND_SAFE_RETRY"
 _fulfillment_worker_task: Optional[asyncio.Task] = None
 _fulfillment_worker_stop: Optional[asyncio.Event] = None
+
+
+class TelegramPreSendError(RuntimeError):
+    """Guaranteed non-ambiguous failure before Telegram processed an invite creation."""
+
+
+class TelegramAmbiguousOutcomeError(RuntimeError):
+    """Ambiguous external Telegram outcome after send started (must quarantine)."""
+
+
+class OutboxPreSendError(RuntimeError):
+    """Failed durably recording EXTERNAL_REQUEST_STARTED before Telegram HTTP send."""
+
+
+class OutboxLookupError(RuntimeError):
+    """Failed reading durable outbox quarantine state from PostgreSQL (fail-closed)."""
 
 
 def _generate_worker_id() -> str:
@@ -143,10 +161,16 @@ def build_fulfillment_outbox_idempotency_key(order_id: str) -> str:
     return f"ONLINEBOOST_FULFILL:{str(order_id).strip()}"
 
 
-def _get_outbox_status_for_order(order_id: str) -> Optional[str]:
+def _get_outbox_status_for_order(order_id: str) -> str:
+    """Lookup durable outbox status for order_id strictly fail-closed.
+
+    Returns uppercase status string when a row exists, or '' ONLY when the DB
+    query succeeded with zero rows. Raises OutboxLookupError on any DB error so
+    outages are never confused with 'no quarantine row exists'.
+    """
     clean_order_id = str(order_id or "").strip()
     if not clean_order_id:
-        return None
+        raise OutboxLookupError("OUTBOX_LOOKUP_UNAVAILABLE:missing_order_id")
     try:
         from app.core.database import get_db_connection
 
@@ -164,16 +188,157 @@ def _get_outbox_status_for_order(order_id: str) -> Optional[str]:
                 )
                 row = cur.fetchone()
                 if not row:
-                    return None
+                    return ""
                 raw_status = row.get("status") if isinstance(row, dict) else row[0]
-                return str(raw_status or "").strip().upper() or None
+                return str(raw_status or "").strip().upper()
         finally:
             try:
                 conn.close()
             except Exception:
                 pass
-    except Exception:
-        return None
+    except Exception as lookup_err:
+        raise OutboxLookupError(f"OUTBOX_LOOKUP_UNAVAILABLE:{clean_order_id}:{lookup_err}") from lookup_err
+
+
+def mark_onlineboost_fulfillment_external_started(
+    order_id: str,
+    *,
+    amount: Any,
+    sku_id: str = "",
+    tenant_id: str = "onlineboost",
+    canonical_tenant_id: str = ONLINEBOOST_CANONICAL_TENANT_ID,
+    worker_id: Optional[str] = None,
+) -> Dict[str, Any]:
+    """Durably persist external_phase='EXTERNAL_REQUEST_STARTED' BEFORE sending HTTP to Telegram.
+
+    Commits in its own transaction before any external network call leaves the process.
+    Raises OutboxPreSendError if persistence fails so Telegram is never invoked unrecorded.
+    """
+    clean_order_id = str(order_id or "").strip()
+    if not clean_order_id:
+        raise OutboxPreSendError("OUTBOX_EXTERNAL_STARTED_FAILED:missing_order_id")
+
+    idemp_key = build_fulfillment_outbox_idempotency_key(clean_order_id)
+    now_utc = datetime.now(timezone.utc)
+    now_iso = now_utc.isoformat()
+    phase_patch = json.dumps(
+        {
+            "external_phase": EXTERNAL_PHASE_REQUEST_STARTED,
+            "external_request_started_at": now_iso,
+        }
+    )
+    base_payload = json.dumps(
+        {
+            "order_id": clean_order_id,
+            "verified_amount": amount,
+            "sku_id": str(sku_id or "").strip().upper(),
+            "tenant_slug": str(tenant_id or "onlineboost").strip().lower(),
+            "external_phase": EXTERNAL_PHASE_REQUEST_STARTED,
+            "external_request_started_at": now_iso,
+        }
+    )
+
+    from app.core.database import get_db_connection
+
+    try:
+        conn = get_db_connection()
+    except Exception as conn_err:
+        raise OutboxPreSendError(f"OUTBOX_EXTERNAL_STARTED_FAILED:{clean_order_id}:{conn_err}") from conn_err
+
+    try:
+        with conn.cursor() as cur:
+            if worker_id:
+                cur.execute(
+                    """
+                    UPDATE public.payment_outbox_events
+                    SET payload = COALESCE(payload, '{}'::jsonb) || %s::jsonb,
+                        updated_at = %s
+                    WHERE idempotency_key = %s
+                      AND status = 'DELIVERING'
+                      AND locked_by = %s
+                    RETURNING id, idempotency_key, status;
+                    """,
+                    (phase_patch, now_utc, idemp_key, worker_id),
+                )
+            else:
+                cur.execute(
+                    """
+                    INSERT INTO public.payment_outbox_events (
+                        aggregate_id, event_type, payload, canonical_tenant_id,
+                        order_id, provider, idempotency_key,
+                        status, delivery_status, attempt_count, retry_count,
+                        last_error, next_attempt_at, next_retry_at, updated_at
+                    )
+                    VALUES (
+                        %s, %s, %s::jsonb, %s,
+                        %s, 'XENDIT', %s,
+                        'DELIVERING', 'PENDING', 1, 0,
+                        NULL, %s, %s, %s
+                    )
+                    ON CONFLICT (idempotency_key) DO UPDATE SET
+                        payload = CASE
+                            WHEN public.payment_outbox_events.status IN ('FULFILLED', 'REQUIRES_RECONCILIATION') THEN public.payment_outbox_events.payload
+                            ELSE COALESCE(public.payment_outbox_events.payload, '{}'::jsonb) || %s::jsonb
+                        END,
+                        status = CASE
+                            WHEN public.payment_outbox_events.status IN ('FULFILLED', 'REQUIRES_RECONCILIATION') THEN public.payment_outbox_events.status
+                            ELSE 'DELIVERING'
+                        END,
+                        delivery_status = CASE
+                            WHEN public.payment_outbox_events.status IN ('FULFILLED', 'REQUIRES_RECONCILIATION') THEN public.payment_outbox_events.delivery_status
+                            ELSE 'PENDING'
+                        END,
+                        next_attempt_at = CASE
+                            WHEN public.payment_outbox_events.status IN ('FULFILLED', 'REQUIRES_RECONCILIATION') THEN public.payment_outbox_events.next_attempt_at
+                            ELSE EXCLUDED.next_attempt_at
+                        END,
+                        updated_at = EXCLUDED.updated_at
+                    RETURNING id, idempotency_key, status;
+                    """,
+                    (
+                        clean_order_id,
+                        ONLINEBOOST_FULFILLMENT_EVENT_TYPE,
+                        base_payload,
+                        canonical_tenant_id,
+                        clean_order_id,
+                        idemp_key,
+                        now_utc + timedelta(seconds=ONLINEBOOST_FULFILLMENT_LEASE_SECONDS),
+                        now_utc,
+                        now_utc,
+                        phase_patch,
+                    ),
+                )
+            row = cur.fetchone()
+            if not row:
+                raise OutboxPreSendError("empty RETURNING row recording EXTERNAL_REQUEST_STARTED")
+            row_status = str((row.get("status") if isinstance(row, dict) else row[2]) or "").upper()
+            if row_status == "REQUIRES_RECONCILIATION":
+                conn.rollback()
+                raise OutboxPreSendError(f"OUTBOX_ALREADY_QUARANTINED:{clean_order_id}")
+            conn.commit()
+            return {
+                "id": str(row.get("id") if isinstance(row, dict) else row[0]),
+                "idempotency_key": (row.get("idempotency_key") if isinstance(row, dict) else row[1]) or idemp_key,
+                "status": row_status,
+                "external_phase": EXTERNAL_PHASE_REQUEST_STARTED,
+            }
+    except OutboxPreSendError:
+        try:
+            conn.rollback()
+        except Exception:
+            pass
+        raise
+    except Exception as err:
+        try:
+            conn.rollback()
+        except Exception:
+            pass
+        raise OutboxPreSendError(f"OUTBOX_EXTERNAL_STARTED_FAILED:{clean_order_id}:{err}") from err
+    finally:
+        try:
+            conn.close()
+        except Exception:
+            pass
 
 
 def quarantine_onlineboost_fulfillment_outbox(
@@ -352,6 +517,11 @@ def enqueue_onlineboost_fulfillment_outbox(
                     %s, %s, %s, %s
                 )
                 ON CONFLICT (idempotency_key) DO UPDATE SET
+                    payload = CASE
+                        WHEN public.payment_outbox_events.status IN ('FULFILLED', 'REQUIRES_RECONCILIATION') THEN public.payment_outbox_events.payload
+                        WHEN public.payment_outbox_events.status = 'DELIVERING' AND public.payment_outbox_events.next_attempt_at > NOW() THEN public.payment_outbox_events.payload
+                        ELSE COALESCE(public.payment_outbox_events.payload, '{}'::jsonb) || jsonb_build_object('external_phase', 'PRE_SEND_SAFE_RETRY')
+                    END,
                     status = CASE
                         WHEN public.payment_outbox_events.status IN ('FULFILLED', 'REQUIRES_RECONCILIATION') THEN public.payment_outbox_events.status
                         WHEN public.payment_outbox_events.status = 'DELIVERING' AND public.payment_outbox_events.next_attempt_at > NOW() THEN 'DELIVERING'
@@ -529,6 +699,46 @@ async def process_pending_onlineboost_fulfillments(
     claimed_rows: List[Dict[str, Any]] = []
     try:
         with conn.cursor(cursor_factory=RealDictCursor) as cur:
+            # P1-C2: Quarantine expired DELIVERING leases where EXTERNAL_REQUEST_STARTED was
+            # already committed BEFORE reclaiming any safe rows for automatic retry.
+            cur.execute(
+                """
+                WITH stale_ambiguous AS (
+                    SELECT id
+                    FROM public.payment_outbox_events
+                    WHERE event_type = %s
+                      AND status = 'DELIVERING'
+                      AND delivery_status = 'PENDING'
+                      AND next_attempt_at <= %s
+                      AND COALESCE(payload->>'external_phase', '') = %s
+                    ORDER BY next_attempt_at ASC
+                    LIMIT %s
+                    FOR UPDATE SKIP LOCKED
+                )
+                UPDATE public.payment_outbox_events p
+                SET status = 'REQUIRES_RECONCILIATION',
+                    delivery_status = 'FAILED',
+                    locked_by = NULL,
+                    locked_at = NULL,
+                    last_error = COALESCE(NULLIF(p.last_error, ''), 'STALE_LEASE_AFTER_EXTERNAL_REQUEST_STARTED'),
+                    updated_at = %s
+                FROM stale_ambiguous s
+                WHERE p.id = s.id
+                RETURNING p.id, p.order_id;
+                """,
+                (
+                    ONLINEBOOST_FULFILLMENT_EVENT_TYPE,
+                    effective_now,
+                    EXTERNAL_PHASE_REQUEST_STARTED,
+                    max(1, int(limit)),
+                    effective_now,
+                ),
+            )
+            quarantined_stale = cur.fetchall() or []
+            summary["quarantined"] += len(quarantined_stale)
+
+            # Safe claim: only PENDING/RETRYING/FAILED due rows OR expired DELIVERING leases
+            # whose external_phase is NOT EXTERNAL_REQUEST_STARTED.
             cur.execute(
                 """
                 WITH claimable AS (
@@ -541,7 +751,8 @@ async def process_pending_onlineboost_fulfillments(
                            AND next_retry_at <= %s)
                           OR (status = 'DELIVERING'
                               AND delivery_status = 'PENDING'
-                              AND next_attempt_at <= %s)
+                              AND next_attempt_at <= %s
+                              AND COALESCE(payload->>'external_phase', '') <> %s)
                       )
                     ORDER BY next_retry_at ASC
                     LIMIT %s
@@ -564,6 +775,7 @@ async def process_pending_onlineboost_fulfillments(
                     ONLINEBOOST_FULFILLMENT_EVENT_TYPE,
                     effective_now,
                     effective_now,
+                    EXTERNAL_PHASE_REQUEST_STARTED,
                     max(1, int(limit)),
                     owner,
                     effective_now,
@@ -683,6 +895,11 @@ async def process_pending_onlineboost_fulfillments(
                             UPDATE public.payment_outbox_events
                             SET status = 'RETRYING',
                                 delivery_status = 'FAILED',
+                                payload = CASE
+                                    WHEN %s IN ('PENDING_TELEGRAM_LINK', 'OUTBOX_PERSISTENCE_FAILED', 'OUTBOX_LOOKUP_FAILED')
+                                        THEN COALESCE(payload, '{}'::jsonb) || %s::jsonb
+                                    ELSE payload
+                                END,
                                 retry_count = %s,
                                 attempt_count = %s,
                                 locked_by = NULL,
@@ -695,7 +912,18 @@ async def process_pending_onlineboost_fulfillments(
                               AND status = 'DELIVERING'
                               AND locked_by = %s;
                             """,
-                            (next_retry, cur_attempt + 1, err_text, next_at, next_at, effective_now, row_id, owner),
+                            (
+                                res_status,
+                                json.dumps({"external_phase": EXTERNAL_PHASE_PRE_SEND_SAFE}),
+                                next_retry,
+                                cur_attempt + 1,
+                                err_text,
+                                next_at,
+                                next_at,
+                                effective_now,
+                                row_id,
+                                owner,
+                            ),
                         )
                         if cur_upd.rowcount == 1:
                             summary["retried"] += 1
@@ -771,6 +999,7 @@ async def create_telegram_single_use_invite_link(
     buyer_name: str = "Peserta",
     chat_id: Optional[str] = None,
     bot_token: Optional[str] = None,
+    before_http_send: Optional[Any] = None,
 ) -> str:
     """
     Panggil Telegram Bot API createChatInviteLink via @onlineboostbot:
@@ -778,6 +1007,13 @@ async def create_telegram_single_use_invite_link(
     member_limit: 1 (link otomatis hangus setelah 1 kali join)
     expire_date: int(time.time()) + 86400 (aktif 24 jam)
     name: f"Invite-{order_id}"
+
+    P1-C1 error taxonomy:
+    - Raises TelegramPreSendError for guaranteed non-ambiguous pre-send failures
+      (missing bot token/chat_id or explicit non-5xx HTTP 4xx rejection).
+    - Raises OutboxPreSendError if `before_http_send()` fails (0 HTTP bytes sent).
+    - Raises TelegramAmbiguousOutcomeError for timeout, disconnect, RemoteProtocolError,
+      HTTP 5xx, malformed HTTP 200 payload, or unexpected post-start exceptions.
     """
     if order_id and order_id in _ISSUED_TELEGRAM_LINKS_CACHE:
         return _ISSUED_TELEGRAM_LINKS_CACHE[order_id]
@@ -803,44 +1039,67 @@ async def create_telegram_single_use_invite_link(
     resolved_bot_token = resolved_bot_token.strip() if resolved_bot_token else ""
     if not resolved_bot_token:
         logger.error("[CTWA FULFILLMENT] OnlineBoost bot token is missing or not configured (fail-closed)")
-        raise RuntimeError("OnlineBoost bot token is missing or not configured. Fallback to other bot tokens is strictly prohibited.")
+        raise TelegramPreSendError(
+            "OnlineBoost bot token is missing or not configured. Fallback to other bot tokens is strictly prohibited."
+        )
+    if not target_chat_id:
+        raise TelegramPreSendError(f"Telegram target chat_id missing for Order {order_id}.")
 
     expire_date = int(time.time()) + 86400
     invite_name = f"Invite-{order_id}"
 
-    if resolved_bot_token and target_chat_id:
-        url = f"https://api.telegram.org/bot{resolved_bot_token}/createChatInviteLink"
-        payload = {
-            "chat_id": target_chat_id,
-            "name": invite_name,
-            "member_limit": 1,
-            "expire_date": expire_date,
-            "creates_join_request": False,
-        }
-        try:
-            async with httpx.AsyncClient(timeout=10.0) as client:
-                resp = await client.post(url, json=payload)
-                if resp.status_code == 200:
-                    data = resp.json()
-                    invite_link = data.get("result", {}).get("invite_link")
-                    if invite_link:
-                        if order_id:
-                            _ISSUED_TELEGRAM_LINKS_CACHE[order_id] = invite_link
-                        logger.info(
-                            f"[CTWA FULFILLMENT] Generated single-use Telegram link for Order {order_id} via @onlineboostbot: {invite_link}"
-                        )
-                        return invite_link
-                    logger.warning(f"[CTWA FULFILLMENT] Telegram response missing invite_link: {data}")
-                else:
-                    logger.warning(
-                        f"[CTWA FULFILLMENT] Telegram API call failed HTTP {resp.status_code}: {resp.text}"
-                    )
-        except Exception as e:
-            logger.warning(f"[CTWA FULFILLMENT] Telegram API error: {e}")
+    # Commit durable EXTERNAL_REQUEST_STARTED phase strictly BEFORE sending HTTP bytes.
+    if before_http_send is not None:
+        before_http_send()
 
-    # Fail closed: Never fabricate a fake Telegram link per CTO P0 directive
-    logger.error(f"[CTWA FULFILLMENT] Telegram Bot API failed to return invite link for Order {order_id} (fail-closed)")
-    raise RuntimeError(f"Telegram Bot API failed to generate verified invite link for Order {order_id}")
+    url = f"https://api.telegram.org/bot{resolved_bot_token}/createChatInviteLink"
+    payload = {
+        "chat_id": target_chat_id,
+        "name": invite_name,
+        "member_limit": 1,
+        "expire_date": expire_date,
+        "creates_join_request": False,
+    }
+    try:
+        async with httpx.AsyncClient(timeout=10.0) as client:
+            resp = await client.post(url, json=payload)
+    except Exception as http_err:
+        logger.warning("[CTWA FULFILLMENT] Ambiguous Telegram transport error for %s: %s", order_id, http_err)
+        raise TelegramAmbiguousOutcomeError(
+            f"AMBIGUOUS_TELEGRAM_TRANSPORT_ERROR for Order {order_id}: {type(http_err).__name__}: {http_err}"
+        ) from http_err
+
+    if resp.status_code == 200:
+        try:
+            data = resp.json()
+            invite_link = data.get("result", {}).get("invite_link")
+        except Exception as json_err:
+            raise TelegramAmbiguousOutcomeError(
+                f"AMBIGUOUS_TELEGRAM_RESPONSE_PARSE for Order {order_id}: {json_err}"
+            ) from json_err
+        if invite_link:
+            if order_id:
+                _ISSUED_TELEGRAM_LINKS_CACHE[order_id] = invite_link
+            logger.info(
+                f"[CTWA FULFILLMENT] Generated single-use Telegram link for Order {order_id} via @onlineboostbot: {invite_link}"
+            )
+            return invite_link
+        logger.warning("[CTWA FULFILLMENT] Telegram HTTP 200 missing invite_link for %s: %s", order_id, data)
+        raise TelegramAmbiguousOutcomeError(
+            f"AMBIGUOUS_TELEGRAM_MISSING_INVITE_LINK for Order {order_id}"
+        )
+
+    if resp.status_code >= 500:
+        logger.warning("[CTWA FULFILLMENT] Telegram HTTP %s (ambiguous) for %s", resp.status_code, order_id)
+        raise TelegramAmbiguousOutcomeError(
+            f"AMBIGUOUS_TELEGRAM_HTTP_{resp.status_code} for Order {order_id}"
+        )
+
+    # Explicit non-5xx HTTP 4xx rejection (Telegram explicitly refused request).
+    logger.warning("[CTWA FULFILLMENT] Telegram API rejected HTTP %s for %s: %s", resp.status_code, order_id, resp.text)
+    raise TelegramPreSendError(
+        f"Telegram Bot API rejected invite request HTTP {resp.status_code} for Order {order_id}"
+    )
 
 
 def get_stored_telegram_link_from_order(order_data: Dict[str, Any]) -> Optional[str]:
@@ -1157,9 +1416,24 @@ async def fulfill_onlineboost_ctwa_order(
             "is_internal_test": True,
         }
 
-    # P1-C Guard: Check durable REQUIRES_RECONCILIATION quarantine BEFORE reusing any link
-    # or invoking Telegram, so ambiguous external outcomes never report SUCCESS or re-issue.
-    if _get_outbox_status_for_order(order_id) == "REQUIRES_RECONCILIATION":
+    # P1-C3 Guard: Fail-closed outbox quarantine lookup — DB error MUST halt fulfillment.
+    try:
+        outbox_status = _get_outbox_status_for_order(order_id)
+    except OutboxLookupError as lookup_err:
+        logger.critical(
+            "[CTWA FULFILLMENT CRITICAL] Outbox quarantine lookup failed for order '%s': %s. Aborting fail-closed.",
+            order_id,
+            lookup_err,
+        )
+        return {
+            "status": "OUTBOX_LOOKUP_FAILED",
+            "error_code": "OUTBOX_LOOKUP_UNAVAILABLE",
+            "reconciliation_required": False,
+            "order_id": order_id,
+            "error": str(lookup_err),
+        }
+
+    if outbox_status == "REQUIRES_RECONCILIATION":
         logger.error(
             "[CTWA FULFILLMENT] Order '%s' is quarantined as REQUIRES_RECONCILIATION; refusing second Telegram invite call or false SUCCESS.",
             order_id,
@@ -1205,6 +1479,21 @@ async def fulfill_onlineboost_ctwa_order(
                 "idempotency_hit": True,
             }
     else:
+        current_meta_pre = _parse_metadata_dict(order_record.get("metadata"))
+        meta_sku_pre = str(
+            current_meta_pre.get("sku_id") or current_meta_pre.get("sku") or CANONICAL_ONLINEBOOST_SKU
+        ).strip().upper()
+
+        def _persist_external_started() -> None:
+            mark_onlineboost_fulfillment_external_started(
+                order_id=order_id,
+                amount=resolved_amount,
+                sku_id=meta_sku_pre,
+                tenant_id=tenant_id,
+                canonical_tenant_id=str(order_record.get("tenant_id") or ONLINEBOOST_CANONICAL_TENANT_ID),
+                worker_id=claim_worker_id,
+            )
+
         # Panggil Telegram Bot API createChatInviteLink via @onlineboostbot
         try:
             single_use_link = await create_telegram_single_use_invite_link(
@@ -1212,33 +1501,44 @@ async def fulfill_onlineboost_ctwa_order(
                 buyer_name=resolved_name,
                 chat_id=chat_id,
                 bot_token=bot_token,
+                before_http_send=_persist_external_started,
             )
-        except Exception as tg_err:
-            logger.error(f"[CTWA FULFILLMENT] Failed generating Telegram invite for {order_id}: {tg_err}")
+        except OutboxPreSendError as pre_outbox_err:
+            logger.critical(
+                "[CTWA FULFILLMENT CRITICAL] Could not persist EXTERNAL_REQUEST_STARTED for %s: %s (0 Telegram call).",
+                order_id,
+                pre_outbox_err,
+            )
+            return {
+                "status": "OUTBOX_PERSISTENCE_FAILED",
+                "error_code": "OUTBOX_PERSISTENCE_FAILED",
+                "durable_recovery_persisted": False,
+                "order_id": order_id,
+                "error": str(pre_outbox_err),
+            }
+        except TelegramPreSendError as pre_tg_err:
+            logger.error("[CTWA FULFILLMENT] Safe pre-send Telegram failure for %s: %s", order_id, pre_tg_err)
             current_meta = _parse_metadata_dict(order_record.get("metadata"))
             current_meta["fulfillment_status"] = "TELEGRAM_INVITE_PENDING_RETRY"
-            current_meta["fulfillment_error"] = str(tg_err)
-            meta_sku = str(current_meta.get("sku_id") or current_meta.get("sku") or CANONICAL_ONLINEBOOST_SKU).strip().upper()
+            current_meta["fulfillment_error"] = str(pre_tg_err)
 
             if claim_worker_id:
-                # Worker owns active DELIVERING lease; return PENDING_TELEGRAM_LINK so worker finalizes with CAS.
                 return {
                     "status": "PENDING_TELEGRAM_LINK",
                     "order_id": order_id,
                     "durable_recovery_persisted": True,
                     "outbox_idempotency_key": build_fulfillment_outbox_idempotency_key(order_id),
-                    "error": str(tg_err),
+                    "error": str(pre_tg_err),
                 }
 
-            # P1: Durable outbox persistence is MANDATORY — never swallow failure!
             try:
                 outbox_record = enqueue_onlineboost_fulfillment_outbox(
                     order_id=order_id,
                     amount=resolved_amount,
-                    sku_id=meta_sku,
+                    sku_id=meta_sku_pre,
                     tenant_id=tenant_id,
                     canonical_tenant_id=str(order_record.get("tenant_id") or ONLINEBOOST_CANONICAL_TENANT_ID),
-                    last_error=str(tg_err),
+                    last_error=str(pre_tg_err),
                     retry_count=0,
                     delay_seconds=60,
                 )
@@ -1253,7 +1553,7 @@ async def fulfill_onlineboost_ctwa_order(
                     "error_code": "OUTBOX_PERSISTENCE_FAILED",
                     "durable_recovery_persisted": False,
                     "order_id": order_id,
-                    "error": f"Telegram invite failed ({tg_err}) and durable outbox persistence failed ({outbox_err}).",
+                    "error": f"Telegram pre-send failure ({pre_tg_err}) and durable outbox persistence failed ({outbox_err}).",
                 }
 
             if sb and order_id:
@@ -1282,7 +1582,36 @@ async def fulfill_onlineboost_ctwa_order(
                 "durable_recovery_persisted": True,
                 "outbox_idempotency_key": outbox_record.get("idempotency_key"),
                 "outbox_status": outbox_record.get("status"),
-                "error": str(tg_err),
+                "error": str(pre_tg_err),
+            }
+        except Exception as ambig_err:
+            # P1-C1: TelegramAmbiguousOutcomeError or any unexpected exception during/after
+            # EXTERNAL_REQUEST_STARTED MUST quarantine as REQUIRES_RECONCILIATION (never retry!).
+            err_msg = str(ambig_err)
+            logger.critical(
+                "[CTWA FULFILLMENT CRITICAL] Ambiguous Telegram outcome for %s; quarantining as REQUIRES_RECONCILIATION: %s",
+                order_id,
+                err_msg,
+            )
+            _ISSUED_TELEGRAM_LINKS_CACHE.pop(f"{order_id}_DELIVERED", None)
+            if not claim_worker_id:
+                try:
+                    quarantine_onlineboost_fulfillment_outbox(
+                        order_id=order_id,
+                        amount=resolved_amount,
+                        sku_id=meta_sku_pre,
+                        tenant_id=tenant_id,
+                        canonical_tenant_id=str(order_record.get("tenant_id") or ONLINEBOOST_CANONICAL_TENANT_ID),
+                        last_error=err_msg,
+                    )
+                except Exception as q_err:
+                    logger.critical("[CTWA FULFILLMENT CRITICAL] Failed quarantining outbox for %s: %s", order_id, q_err)
+            return {
+                "status": "AMBIGUOUS_EXTERNAL_OUTCOME",
+                "error_code": "TELEGRAM_AMBIGUOUS_OUTCOME",
+                "reconciliation_required": True,
+                "order_id": order_id,
+                "error": err_msg,
             }
 
         # P1-C: FAIL-CLOSED durable persistence of Telegram invite link into BOTH
