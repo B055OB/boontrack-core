@@ -485,15 +485,25 @@ async def test_07_onlineboost_nfm_reply_creates_299k_order_and_qris():
     fake_cursor = MagicMock()
     fake_conn.cursor.return_value.__enter__.return_value = fake_cursor
 
-    with patch.dict(os.environ, _make_valid_allowlist_env(), clear=False), patch(
-        "app.services.xendit_service.xendit_service.create_dynamic_qris",
-        new_callable=AsyncMock,
+    prod_env = _make_valid_allowlist_env()
+    prod_env["APP_ENV"] = "production"
+    prod_env["XENDIT_SECRET_KEY"] = "xnd_production_dummy_test_only_not_real"
+    mock_adapter = MagicMock()
+    mock_adapter.create_dynamic_qris = AsyncMock(
         return_value={
             "qr_id": "qr_ob_299k_001",
             "qr_string": fake_qr,
             "invoice_url": "https://checkout.xendit.co/web/ob_299k_001",
-        },
-    ) as mock_xendit, patch(
+        }
+    )
+
+    with patch.dict(os.environ, prod_env, clear=False), patch(
+        "app.services.payment.gateway_xendit.XenditAdapter",
+        return_value=mock_adapter,
+    ) as mock_adapter_cls, patch(
+        "app.services.xendit_service.xendit_service.create_dynamic_qris",
+        new_callable=AsyncMock,
+    ) as mock_legacy_xendit, patch(
         "app.services.onlineboost_hybrid_router.generate_qris_png_bytes",
         return_value=b"\x89PNGFAKE",
     ), patch(
@@ -523,21 +533,45 @@ async def test_07_onlineboost_nfm_reply_creates_299k_order_and_qris():
         assert res["action"] == "GATEKEEPER_QRIS_ISSUED"
         assert res["sku_id"] == "OB-BATCH1-299K"
         assert res["base_amount"] == 299000
-        assert 298001 <= res["total_amount"] <= 298900
+        assert res["total_amount"] == 299000
+        assert res["downward_code"] == 0
+        assert res["unique_code"] == 0
+        assert "Rp 299.000" in res["reply"]
+        assert "kode unik" not in res["reply"].lower()
+        assert "diskon kode" not in res["reply"].lower()
+        assert "potongan" not in res["reply"].lower()
         assert "checkout.xendit.co/web/ob_299k_001" in res["reply"]
-        mock_xendit.assert_awaited_once()
-        x_kw = mock_xendit.call_args.kwargs
+        mock_adapter_cls.assert_called_once()
+        mock_legacy_xendit.assert_not_called()
+        mock_adapter.create_dynamic_qris.assert_awaited_once()
+        x_kw = mock_adapter.create_dynamic_qris.call_args.kwargs
         assert x_kw["tenant_id"] == "onlineboost"
-        assert x_kw["amount"] == res["total_amount"]
+        assert x_kw["amount"] == 299000
         assert x_kw["metadata"]["sku_id"] == "OB-BATCH1-299K"
+        # Verify exact Rp 299.000 and unique_code=0 in persisted DB INSERT and UPDATE metadata
+        insert_call = next(c for c in fake_cursor.execute.call_args_list if "INSERT INTO orders" in str(c.args[0]))
+        assert insert_call.args[1][4] == 299000
+        insert_meta = json.loads(insert_call.args[1][8])
+        assert insert_meta["base_amount"] == 299000
+        assert insert_meta["unique_code"] == 0
+        assert insert_meta["unique_code_system"] == "NONE"
+        upd_ok_call = next(c for c in fake_cursor.execute.call_args_list if "UPDATE orders" in str(c.args[0]))
+        upd_ok_meta = json.loads(upd_ok_call.args[1][1])
+        assert upd_ok_meta["unique_code"] == 0
+        assert upd_ok_meta["unique_code_system"] == "NONE"
+        router_src = (REPO_ROOT / "app/services/onlineboost_hybrid_router.py").read_text(encoding="utf-8")
+        assert "generate_unique_code" not in router_src
+        assert "DOWNWARD" not in router_src
         # Order-first 2-phase commit: 1) initial PENDING insert, 2) attach QRIS metadata
         assert fake_conn.commit.call_count == 2
         mock_img.assert_awaited_once()
+        assert "Rp 299.000" in mock_img.call_args.kwargs["caption"]
+        assert "kode unik" not in mock_img.call_args.kwargs["caption"].lower()
         mock_capi.assert_awaited_once()
 
         # Invalid EMVCo QR string fails closed & marks persisted PENDING order FAILED (no static QRIS fallback)
         onlineboost_hybrid_router.reset_all_state()
-        mock_xendit.return_value = {"qr_string": "INVALID_QR"}
+        mock_adapter.create_dynamic_qris.return_value = {"qr_string": "INVALID_QR"}
         fake_cursor.execute.reset_mock()
         res_fail = await onlineboost_hybrid_router.process_inbound(
             phone="6281200002223",
@@ -551,6 +585,7 @@ async def test_07_onlineboost_nfm_reply_creates_299k_order_and_qris():
         assert res_fail["success"] is False
         assert res_fail["action"] == "GATEKEEPER_FAILED"
         assert res_fail["order_id"] is None
+        assert res_fail["total_amount"] == 299000
         executed_sqls = [str(c.args[0]) for c in fake_cursor.execute.call_args_list]
         assert any("INSERT INTO orders" in s for s in executed_sqls)
         assert any("UPDATE orders" in s for s in executed_sqls)
@@ -957,14 +992,21 @@ async def test_cto_01_02_order_persistence_failure_sends_zero_qris_and_no_succes
             return fake_conn
         raise RuntimeError("postgres lost during metadata update")
 
-    with patch.dict(os.environ, _make_valid_allowlist_env(), clear=False), patch(
-        "app.services.xendit_service.xendit_service.create_dynamic_qris",
-        new_callable=AsyncMock,
+    prod_env_upd = _make_valid_allowlist_env()
+    prod_env_upd["APP_ENV"] = "production"
+    prod_env_upd["XENDIT_SECRET_KEY"] = "xnd_production_dummy_test_only_not_real"
+    mock_adapter_upd = MagicMock()
+    mock_adapter_upd.create_dynamic_qris = AsyncMock(
         return_value={
             "qr_id": "qr_ob_upd_fail",
             "qr_string": "00020101021254062985005802ID5909BoonTrack6304FAIL",
             "invoice_url": "https://checkout.xendit.co/web/ob_upd_fail",
-        },
+        }
+    )
+
+    with patch.dict(os.environ, prod_env_upd, clear=False), patch(
+        "app.services.payment.gateway_xendit.XenditAdapter",
+        return_value=mock_adapter_upd,
     ), patch(
         "app.services.onlineboost_hybrid_router.generate_qris_png_bytes",
         return_value=b"\x89PNGFAKE",
@@ -3412,18 +3454,27 @@ async def test_pr63_b_traffic_splitter_flow_whitelist_passes_guard3_and_guard4_c
         def close(self):
             pass
 
-    with patch.dict(os.environ, _make_pr63_prod_env(), clear=False), patch(
-        "app.core.database.get_db_connection",
-        side_effect=lambda: _OrderInsertConn(),
-    ), patch(
-        "app.services.xendit_service.xendit_service.create_dynamic_qris",
-        new_callable=AsyncMock,
+    pr63_env = _make_pr63_prod_env()
+    pr63_env["XENDIT_SECRET_KEY"] = "xnd_production_dummy_test_only_not_real"
+    mock_adapter_pr63 = MagicMock()
+    mock_adapter_pr63.create_dynamic_qris = AsyncMock(
         return_value={
             "qr_id": "qr_pr63_mock_001",
             "qr_string": fake_qr,
             "invoice_url": "https://checkout.xendit.co/web/pr63_mock_001",
-        },
-    ) as mock_xendit, patch(
+        }
+    )
+
+    with patch.dict(os.environ, pr63_env, clear=False), patch(
+        "app.core.database.get_db_connection",
+        side_effect=lambda: _OrderInsertConn(),
+    ), patch(
+        "app.services.payment.gateway_xendit.XenditAdapter",
+        return_value=mock_adapter_pr63,
+    ) as mock_adapter_cls_pr63, patch(
+        "app.services.xendit_service.xendit_service.create_dynamic_qris",
+        new_callable=AsyncMock,
+    ) as mock_legacy_pr63, patch(
         "app.services.onlineboost_hybrid_router.generate_qris_png_bytes",
         return_value=b"\x89PNGFAKE",
     ), patch(
@@ -3451,9 +3502,14 @@ async def test_pr63_b_traffic_splitter_flow_whitelist_passes_guard3_and_guard4_c
         assert res["action"] == "GATEKEEPER_QRIS_ISSUED"
         assert str(res["order_id"]).startswith("ORD-OB-")
         assert res["sku_id"] == ONLINEBOOST_BATCH1_SKU
-        assert 298000 <= int(res["total_amount"]) <= 299000
+        assert int(res["total_amount"]) == 299000
+        assert "Rp 299.000" in res["reply"]
+        assert "kode unik" not in res["reply"].lower()
         assert len(order_inserts) == 1
-        assert mock_xendit.await_count == 1
+        assert mock_adapter_cls_pr63.call_count == 1
+        assert mock_adapter_pr63.create_dynamic_qris.await_count == 1
+        assert mock_adapter_pr63.create_dynamic_qris.call_args.kwargs["amount"] == 299000
+        mock_legacy_pr63.assert_not_called()
 
 
 @pytest.mark.asyncio
@@ -3657,3 +3713,431 @@ async def test_pr63_d_other_channels_and_non_flow_messages_receive_no_checkout_a
         assert wc_res["success"] is False
         assert wc_res["error_code"] == "XENDIT_FIRST_PARTY_NOT_AUTHORIZED"
         mock_xendit_wc.assert_not_called()
+
+
+# =============================================================================
+# MICRO-PR #64 ACCEPTANCE TESTS — OPSI 1 XENDITADAPTER PRODUCTION ROUTING
+# =============================================================================
+
+def _make_order_tracking_conn(executed_sqls: list[tuple[str, object]]):
+    class _TrackConn:
+        def cursor(self, **kwargs):
+            cur = MagicMock()
+
+            def _exec(sql, params=None):
+                executed_sqls.append((" ".join(str(sql).split()), params))
+                cur.rowcount = 1
+
+            cur.execute.side_effect = _exec
+            cur.__enter__.return_value = cur
+            cur.__exit__.return_value = False
+            return cur
+
+        def commit(self):
+            pass
+
+        def rollback(self):
+            pass
+
+        def close(self):
+            pass
+
+    return _TrackConn
+
+
+@pytest.mark.asyncio
+async def test_pr64_01_production_uses_xendit_adapter_bound_single_qr_call_no_legacy():
+    """PR #64 #1: APP_ENV=production + BOONTRACK_DEPLOYMENT_ENV=production -> 1x XenditAdapter /qr_codes, 0 legacy."""
+    from types import SimpleNamespace
+
+    fake_qr = "00020101021254062985005802ID5909BoonTrack6304PR64"
+    env = _make_pr63_prod_env()
+    env["XENDIT_SECRET_KEY"] = "xnd_production_dummy_test_only_not_real"
+    executed: list[tuple[str, object]] = []
+    http_calls: list[str] = []
+    posted_payloads: list[dict] = []
+
+    fake_http_resp = MagicMock()
+    fake_http_resp.status_code = 201
+    fake_http_resp.text = "{}"
+    fake_http_resp.json.return_value = {
+        "id": "qr_pr64_live_mock",
+        "qr_string": fake_qr,
+        "status": "ACTIVE",
+        "amount": 299000,
+    }
+
+    async def _fake_post(self, url, *args, **kwargs):
+        http_calls.append(str(url))
+        posted_payloads.append(kwargs.get("json") or {})
+        assert str(url).endswith("/qr_codes")
+        assert "/v2/invoices" not in str(url)
+        return fake_http_resp
+
+    tenant_ctx = SimpleNamespace(
+        tenant_id=DUMMY_OB_UUID,
+        slug="onlineboost",
+        tenant_slug="onlineboost",
+        name="OnlineBoost",
+        tenant_name="OnlineBoost",
+        metadata=_make_valid_ob_tenant_metadata(),
+    )
+    raw_msg = _make_nfm_reply_msg("wamid.PR64_01")
+    trace = WebhookExecutionTrace("wamid.PR64_01", ONLINEBOOST_PHONE_NUMBER_ID, "6281200000222", "")
+
+    with patch.dict(os.environ, env, clear=False), patch(
+        "app.core.database.get_db_connection",
+        side_effect=_make_order_tracking_conn(executed),
+    ), patch(
+        "app.services.onlineboost_hybrid_router.get_supabase",
+        return_value=None,
+    ), patch(
+        "httpx.AsyncClient.post",
+        new=_fake_post,
+    ), patch(
+        "app.services.xendit_service.xendit_service.create_dynamic_qris",
+        new_callable=AsyncMock,
+    ) as mock_legacy, patch(
+        "app.services.onlineboost_hybrid_router.generate_qris_png_bytes",
+        return_value=b"\x89PNGFAKE",
+    ), patch(
+        "app.services.whatsapp.cloud_api.send_whatsapp_image",
+        new_callable=AsyncMock,
+        return_value={"messages": [{"id": "wamid.IMG_PR64"}]},
+    ) as mock_img, patch(
+        "app.services.whatsapp.cloud_api.send_whatsapp_text",
+        new_callable=AsyncMock,
+    ), patch(
+        "app.modules.tracking.capi_dispatcher.capi_dispatcher.dispatch_initiate_checkout",
+        new_callable=AsyncMock,
+    ):
+        res = await TenantWebhookRouter.handle(
+            tenant_context=tenant_ctx,
+            sender_phone="6281200000222",
+            incoming_text="",
+            phone_number_id=ONLINEBOOST_PHONE_NUMBER_ID,
+            contact_name="Budi",
+            raw_msg=raw_msg,
+            trace=trace,
+        )
+
+    assert res["status"] == "success"
+    assert res["action"] == "GATEKEEPER_QRIS_ISSUED"
+    assert res["total_amount"] == 299000
+    assert "Rp 299.000" in res["reply"]
+    assert "kode unik" not in res["reply"].lower()
+    assert "diskon kode" not in res["reply"].lower()
+    assert "potongan" not in res["reply"].lower()
+    assert len(http_calls) == 1
+    assert http_calls[0].endswith("/qr_codes")
+    assert "/v2/invoices" not in http_calls[0]
+    assert posted_payloads[0]["amount"] == 299000
+    mock_legacy.assert_not_called()
+    mock_img.assert_awaited_once()
+    assert "Rp 299.000" in mock_img.call_args.kwargs["caption"]
+    assert "kode unik" not in mock_img.call_args.kwargs["caption"].lower()
+    inserts = [(s, p) for s, p in executed if s.upper().startswith("INSERT INTO ORDERS")]
+    updates = [(s, p) for s, p in executed if s.upper().startswith("UPDATE ORDERS")]
+    assert len(inserts) == 1
+    assert inserts[0][1][4] == 299000
+    ins_meta = json.loads(inserts[0][1][8])
+    assert ins_meta["base_amount"] == 299000
+    assert ins_meta["unique_code"] == 0
+    assert ins_meta["unique_code_system"] == "NONE"
+    assert len(updates) == 1
+    upd_meta = json.loads(updates[0][1][1])
+    assert upd_meta["canonical_tenant_id"] == DUMMY_OB_UUID
+    assert upd_meta["credential_profile_id"] == DUMMY_OB_PROFILE_ID
+    assert upd_meta["payment_stage"] == "QRIS_ISSUED"
+    assert upd_meta["unique_code"] == 0
+    assert upd_meta["unique_code_system"] == "NONE"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("app_env", "deploy_env"),
+    [
+        ("production", "staging"),
+        ("staging", "production"),
+    ],
+)
+async def test_pr64_02_production_marker_mismatch_fails_closed_marks_order_failed(app_env, deploy_env):
+    """PR #64 #2: APP_ENV vs BOONTRACK_DEPLOYMENT_ENV mismatch fails closed, marks order FAILED, 0 calls."""
+    from types import SimpleNamespace
+
+    env = _make_valid_allowlist_env()
+    env["APP_ENV"] = app_env
+    env["BOONTRACK_DEPLOYMENT_ENV"] = deploy_env
+    env["XENDIT_SECRET_KEY"] = "xnd_production_dummy_test_only_not_real"
+    allowlist_cfg = json.loads(env["BOONTRACK_XENDIT_FIRST_PARTY_ALLOWLIST_JSON"])
+    allowlist_cfg["environment"] = deploy_env
+    env["BOONTRACK_XENDIT_FIRST_PARTY_ALLOWLIST_JSON"] = json.dumps(allowlist_cfg)
+    prof_env = "production" if deploy_env == "production" else "sandbox"
+    prof = SimpleNamespace(**{**_make_valid_credential_profile().__dict__, "environment": prof_env})
+    executed: list[tuple[str, object]] = []
+
+    with patch.dict(os.environ, env, clear=False), patch(
+        "app.core.database.get_db_connection",
+        side_effect=_make_order_tracking_conn(executed),
+    ), patch(
+        "app.services.onlineboost_hybrid_router.get_supabase",
+        return_value=None,
+    ), patch(
+        "app.services.payment.gateway_xendit.XenditAdapter",
+    ) as mock_adapter_cls, patch(
+        "app.services.xendit_service.xendit_service.create_dynamic_qris",
+        new_callable=AsyncMock,
+    ) as mock_legacy, patch(
+        "app.services.whatsapp.cloud_api.send_whatsapp_image",
+        new_callable=AsyncMock,
+    ) as mock_img:
+        gk = await onlineboost_hybrid_router.execute_deterministic_gatekeeper(
+            phone="6281200002222",
+            name="Budi",
+            email="budi@example.com",
+            phone_number_id=ONLINEBOOST_PHONE_NUMBER_ID,
+            checkout_purpose="ONLINEBOOST_FRONT_PAGE_BATCH1",
+            resolved_canonical_tenant_id=DUMMY_OB_UUID,
+            credential_profile=prof,
+        )
+
+    assert gk["status"] == "QRIS_GENERATION_FAILED"
+    assert gk["error_code"] == "PRODUCTION_ENV_MARKER_MISMATCH"
+    assert gk["order_id"] is None
+    assert gk["qris_payload"] == ""
+    mock_adapter_cls.assert_not_called()
+    mock_legacy.assert_not_called()
+    mock_img.assert_not_called()
+    updates = [(s, p) for s, p in executed if s.upper().startswith("UPDATE ORDERS")]
+    assert len(updates) == 1
+    assert updates[0][1][0] == "FAILED"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "bad_key",
+    [
+        "",
+        "xnd_development_dummy_not_prod",
+        "test_fallback_mock_key",
+    ],
+)
+async def test_pr64_03_invalid_or_missing_prod_key_fails_closed_no_mock_fallback(bad_key):
+    """PR #64 #3: Empty or non-production XENDIT_SECRET_KEY in production fails closed (0 provider call, FAILED)."""
+    env = _make_pr63_prod_env()
+    env["XENDIT_SECRET_KEY"] = bad_key
+    executed: list[tuple[str, object]] = []
+
+    with patch.dict(os.environ, env, clear=False), patch(
+        "app.core.database.get_db_connection",
+        side_effect=_make_order_tracking_conn(executed),
+    ), patch(
+        "app.services.onlineboost_hybrid_router.get_supabase",
+        return_value=None,
+    ), patch(
+        "app.services.payment.gateway_xendit.XenditAdapter",
+    ) as mock_adapter_cls, patch(
+        "app.services.xendit_service.xendit_service.create_dynamic_qris",
+        new_callable=AsyncMock,
+    ) as mock_legacy, patch(
+        "app.services.whatsapp.cloud_api.send_whatsapp_image",
+        new_callable=AsyncMock,
+    ) as mock_img:
+        gk = await onlineboost_hybrid_router.execute_deterministic_gatekeeper(
+            phone="6281200002222",
+            name="Budi",
+            email="budi@example.com",
+            phone_number_id=ONLINEBOOST_PHONE_NUMBER_ID,
+            checkout_purpose="ONLINEBOOST_FRONT_PAGE_BATCH1",
+            resolved_canonical_tenant_id=DUMMY_OB_UUID,
+            credential_profile=_make_valid_credential_profile(),
+        )
+
+    assert gk["status"] == "QRIS_GENERATION_FAILED"
+    assert gk["error_code"] == "XENDIT_PRODUCTION_KEY_INVALID"
+    assert gk["order_id"] is None
+    mock_adapter_cls.assert_not_called()
+    mock_legacy.assert_not_called()
+    mock_img.assert_not_called()
+    updates = [(s, p) for s, p in executed if s.upper().startswith("UPDATE ORDERS")]
+    assert len(updates) == 1
+    assert updates[0][1][0] == "FAILED"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("case", ["missing", "inactive", "wrong_env", "tenant_mismatch"])
+async def test_pr64_04_05_invalid_profile_or_tenant_mismatch_in_production_fails_closed(case):
+    """PR #64 #4 & #5: Invalid credential profile or tenant mismatch -> 0 XenditAdapter call, 0 legacy, 0 QRIS."""
+    from types import SimpleNamespace
+
+    env = _make_pr63_prod_env()
+    env["XENDIT_SECRET_KEY"] = "xnd_production_dummy_test_only_not_real"
+    prof = None
+    if case == "inactive":
+        prof = SimpleNamespace(**{**_make_valid_credential_profile().__dict__, "profile_status": "INACTIVE"})
+    elif case == "wrong_env":
+        prof = SimpleNamespace(**{**_make_valid_credential_profile().__dict__, "environment": "sandbox"})
+    elif case == "tenant_mismatch":
+        prof = SimpleNamespace(
+            **{
+                **_make_valid_credential_profile().__dict__,
+                "canonical_tenant_id": "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee",
+            }
+        )
+
+    with patch.dict(os.environ, env, clear=False), patch(
+        "app.services.payment.gateway_xendit.XenditAdapter",
+    ) as mock_adapter_cls, patch(
+        "app.services.xendit_service.xendit_service.create_dynamic_qris",
+        new_callable=AsyncMock,
+    ) as mock_legacy, patch(
+        "app.services.whatsapp.cloud_api.send_whatsapp_image",
+        new_callable=AsyncMock,
+    ) as mock_img:
+        gk = await onlineboost_hybrid_router.execute_deterministic_gatekeeper(
+            phone="6281200002222",
+            name="Budi",
+            email="budi@example.com",
+            phone_number_id=ONLINEBOOST_PHONE_NUMBER_ID,
+            checkout_purpose="ONLINEBOOST_FRONT_PAGE_BATCH1",
+            resolved_canonical_tenant_id=DUMMY_OB_UUID,
+            credential_profile=prof,
+        )
+
+    assert gk["status"] == "NOT_AUTHORIZED"
+    assert gk["error_code"] == "XENDIT_FIRST_PARTY_NOT_AUTHORIZED"
+    mock_adapter_cls.assert_not_called()
+    mock_legacy.assert_not_called()
+    mock_img.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_pr64_06_non_whitelist_phone_production_zero_adapter_and_priority_reply():
+    """PR #64 #6: Guard 4 blocks non-whitelist (...7168) before XenditAdapter init (0 order, 0 QRIS, WA sent)."""
+    from types import SimpleNamespace
+
+    env = _make_pr63_prod_env()
+    env["XENDIT_SECRET_KEY"] = "xnd_production_dummy_test_only_not_real"
+    tenant_ctx = SimpleNamespace(
+        tenant_id=DUMMY_OB_UUID,
+        slug="onlineboost",
+        tenant_slug="onlineboost",
+        name="OnlineBoost",
+        tenant_name="OnlineBoost",
+        metadata=_make_valid_ob_tenant_metadata(),
+    )
+    executed: list[tuple[str, object]] = []
+
+    with patch.dict(os.environ, env, clear=False), patch(
+        "app.core.database.get_db_connection",
+        side_effect=_make_order_tracking_conn(executed),
+    ), patch(
+        "app.services.academy_service.persist_hold_registration_intent",
+        return_value=(True, "memory", False),
+    ), patch(
+        "app.services.payment.gateway_xendit.XenditAdapter",
+    ) as mock_adapter_cls, patch(
+        "app.services.xendit_service.xendit_service.create_dynamic_qris",
+        new_callable=AsyncMock,
+    ) as mock_legacy, patch(
+        "app.services.whatsapp.cloud_api.send_whatsapp_text",
+        new_callable=AsyncMock,
+        return_value={"messages": [{"id": "wamid.PR64_HOLD"}]},
+    ) as mock_wa:
+        res = await TenantWebhookRouter.handle(
+            tenant_context=tenant_ctx,
+            sender_phone="6281215567168",
+            incoming_text="",
+            phone_number_id=ONLINEBOOST_PHONE_NUMBER_ID,
+            contact_name="Budi",
+            raw_msg=_make_nfm_reply_msg("wamid.PR64_06"),
+            trace=WebhookExecutionTrace("wamid.PR64_06", ONLINEBOOST_PHONE_NUMBER_ID, "6281215567168", ""),
+        )
+
+    assert res["action"] == "GATEKEEPER_STRICT_HOLD"
+    assert res["status"] == "strict_hold"
+    assert res["order_id"] is None
+    assert mock_wa.await_count == 1
+    mock_adapter_cls.assert_not_called()
+    mock_legacy.assert_not_called()
+    assert not any("INSERT INTO ORDERS" in s.upper() for s, _ in executed)
+
+
+@pytest.mark.asyncio
+async def test_pr64_07_08_zero_in_memory_payment_intents_dependency_and_non_prod_legacy_path():
+    """PR #64 #7 & #8: Production path adds 0 PAYMENT_INTENTS dependency; non-prod keeps legacy xendit_service."""
+    from app.services.reconciliation_service import PAYMENT_INTENTS
+
+    PAYMENT_INTENTS.clear()
+    allowlist_cfg = {
+        "schema_version": 1,
+        "environment": "sandbox",
+        "entries": [
+            {
+                "provider": "XENDIT",
+                "purpose": "ONLINEBOOST_FRONT_PAGE_BATCH1",
+                "channel": "DYNAMIC_QRIS",
+                "canonical_tenant_id": DUMMY_OB_UUID,
+                "credential_profile_id": DUMMY_OB_PROFILE_ID,
+                "expected_provider_account_id": DUMMY_OB_ACCOUNT_ID,
+                "merchant_display_name": "BoonTrack",
+            }
+        ],
+    }
+    non_prod_env = {
+        "APP_ENV": "test",
+        "BOONTRACK_DEPLOYMENT_ENV": "sandbox",
+        "BOONTRACK_XENDIT_FIRST_PARTY_ALLOWLIST_JSON": json.dumps(allowlist_cfg),
+        "ENABLE_ACADEMY_DIRECT_CHECKOUT": "true",
+        "ONLINEBOOST_PAYMENT_STRICT_HOLD": "false",
+        "PILOT_INTERNAL_WHITELIST": "6281200002222",
+    }
+    from types import SimpleNamespace
+
+    sandbox_prof = SimpleNamespace(**{**_make_valid_credential_profile().__dict__, "environment": "sandbox"})
+    executed: list[tuple[str, object]] = []
+    with patch.dict(os.environ, non_prod_env, clear=False), patch(
+        "app.core.database.get_db_connection",
+        side_effect=_make_order_tracking_conn(executed),
+    ), patch(
+        "app.services.onlineboost_hybrid_router.get_supabase",
+        return_value=None,
+    ), patch(
+        "app.services.payment.gateway_xendit.XenditAdapter",
+    ) as mock_adapter_cls, patch(
+        "app.services.xendit_service.xendit_service.create_dynamic_qris",
+        new_callable=AsyncMock,
+        return_value={
+            "qr_id": "qr_sandbox_legacy",
+            "qr_string": "00020101021254062985005802ID5909BoonTrack6304SBOX",
+            "invoice_url": "https://checkout.xendit.co/web/sandbox_legacy",
+        },
+    ) as mock_legacy, patch(
+        "app.services.onlineboost_hybrid_router.generate_qris_png_bytes",
+        return_value=b"\x89PNGFAKE",
+    ), patch(
+        "app.services.whatsapp.cloud_api.send_whatsapp_image",
+        new_callable=AsyncMock,
+        return_value={"messages": [{"id": "wamid.SBOX"}]},
+    ), patch(
+        "app.modules.tracking.capi_dispatcher.capi_dispatcher.dispatch_initiate_checkout",
+        new_callable=AsyncMock,
+    ):
+        gk = await onlineboost_hybrid_router.execute_deterministic_gatekeeper(
+            phone="6281200002222",
+            name="Budi",
+            email="budi@example.com",
+            phone_number_id=ONLINEBOOST_PHONE_NUMBER_ID,
+            checkout_purpose="ONLINEBOOST_FRONT_PAGE_BATCH1",
+            resolved_canonical_tenant_id=DUMMY_OB_UUID,
+            credential_profile=sandbox_prof,
+        )
+
+    assert gk["status"] == "GATEKEEPER_EXECUTED"
+    assert gk["total_amount"] == 299000
+    assert gk["downward_code"] == 0
+    assert gk["unique_code"] == 0
+    mock_adapter_cls.assert_not_called()
+    mock_legacy.assert_awaited_once()
+    assert mock_legacy.call_args.kwargs["amount"] == 299000
+    assert len(PAYMENT_INTENTS) == 0

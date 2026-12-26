@@ -8,7 +8,7 @@ verified E2E chain:
   MAU (alumni_cpm_metode_rahasia_v1)
     -> WhatsApp Flow ID 2300801600652020 (no endpoint; name, email)
     -> nfm_reply (name, email)
-    -> Create PENDING order Rp 299.000 (minus 3-digit downward unique code)
+    -> Create PENDING order exact Rp 299.000 (unique_code = 0)
        + Xendit Dynamic QRIS image + alternate checkout link
     -> Xendit webhook PAID
     -> Single-use Telegram invite link (member_limit=1, 24h expiry, idempotent)
@@ -45,7 +45,6 @@ from app.services.qris_generator import generate_qris_png_bytes
 from app.services.whatsapp import cloud_api
 from app.services.whatsapp_service import get_supabase, normalize_phone_number
 from app.services.xendit_service import xendit_service
-from app.utils.qris_generator import generate_unique_code
 
 logger = logging.getLogger("ONLINEBOOST_HYBRID_ROUTER")
 
@@ -618,9 +617,9 @@ class OnlineBoostHybridRouter:
                 "caption": hold_caption,
             }
 
-        # All guards passed -> create PENDING order Rp 299.000 minus downward unique code
-        downward_code = generate_unique_code(min_val=100, max_val=999)
-        total_amount = ONLINEBOOST_BATCH1_PRICE_IDR - downward_code
+        # All guards passed -> create PENDING order at exact Rp 299.000 (unique_code = 0)
+        downward_code = 0
+        total_amount = ONLINEBOOST_BATCH1_PRICE_IDR
         order_id = f"ORD-OB-{uuid.uuid4().hex[:8].upper()}"
         now = datetime.now(timezone.utc)
         now_iso = now.isoformat()
@@ -633,8 +632,8 @@ class OnlineBoostHybridRouter:
             "flow_token": ONLINEBOOST_FLOW_TOKEN,
             "template_source": ONLINEBOOST_TEMPLATE_SOURCE,
             "base_amount": ONLINEBOOST_BATCH1_PRICE_IDR,
-            "unique_code": downward_code,
-            "unique_code_system": "DOWNWARD",
+            "unique_code": 0,
+            "unique_code_system": "NONE",
             "product_slug": ONLINEBOOST_BATCH1_SLUG,
             "sku_id": ONLINEBOOST_BATCH1_SKU,
             "sku": ONLINEBOOST_BATCH1_SKU,
@@ -780,23 +779,114 @@ class OnlineBoostHybridRouter:
                     logger.warning("[ONLINEBOOST_ROUTER] Postgres order update error: %s", pg_upd_err)
             return upd_sb or upd_pg
 
-        # Phase 2: Invoke Xendit Dynamic QRIS ONLY after canonical PENDING order exists in DB.
+        # Phase 2: Fail-closed gateway selection (PR #64 Opsi 1).
+        # - Both APP_ENV and BOONTRACK_DEPLOYMENT_ENV == "production" -> profile-bound XenditAdapter (Live).
+        # - Marker mismatch (only one is "production") -> fail-closed FAILED order, 0 provider calls, 0 fallback.
+        # - Both non-production -> legacy xendit_service singleton (dev/test compatibility only).
+        import os as _os_gw
+
+        _app_env = (_os_gw.getenv("APP_ENV") or "").strip().lower()
+        _deploy_env = (_os_gw.getenv("BOONTRACK_DEPLOYMENT_ENV") or "").strip().lower()
+        _is_app_prod = _app_env == "production"
+        _is_deploy_prod = _deploy_env == "production"
+
         xendit_qr_res: Dict[str, Any] = {}
         xendit_err_msg = ""
+        xendit_err_code = ""
+        qr_metadata: Dict[str, Any] = {
+            "product_name": ONLINEBOOST_BATCH1_NAME,
+            "product_slug": ONLINEBOOST_BATCH1_SLUG,
+            "sku_id": ONLINEBOOST_BATCH1_SKU,
+            "customer_name": clean_name,
+            "ctwa_clid": ctwa_clid,
+        }
         try:
-            xendit_qr_res = await xendit_service.create_dynamic_qris(
-                external_id=order_id,
-                amount=total_amount,
-                tenant_id=ONLINEBOOST_TENANT_SLUG,
-                customer_phone=clean_phone,
-                metadata={
-                    "product_name": ONLINEBOOST_BATCH1_NAME,
-                    "product_slug": ONLINEBOOST_BATCH1_SLUG,
-                    "sku_id": ONLINEBOOST_BATCH1_SKU,
-                    "customer_name": clean_name,
-                    "ctwa_clid": ctwa_clid,
-                },
-            )
+            if _is_app_prod != _is_deploy_prod:
+                xendit_err_code = "PRODUCTION_ENV_MARKER_MISMATCH"
+                raise RuntimeError(
+                    "PRODUCTION_ENV_MARKER_MISMATCH: APP_ENV and BOONTRACK_DEPLOYMENT_ENV must both be 'production' for live Xendit."
+                )
+
+            if _is_app_prod and _is_deploy_prod:
+                prof = credential_profile
+                prof_provider = str(
+                    prof.get("provider") if isinstance(prof, dict) else getattr(prof, "provider", "") or ""
+                ).strip().upper()
+                prof_status = str(
+                    prof.get("profile_status") if isinstance(prof, dict) else getattr(prof, "profile_status", "") or ""
+                ).strip().upper()
+                prof_env = str(
+                    prof.get("environment") if isinstance(prof, dict) else getattr(prof, "environment", "") or ""
+                ).strip().lower()
+                prof_id = str(
+                    prof.get("credential_profile_id")
+                    if isinstance(prof, dict)
+                    else getattr(prof, "credential_profile_id", "") or ""
+                ).strip()
+                prof_tenant_id = str(
+                    prof.get("canonical_tenant_id")
+                    if isinstance(prof, dict)
+                    else getattr(prof, "canonical_tenant_id", "") or ""
+                ).strip().lower()
+                clean_canonical_tid = str(resolved_canonical_tenant_id or "").strip().lower()
+
+                if (
+                    prof is None
+                    or prof_provider != "XENDIT"
+                    or prof_status != "ACTIVE"
+                    or prof_env != "production"
+                    or not prof_id
+                ):
+                    xendit_err_code = "CREDENTIAL_PROFILE_REQUIRED_FOR_PRODUCTION"
+                    raise RuntimeError(
+                        "CREDENTIAL_PROFILE_REQUIRED_FOR_PRODUCTION: Active production Xendit credential profile required."
+                    )
+                if not clean_canonical_tid or prof_tenant_id != clean_canonical_tid:
+                    xendit_err_code = "CREDENTIAL_PROFILE_TENANT_MISMATCH"
+                    raise RuntimeError(
+                        "CREDENTIAL_PROFILE_TENANT_MISMATCH: Credential profile tenant does not match resolved canonical tenant."
+                    )
+
+                live_secret_key = (_os_gw.getenv("XENDIT_SECRET_KEY") or "").strip()
+                if not live_secret_key or not live_secret_key.startswith("xnd_production_"):
+                    xendit_err_code = "XENDIT_PRODUCTION_KEY_INVALID"
+                    raise RuntimeError(
+                        "XENDIT_PRODUCTION_KEY_INVALID: XENDIT_SECRET_KEY must be non-empty and start with 'xnd_production_' in production."
+                    )
+
+                from app.services.payment.gateway_xendit import XenditAdapter
+
+                qr_metadata.update(
+                    {
+                        "canonical_tenant_id": clean_canonical_tid,
+                        "credential_profile_id": prof_id,
+                    }
+                )
+                order_metadata["canonical_tenant_id"] = clean_canonical_tid
+                order_metadata["credential_profile_id"] = prof_id
+
+                adapter = XenditAdapter(
+                    secret_key=live_secret_key,
+                    env="production",
+                    is_sandbox=False,
+                    credential_profile=prof,
+                    canonical_tenant_id=clean_canonical_tid,
+                )
+                xendit_qr_res = await adapter.create_dynamic_qris(
+                    external_id=order_id,
+                    amount=total_amount,
+                    tenant_id=ONLINEBOOST_TENANT_SLUG,
+                    customer_phone=clean_phone,
+                    metadata=qr_metadata,
+                )
+            else:
+                xendit_qr_res = await xendit_service.create_dynamic_qris(
+                    external_id=order_id,
+                    amount=total_amount,
+                    tenant_id=ONLINEBOOST_TENANT_SLUG,
+                    customer_phone=clean_phone,
+                    metadata=qr_metadata,
+                )
         except Exception as x_err:
             xendit_err_msg = str(x_err)
             logger.warning("[ONLINEBOOST_ROUTER] Xendit create_dynamic_qris error: %s", x_err)
@@ -809,11 +899,14 @@ class OnlineBoostHybridRouter:
                 "payment_stage": "QRIS_GENERATION_FAILED",
                 "payment_error": xendit_err_msg or "Invalid or empty EMVCo QR payload from Xendit",
             }
+            if xendit_err_code:
+                failed_meta["payment_error_code"] = xendit_err_code
             _update_persisted_order("FAILED", failed_meta)
             session["current_state"] = "STATE_QRIS_FAILED"
             return {
                 "status": "QRIS_GENERATION_FAILED",
-                "error": "Failed to acquire authoritative dynamic QRIS from payment gateway",
+                "error_code": xendit_err_code or "QRIS_GENERATION_FAILED",
+                "error": xendit_err_code or "Failed to acquire authoritative dynamic QRIS from payment gateway",
                 "order_id": None,
                 "total_amount": total_amount,
                 "qris_payload": "",
@@ -861,7 +954,7 @@ class OnlineBoostHybridRouter:
                 "current_state": "STATE_PAYMENT_PENDING",
                 "order_id": order_id,
                 "invoice_id": order_id,
-                "unique_code": downward_code,
+                "unique_code": 0,
                 "total_amount": total_amount,
                 "invoice_url": invoice_url,
             }
@@ -875,9 +968,7 @@ class OnlineBoostHybridRouter:
             f"• Program: *{ONLINEBOOST_BATCH1_NAME}*\n"
             f"• SKU: `{ONLINEBOOST_BATCH1_SKU}`\n"
             f"• No. Order: `{order_id}`\n"
-            f"• Harga Resmi: Rp 299.000\n"
-            f"• Diskon Kode Unik: -Rp {downward_code}\n"
-            f"• *TOTAL TAGIHAN PRESISI: Rp {total_formatted}*\n\n"
+            f"• *TOTAL TAGIHAN: Rp {total_formatted}*\n\n"
             "📲 Silakan scan kode QRIS di atas melalui m-Banking atau E-Wallet.\n"
             f"Link alternatif checkout resmi:\n👉 {alternate_url}\n\n"
             "Link akses single-use Telegram Supergroup akan dikirim otomatis begitu pembayaran terverifikasi! 🚀"
@@ -919,7 +1010,8 @@ class OnlineBoostHybridRouter:
             "sku_id": ONLINEBOOST_BATCH1_SKU,
             "base_amount": ONLINEBOOST_BATCH1_PRICE_IDR,
             "total_amount": total_amount,
-            "downward_code": downward_code,
+            "downward_code": 0,
+            "unique_code": 0,
             "qris_payload": qris_payload,
             "invoice_url": invoice_url,
             "alternate_checkout_url": alternate_url,
@@ -1182,7 +1274,8 @@ class OnlineBoostHybridRouter:
                 "sku_id": ONLINEBOOST_BATCH1_SKU,
                 "base_amount": ONLINEBOOST_BATCH1_PRICE_IDR,
                 "total_amount": gk_result.get("total_amount"),
-                "downward_code": gk_result.get("downward_code"),
+                "downward_code": gk_result.get("downward_code", 0),
+                "unique_code": gk_result.get("unique_code", 0),
                 "current_state": "STATE_PAYMENT_PENDING",
             }
 
