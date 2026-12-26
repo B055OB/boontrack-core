@@ -29,6 +29,11 @@ import logging
 from datetime import datetime, timezone, timedelta
 from typing import Optional, Dict, Any, Tuple, List
 
+from app.core.security.payment_auth_guard import CredentialProfileMapper
+from app.services.payment.base import (
+    PaymentAuthorizationError,
+    PaymentConfigurationError,
+)
 from app.services.whatsapp_service import (
     normalize_phone_number,
     get_supabase,
@@ -1954,7 +1959,29 @@ class TenantWebhookRouter:
                 f"Dispatching {'nfm_reply' if is_flow_reply else 'text'} from {sender_phone} to OnlineBoostHybridRouter",
             )
             try:
-                from app.services.onlineboost_hybrid_router import onlineboost_hybrid_router
+                from app.services.onlineboost_hybrid_router import (
+                    ONLINEBOOST_PHONE_NUMBER_ID,
+                    onlineboost_hybrid_router,
+                )
+
+                checkout_purpose = None
+                credential_profile = None
+                resolved_canonical_tenant_id = None
+                if str(phone_number_id or "").strip() == str(ONLINEBOOST_PHONE_NUMBER_ID):
+                    resolved_canonical_tenant_id = (
+                        str(getattr(tenant_context, "tenant_id", "") or "").strip() or None
+                    )
+                    if is_flow_reply:
+                        checkout_purpose = "ONLINEBOOST_FRONT_PAGE_BATCH1"
+                        try:
+                            mapper = CredentialProfileMapper()
+                            credential_profile = mapper.resolve_checkout_profile(
+                                _meta,
+                                requested_provider="XENDIT",
+                            )
+                        except (PaymentAuthorizationError, PaymentConfigurationError):
+                            credential_profile = None
+
                 ob_res = await onlineboost_hybrid_router.process_inbound(
                     phone=sender_phone,
                     incoming_text=clean_text,
@@ -1963,6 +1990,9 @@ class TenantWebhookRouter:
                     phone_number_id=phone_number_id,
                     tenant_metadata=_meta,
                     send_whatsapp_outbound=True,
+                    checkout_purpose=checkout_purpose,
+                    resolved_canonical_tenant_id=resolved_canonical_tenant_id,
+                    credential_profile=credential_profile,
                 )
                 if ob_res:
                     res = {
