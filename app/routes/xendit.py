@@ -137,11 +137,11 @@ async def send_whatsapp_payment_notification(
     except Exception as _p_err:
         logger.debug(f"[Xendit Product Match Note] {_p_err}")
 
-    # Fallback product matching for onlineboost
+    # Fallback product matching for onlineboost (SSOT Rp 299.000)
     if not access_url and tenant_id == "onlineboost":
-        if amount == 249000 or (248000 <= amount <= 249000):
-            item_name = "Paket Lengkap Kelas Inkubasi CTWA Batch 1"
-            access_url = "https://shop.boontrack.com/onlineboost/p/kelas-inkubasi-ctwa-batch-1-scale"
+        if amount == 299000 or (298000 <= amount <= 299000):
+            item_name = "OnlineBoost Founding Batch 1"
+            access_url = "https://onlineboost.boontrack.shop/p/tiket-inkubasi-onlineboost-batch-1"
         elif amount == 1500 or (product_name and "penny" in str(product_name).lower()):
             item_name = "Verifikasi Internal Sistem OnlineBoost"
             access_url = None
@@ -834,14 +834,106 @@ async def process_xendit_webhook_core(
     # Normal Settlement (status == "PERSISTED")
     xendit_service.mark_settled(external_id)
 
+    # P1-03 & P1 Durable Recovery: Fulfillment wired directly into active Xendit settlement
+    # path (ONLY after authoritative PERSISTED commit; replays hitting ALREADY_PROCESSED never
+    # mint a second invite link). Fail-closed HTTP 503 if durable outbox persistence fails.
+    fulfillment_res = None
+    committed_sku = str(commit_res.get("sku_id") or "").strip().upper()
+    from app.services.ctwa_fulfillment_service import (
+        ALL_ONLINEBOOST_FULFILLMENT_SKUS,
+        enqueue_onlineboost_fulfillment_outbox,
+    )
+    if committed_sku in ALL_ONLINEBOOST_FULFILLMENT_SKUS or str(external_id).startswith("ORD-OB-"):
+        verified_amt = commit_res.get("verified_amount", parsed_amount)
+        try:
+            from app.services.onlineboost_hybrid_router import onlineboost_hybrid_router
+            fulfillment_res = await onlineboost_hybrid_router.fulfill_paid_order(
+                order_id=str(external_id),
+                amount=verified_amt,
+            )
+            logger.info(
+                "[Xendit OnlineBoost Fulfillment] order=%s sku=%s status=%s",
+                external_id,
+                committed_sku or "<order_prefix>",
+                (fulfillment_res or {}).get("status"),
+            )
+        except Exception as _ob_ful_err:
+            logger.error(
+                "[Xendit OnlineBoost Fulfillment Error] order=%s err=%s",
+                external_id,
+                _ob_ful_err,
+                exc_info=True,
+            )
+            try:
+                outbox_rec = enqueue_onlineboost_fulfillment_outbox(
+                    order_id=str(external_id),
+                    amount=verified_amt,
+                    sku_id=committed_sku,
+                    last_error=str(_ob_ful_err),
+                    retry_count=0,
+                    delay_seconds=60,
+                )
+                fulfillment_res = {
+                    "status": "FULFILLMENT_PENDING_RETRY",
+                    "error_code": "FULFILLMENT_DISPATCH_ERROR",
+                    "durable_recovery_persisted": True,
+                    "outbox_idempotency_key": outbox_rec.get("idempotency_key"),
+                }
+            except Exception as _ob_outbox_err:
+                logger.critical(
+                    "[Xendit OnlineBoost Outbox Fail-Closed] order=%s err=%s",
+                    external_id,
+                    _ob_outbox_err,
+                )
+                return {
+                    "http_status": 503,
+                    "response": {
+                        "status": "FAILED",
+                        "error": "OUTBOX_PERSISTENCE_FAILED",
+                        "error_code": "OUTBOX_PERSISTENCE_FAILED",
+                        "durable_recovery_persisted": False,
+                        "detail": "Settlement committed, but fulfillment and durable retry outbox both failed.",
+                        "external_id": external_id,
+                    },
+                }
+
+        if (fulfillment_res or {}).get("status") in (
+            "OUTBOX_PERSISTENCE_FAILED",
+            "OUTBOX_LOOKUP_FAILED",
+            "AMBIGUOUS_EXTERNAL_OUTCOME",
+        ):
+            err_code = (fulfillment_res or {}).get("error_code") or (fulfillment_res or {}).get("status")
+            return {
+                "http_status": 503,
+                "response": {
+                    "status": "FAILED",
+                    "error": err_code,
+                    "error_code": err_code,
+                    "reconciliation_required": bool((fulfillment_res or {}).get("reconciliation_required", False)),
+                    "durable_recovery_persisted": bool((fulfillment_res or {}).get("durable_recovery_persisted", False)),
+                    "detail": (fulfillment_res or {}).get("error") or "Durable fulfillment persistence failed.",
+                    "external_id": external_id,
+                },
+            }
+
+    resp_payload: Dict[str, Any] = {
+        "status": "SUCCESS",
+        "message": "Payment verified and settled",
+        "external_id": external_id,
+        "amount": parsed_amount,
+    }
+    if fulfillment_res is not None:
+        resp_payload["fulfillment"] = {
+            "status": fulfillment_res.get("status"),
+            "error_code": fulfillment_res.get("error_code"),
+            "durable_recovery_persisted": fulfillment_res.get("durable_recovery_persisted"),
+            "outbox_idempotency_key": fulfillment_res.get("outbox_idempotency_key"),
+            "idempotency_hit": bool(fulfillment_res.get("idempotency_hit", False)),
+        }
+
     return {
         "http_status": 200,
-        "response": {
-            "status": "SUCCESS",
-            "message": "Payment verified and settled",
-            "external_id": external_id,
-            "amount": parsed_amount,
-        }
+        "response": resp_payload,
     }
 
 

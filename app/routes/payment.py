@@ -485,14 +485,99 @@ async def create_dynamic_qris_endpoint(
         )
     order_id = payload.external_id or f"INV-{uuid4().hex[:8].upper()}"
 
-    # 3. Authoritative server-side amount derivation
+    # 3. Authoritative server-side amount derivation (SSOT Rp 299.000 for OnlineBoost Founding Batch 1)
     sku = str(raw_meta.get("sku") or raw_meta.get("sku_id") or payload.product_name or "").strip()
+    sku_upper = sku.upper()
+    prod_upper = str(payload.product_name or "").upper()
     if (
-        "OB-BATCH1-249K" in sku.upper()
-        or "BATCH 1" in str(payload.product_name or "").upper()
-        or "CTWA" in str(payload.product_name or "").upper()
-        or "CPM 24 JAM" in str(payload.product_name or "").upper()
+        "OB-BATCH1-299K" in sku_upper
+        or "FOUNDING BATCH 1" in prod_upper
+        or "TIKET-INKUBASI-ONLINEBOOST-BATCH-1" in sku_upper
+        or (
+            "OB-BATCH1-249K" not in sku_upper
+            and ("BATCH 1" in prod_upper or "CTWA" in prod_upper or "CPM 24 JAM" in prod_upper)
+        )
     ):
+        authoritative_amount = 299000
+        unique_code = 0
+        sku = "OB-BATCH1-299K"
+    elif "OB-BATCH1-249K" in sku_upper:
+        # P2-02: Legacy SKU OB-BATCH1-249K is strictly retired for new orders.
+        # Require POSITIVE identity validation of canonical OnlineBoost tenant_id or tenant_slug.
+        CANONICAL_ONLINEBOOST_TENANT_ID = "e12acd29-6c18-487b-ade7-5422878c1c36"
+        is_verified_historical = False
+        try:
+            conn_hist = get_db_connection()
+            try:
+                with conn_hist.cursor() as cur_hist:
+                    cur_hist.execute(
+                        """
+                        SELECT id, tenant_id, tenant_slug, product_id, gross_amount, metadata
+                        FROM public.orders
+                        WHERE id = %s
+                        LIMIT 1;
+                        """,
+                        (order_id,),
+                    )
+                    hist_row = cur_hist.fetchone()
+                if hist_row:
+                    if isinstance(hist_row, dict):
+                        h_tenant_id = str(hist_row.get("tenant_id") or "").strip().lower()
+                        h_slug = str(hist_row.get("tenant_slug") or "").strip().lower()
+                        h_prod = str(hist_row.get("product_id") or "").strip().lower()
+                        h_amt = hist_row.get("gross_amount")
+                        h_meta = hist_row.get("metadata") or {}
+                    else:
+                        h_tenant_id = str(hist_row[1] or "").strip().lower()
+                        h_slug = str(hist_row[2] or "").strip().lower()
+                        h_prod = str(hist_row[3] or "").strip().lower()
+                        h_amt = hist_row[4]
+                        h_meta = hist_row[5] or {}
+                    if isinstance(h_meta, str):
+                        try:
+                            h_meta = json.loads(h_meta)
+                        except Exception:
+                            h_meta = {}
+                    h_sku = str(
+                        (h_meta if isinstance(h_meta, dict) else {}).get("sku_id")
+                        or (h_meta if isinstance(h_meta, dict) else {}).get("sku")
+                        or ""
+                    ).strip().upper()
+                    try:
+                        h_amt_int = int(round(float(h_amt)))
+                    except (TypeError, ValueError):
+                        h_amt_int = 0
+                    # Strict positive check: at least one canonical identifier matches OnlineBoost,
+                    # and neither identifier (when populated) may contradict OnlineBoost.
+                    has_positive_id = (
+                        h_tenant_id == CANONICAL_ONLINEBOOST_TENANT_ID
+                        or h_slug == "onlineboost"
+                    )
+                    no_id_conflict = (
+                        (not h_tenant_id or h_tenant_id == CANONICAL_ONLINEBOOST_TENANT_ID)
+                        and (not h_slug or h_slug == "onlineboost")
+                    )
+                    tenant_ok = bool(has_positive_id and no_id_conflict)
+                    sku_ok = (h_sku == "OB-BATCH1-249K") or (h_prod == "kelas-inkubasi-ctwa-batch-1-scale")
+                    amt_ok = 248000 <= h_amt_int <= 249000
+                    is_verified_historical = bool(tenant_ok and sku_ok and amt_ok)
+            finally:
+                try:
+                    conn_hist.close()
+                except Exception:
+                    pass
+        except Exception as _hist_err:
+            logger.warning(f"[PAYMENT_ROUTE] Legacy OB-BATCH1-249K historical verification failed: {_hist_err}")
+            is_verified_historical = False
+
+        if not is_verified_historical:
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail={
+                    "error_code": "LEGACY_SKU_RETIRED",
+                    "message": "SKU OB-BATCH1-249K sudah tidak aktif untuk pesanan baru dan tidak memiliki order historis terverifikasi.",
+                },
+            )
         authoritative_amount = 249000
         unique_code = 0
         sku = "OB-BATCH1-249K"

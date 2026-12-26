@@ -489,28 +489,32 @@ class UnifiedConversationEngine:
                 "unassigned_triggered": True,
             }
 
-        # 1.8 SPECIALIZED STATE ENGINE: Tenant 'onlineboost' (CTWA Engine Flow v1.2)
+        # 1.8 HYBRID ROUTER: Tenant 'onlineboost' (SSOT Rp 299.000 & Flow 2300801600652020)
         if not image_base64 and clean_slug == "onlineboost":
-            from app.services.ctwa_state_engine import ctwa_state_engine
-            ctwa_res = await ctwa_state_engine.process_turn(
+            from app.services.onlineboost_hybrid_router import onlineboost_hybrid_router
+            ob_res = await onlineboost_hybrid_router.process_inbound(
                 phone=sender_id,
                 incoming_text=q,
                 sender_name=sender_name,
                 history=history,
+                tenant_metadata=tenant_meta,
+                send_whatsapp_outbound=False,
             )
-            if ctwa_res and ctwa_res.get("reply"):
+            if ob_res and ob_res.get("reply"):
                 return {
-                    "success": True,
-                    "reply": ctwa_res["reply"],
-                    "reply_text": ctwa_res["reply"],
-                    "media_url": ctwa_res.get("media_url"),
-                    "qr_code_url": ctwa_res.get("qr_code_url"),
+                    "success": bool(ob_res.get("success", True)),
+                    "error_code": ob_res.get("error_code"),
+                    "reason": ob_res.get("reason"),
+                    "reply": ob_res["reply"],
+                    "reply_text": ob_res["reply"],
+                    "media_url": ob_res.get("media_url"),
+                    "qr_code_url": ob_res.get("qr_code_url"),
                     "tenant_slug": clean_slug,
                     "business_category": business_category,
                     "quick_actions": welcome_buttons,
-                    "action": ctwa_res.get("action", "STATE_TRANSITION"),
-                    "current_state": ctwa_res.get("current_state"),
-                    "type": ctwa_res.get("type", "TEXT"),
+                    "action": ob_res.get("action", "STATE_TRANSITION"),
+                    "current_state": ob_res.get("current_state"),
+                    "type": ob_res.get("type", "TEXT"),
                     "unassigned_triggered": False,
                 }
 
@@ -840,15 +844,15 @@ class UnifiedConversationEngine:
                         target_prod = p
                         break
 
-                # For onlineboost: Single Offer 249K (Paket Lengkap Kelas Inkubasi CTWA Batch 1)
+                # For onlineboost: SSOT Rp 299.000 (OnlineBoost Founding Batch 1)
                 if not target_prod and clean_slug == "onlineboost":
                     target_prod = {
-                        "title": "Paket Lengkap Kelas Inkubasi CTWA Batch 1",
-                        "name": "Paket Lengkap Kelas Inkubasi CTWA Batch 1",
-                        "price": 249000,
-                        "promo_price": 249000,
-                        "slug": "kelas-inkubasi-ctwa-batch-1-scale",
-                        "id": "kelas-inkubasi-ctwa-batch-1-scale",
+                        "title": "OnlineBoost Founding Batch 1",
+                        "name": "OnlineBoost Founding Batch 1",
+                        "price": 299000,
+                        "promo_price": 299000,
+                        "slug": "tiket-inkubasi-onlineboost-batch-1",
+                        "id": "tiket-inkubasi-onlineboost-batch-1",
                     }
 
                 if not target_prod and catalog:
@@ -856,10 +860,10 @@ class UnifiedConversationEngine:
 
             target_prod = target_prod or {}
             prod_name = target_prod.get("title") or target_prod.get("name") or (
-                "Paket Lengkap Kelas Inkubasi CTWA Batch 1" if clean_slug == "onlineboost" else f"Layanan {tenant_name}"
+                "OnlineBoost Founding Batch 1" if clean_slug == "onlineboost" else f"Layanan {tenant_name}"
             )
-            prod_price = int(float(target_prod.get("promo_price") or target_prod.get("price") or (249000 if clean_slug == "onlineboost" else 0)))
-            prod_slug = str(target_prod.get("slug") or target_prod.get("id") or ("kelas-inkubasi-ctwa-batch-1-scale" if clean_slug == "onlineboost" else "")).strip()
+            prod_price = int(float(target_prod.get("promo_price") or target_prod.get("price") or (299000 if clean_slug == "onlineboost" else 0)))
+            prod_slug = str(target_prod.get("slug") or target_prod.get("id") or ("tiket-inkubasi-onlineboost-batch-1" if clean_slug == "onlineboost" else "")).strip()
             checkout_url = f"https://shop.boontrack.com/{clean_slug}/p/{prod_slug}?checkout=true" if prod_slug else f"https://shop.boontrack.com/{clean_slug}"
             price_fmt = f"Rp {prod_price:,.0f}".replace(",", ".")
 

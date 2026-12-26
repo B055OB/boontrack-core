@@ -458,8 +458,32 @@ class PaymentCoreService:
         except Exception as _waba_tx_err:
             logger.debug(f"[PaymentCore] PAYMENT_CONFIRMED dispatch note: {_waba_tx_err}")
 
-        # Trigger BoonTrack Academy Alumni STATE 2 handler if this is an Academy order (canonical OB-BATCH1-249K or legacy SKU-BTA-ALUMNI-249K)
-        if str(matched_intent.order_id).startswith("BTA-ALUMNI-") or (matched_intent.metadata or {}).get("sku_id") in ("OB-BATCH1-249K", "SKU-BTA-ALUMNI-249K"):
+        # Route OnlineBoost Founding Batch 1 (OB-BATCH1-299K) to OnlineBoostHybridRouter (single-use Telegram invite)
+        matched_sku_id = (matched_intent.metadata or {}).get("sku_id")
+        if matched_sku_id == "OB-BATCH1-299K":
+            try:
+                from app.services.onlineboost_hybrid_router import onlineboost_hybrid_router
+                ob_meta = matched_intent.metadata or {}
+                raw_pl = webhook.raw_payload or {}
+                ob_phone = (
+                    ob_meta.get("customer_phone")
+                    or raw_pl.get("customer_phone")
+                    or raw_pl.get("phone")
+                    or None
+                )
+                asyncio.create_task(
+                    onlineboost_hybrid_router.fulfill_paid_order(
+                        order_id=matched_intent.order_id,
+                        buyer_name=ob_meta.get("customer_name"),
+                        buyer_phone=ob_phone,
+                        amount=int(webhook.amount),
+                        ctwa_clid=ob_meta.get("ctwa_clid"),
+                    )
+                )
+            except Exception as _ob_paid_err:
+                logger.debug(f"[PaymentCore] OnlineBoost OB-BATCH1-299K fulfillment dispatch note: {_ob_paid_err}")
+        # Legacy Academy Alumni STATE 2 handler (non-299K legacy SKUs only)
+        elif str(matched_intent.order_id).startswith("BTA-ALUMNI-") or matched_sku_id in ("OB-BATCH1-249K", "SKU-BTA-ALUMNI-249K"):
             try:
                 from app.services.academy_service import academy_bot
                 asyncio.create_task(

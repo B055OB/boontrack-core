@@ -467,41 +467,46 @@ class PlatformWebhookRouter:
                         trace.response_payload = disabled_res
                     return disabled_res
 
-                academy_res = None
-                if is_academy_trigger_message(clean_text, tenant_id=target_tenant) or academy_bot.is_in_active_flow(sender_clean, tenant_id=target_tenant):
-                    try:
-                        academy_res = await academy_bot.process_inbound(
-                            sender_phone=sender_clean,
-                            incoming_text=clean_text,
-                            contact_name="Pelanggan",
-                            phone_number_id=phone_number_id,
-                            tenant_id=target_tenant,
-                            raw_msg=raw_msg,
-                        )
-                    except AcademyDirectCheckoutDisabledError:
-                        _log(
-                            "AcademyCheckoutGuard",
-                            f"Caught AcademyDirectCheckoutDisabledError on PlatformWebhookRouter ({target_tenant}).",
-                        )
-                        disabled_res = build_academy_checkout_disabled_response(
-                            tenant_id=target_tenant,
-                            channel="PLATFORM_WEBHOOK_ROUTER",
-                            purpose="PLATFORM_TRANSACTIONAL",
-                        )
+                # Never route OnlineBoost WABA (6288226098088 / 1419090974617162) into legacy academy_bot.
+                if target_tenant == "onlineboost" or str(phone_number_id or "").strip() == "1419090974617162":
+                    _log("OnlineBoostIsolation", "Skipping legacy academy_bot on PlatformWebhookRouter for onlineboost.")
+                    academy_res = None
+                else:
+                    academy_res = None
+                    if is_academy_trigger_message(clean_text, tenant_id=target_tenant) or academy_bot.is_in_active_flow(sender_clean, tenant_id=target_tenant):
                         try:
-                            await send_whatsapp_text(
-                                to_phone=sender_clean,
-                                text=disabled_res["reply"],
-                                tenant_id=target_tenant,
+                            academy_res = await academy_bot.process_inbound(
+                                sender_phone=sender_clean,
+                                incoming_text=clean_text,
+                                contact_name="Pelanggan",
                                 phone_number_id=phone_number_id,
+                                tenant_id=target_tenant,
+                                raw_msg=raw_msg,
                             )
-                        except Exception as _disp_err:
-                            _log("AcademyCheckoutGuard.DispatchError", str(_disp_err))
-                        if trace:
-                            trace.early_return = True
-                            trace.response_status = 200
-                            trace.response_payload = disabled_res
-                        return disabled_res
+                        except AcademyDirectCheckoutDisabledError:
+                            _log(
+                                "AcademyCheckoutGuard",
+                                f"Caught AcademyDirectCheckoutDisabledError on PlatformWebhookRouter ({target_tenant}).",
+                            )
+                            disabled_res = build_academy_checkout_disabled_response(
+                                tenant_id=target_tenant,
+                                channel="PLATFORM_WEBHOOK_ROUTER",
+                                purpose="PLATFORM_TRANSACTIONAL",
+                            )
+                            try:
+                                await send_whatsapp_text(
+                                    to_phone=sender_clean,
+                                    text=disabled_res["reply"],
+                                    tenant_id=target_tenant,
+                                    phone_number_id=phone_number_id,
+                                )
+                            except Exception as _disp_err:
+                                _log("AcademyCheckoutGuard.DispatchError", str(_disp_err))
+                            if trace:
+                                trace.early_return = True
+                                trace.response_status = 200
+                                trace.response_payload = disabled_res
+                            return disabled_res
                 if academy_res and academy_res.get("handled"):
                     _log("AcademyBot", f"Handled by Academy State Machine ({target_tenant}): State {academy_res.get('state')}")
                     if trace:

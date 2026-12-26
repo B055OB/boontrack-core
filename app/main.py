@@ -178,6 +178,22 @@ async def startup_event():
     except Exception as outbox_w_err:
         logger.warning(f"[STARTUP] Could not start Order Outbox retry worker: {outbox_w_err}")
 
+    try:
+        from app.services.ctwa_fulfillment_service import start_onlineboost_fulfillment_worker
+        start_onlineboost_fulfillment_worker(interval_seconds=30)
+    except Exception as ob_ful_w_err:
+        logger.warning(f"[STARTUP] Could not start OnlineBoost Fulfillment retry worker: {ob_ful_w_err}")
+
+
+@app.on_event("shutdown")
+async def shutdown_event():
+    """Gracefully stop background workers on application shutdown."""
+    try:
+        from app.services.ctwa_fulfillment_service import stop_onlineboost_fulfillment_worker
+        await stop_onlineboost_fulfillment_worker()
+    except Exception as ob_stop_err:
+        logger.warning(f"[SHUTDOWN] OnlineBoost Fulfillment retry worker stop note: {ob_stop_err}")
+
 from app.core.logging_sanitizer import install_global_pii_sanitizer, sanitize_pii_recursive
 install_global_pii_sanitizer()
 
